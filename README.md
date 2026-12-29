@@ -1,6 +1,6 @@
 # aws-sdk-emela
 
-[固定版の AWS モデル](https://github.com/aws/aws-sdk-go-v2/tree/f2a16bcdd62fa0e69a1c2a386c68e54150b63c9d/codegen/sdk-codegen/aws-models) から生成した Emela 用 SDK です。
+[固定版の AWS モデル](https://github.com/aws/api-models-aws/tree/2db75858fb106a3570a7f936172e785c7b2f12c1/models) から生成した Emela 用 SDK です。
 459 サービスを個別の Pome として収録し、20,985 操作の型と `effect` を提供します。
 このうち EventStream を使う 33 操作の HTTP handler は送信前に失敗します。
 
@@ -90,7 +90,7 @@ Node.js のテスト用モジュールが署名したリクエストの Host を
 テレメトリを無効にし、終了時にコンテナと一時認証情報を削除します。
 
 Smoke Tests では Python 3 と GitHub CLI を使います。
-取得済みの固定モデルを使う場合は `AWS_MODELS` に JSON ディレクトリを指定できます。
+取得済みの固定モデルを使う場合は `AWS_MODELS` にサービスごとの `<サービス名>.json` を直接配置したディレクトリを指定できます。
 結果は `target/smoke/results.json` に保存します。
 実 AWS 向けの期待値とエミュレーターの動作が異なる場合も不一致として報告するため、失敗したケースは HTTP ステータスと SDK のエラー型を確認してください。
 
@@ -98,7 +98,7 @@ Smoke Tests では Python 3 と GitHub CLI を使います。
 
 生成済みの SDK を使うだけなら再生成は不要です。
 再生成には JDK 25、sbt 2.1.4、Bash、tar、認証済みの GitHub CLI、Emela 0.29.2 を使用します。
-`SMITHY_EMELA` に `sdk/generate` タスクを備えた [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/5bd7fec714f4c9b76aaf2e9c56b528a4f74bf4eb) のチェックアウト先を指定します。
+`SMITHY_EMELA` に `sdk/generate` タスクを備えた [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/8cf197330f39cafa22e93dd670b46ececab19a36) のチェックアウト先を指定します。
 `SMITHY_EMELA` を省略すると、リポジトリ内の `.context/tmp/smithy-emela` を使用します。
 
 ```sh
@@ -107,7 +107,8 @@ SMITHY_EMELA=/path/to/smithy-emela ./scripts/generate.sh
 ```
 
 [生成スクリプト](scripts/generate.sh) は固定版の AWS モデルと Smithy 1.75.1 のトレイトを取得します。
-取得済みの同一入力を使う場合は `AWS_MODELS` に JSON ディレクトリ、`SMITHY_TRAITS` に [指定のトレイト](https://github.com/kanaru0928/smithy-emela/blob/2b2c7a5142d6a7a7332784ad72f5a775cae5cea4/scripts/verify-aws.sh) を集めたディレクトリを指定します。
+[モデル取得スクリプト](scripts/aws-models.sh) は [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/2db75858fb106a3570a7f936172e785c7b2f12c1/models) の 457 サービスに、[削除前の同リポジトリ](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models) から `lookoutequipment` と `proton` を加えます。
+取得済みの同一入力を使う場合は `AWS_MODELS` にサービスごとの `<サービス名>.json` を直接配置したディレクトリ、`SMITHY_TRAITS` に [指定のトレイト](https://github.com/kanaru0928/smithy-emela/blob/8cf197330f39cafa22e93dd670b46ececab19a36/scripts/verify-aws.sh) を集めたディレクトリを指定します。
 
 `sbt sdk/generate` がサービスごとに Smithy Build の設定を組み立て、`emela` プラグインで各 Pome を直接生成します。
 一時ディレクトリで生成と `emela fmt` が成功した後、各サービスの `Pome.toml`、`src/lib.emel`、`src/types.emel` と [サービス一覧](scripts/services.txt) だけを更新します。
@@ -116,7 +117,7 @@ SMITHY_EMELA=/path/to/smithy-emela ./scripts/generate.sh
 
 ## 制約
 
-- [生成器の集計](https://github.com/kanaru0928/smithy-emela/blob/2b2c7a5142d6a7a7332784ad72f5a775cae5cea4/docs/aws-generation.md) では SigV4 が 20,896 操作、HTTP Bearer が 40 操作、匿名が 49 操作です。
+- [生成器の集計](https://github.com/kanaru0928/smithy-emela/blob/8cf197330f39cafa22e93dd670b46ececab19a36/docs/aws-generation.md) では SigV4 が 20,896 操作、HTTP Bearer が 40 操作、匿名が 49 操作です。
   全操作について実サービスとの互換性を検証したものではありません。
 - EventStream の 33 操作は `ClientError` の `Input` を返し、送信しません。
   通常のストリーミング blob は全体を `Bytes` としてメモリに保持します。

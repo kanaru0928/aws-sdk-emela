@@ -7,7 +7,7 @@ Python 3 の標準ライブラリと、[統合テストの実行環境](../../RE
 ./scripts/integration.sh smoke
 ```
 
-[固定した AWS モデル](https://github.com/aws/aws-sdk-go-v2/tree/f2a16bcdd62fa0e69a1c2a386c68e54150b63c9d/codegen/sdk-codegen/aws-models) から `smithy.test#smokeTests` がある 157 サービス、483 ケースを読み込みます。
+[固定した AWS モデル](../../README.md#再生成) から `smithy.test#smokeTests` がある 157 サービス、483 ケースを読み込みます。
 テストケースの入力と各 SDK の `src/types.emel`、`src/lib.emel` の宣言からサービス別の Emela アプリを生成します。
 各アプリは同じサービス内のケースを順に実行します。
 サービス間の並列数は `JOBS` で変更でき、既定は 4 です。
