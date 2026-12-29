@@ -1,38 +1,38 @@
-# AWS Emulator 統合テスト
+# AWS Emulator integration tests
 
-リポジトリのルートで次を実行します。
+Run the following from the repository root.
 
 ```sh
 ./scripts/integration.sh emulator
 ```
 
-7 サービス、21 操作を、生成済み SDK をインポートする別の Pome から呼び出します。
-各シナリオは独立した Node.js プロセスで動作します。
-失敗したシナリオがあっても残りを実行し、失敗が 1 件以上なら終了コードを 1 にします。
+The tests call 21 operations across 7 services from a separate Pome that imports the generated SDK.
+Each scenario runs in its own Node.js process.
+If a scenario fails, the remaining ones still run, and the exit code is 1 if there is at least one failure.
 
-| サービス | 操作と検証内容 |
+| Service | Operations and checks |
 | --- | --- |
-| [STS](src/sts.emel) | GetCallerIdentity でエミュレーターのアカウント ID を確認 |
-| [S3](src/bucket.emel) | CreateBucket、ListBuckets、PutObject、ListObjectsV2、GetObject、DeleteObject、DeleteBucket で空白を含むキーとバイナリを検証し、削除後の一覧を再確認 |
-| [DynamoDB](src/dynamodb.emel) | ListTables、CreateTable、DescribeTable、PutItem、GetItem、DeleteTable で主キーの値を検証 |
-| [Secrets Manager](src/secrets_manager.emel) | CreateSecret、GetSecretValue、DeleteSecret を実行し、削除後の再取得で InvalidRequestException または ResourceNotFoundException を確認 |
-| [Lambda](src/lambda.emel) | ListFunctions と、存在しない関数の GetFunction が返す ResourceNotFoundException を確認 |
-| [CloudWatch](src/cloudwatch.emel) | ListMetrics の応答を復号し、次ページがないことを確認 |
-| [EC2](src/ec2.emel) | DescribeInstances の応答を復号し、初期状態の一覧を確認 |
+| [STS](src/sts.emel) | Checks the emulator's account ID with GetCallerIdentity |
+| [S3](src/bucket.emel) | Tests a key containing spaces and binary data with CreateBucket, ListBuckets, PutObject, ListObjectsV2, GetObject, DeleteObject, and DeleteBucket, and checks the list again after deletion |
+| [DynamoDB](src/dynamodb.emel) | Tests the primary key value with ListTables, CreateTable, DescribeTable, PutItem, GetItem, and DeleteTable |
+| [Secrets Manager](src/secrets_manager.emel) | Runs CreateSecret, GetSecretValue, and DeleteSecret, and checks that getting the secret again after deletion returns InvalidRequestException or ResourceNotFoundException |
+| [Lambda](src/lambda.emel) | Checks ListFunctions and the ResourceNotFoundException that GetFunction returns for a function that does not exist |
+| [CloudWatch](src/cloudwatch.emel) | Decodes the ListMetrics response and checks that there is no next page |
+| [EC2](src/ec2.emel) | Decodes the DescribeInstances response and checks the list in its initial state |
 
-DynamoDB はテーブルが ACTIVE になるまで 250 ms 間隔、最大 40 回の DescribeTable で待機します。
-このため HTTP リクエストの総数は変わります。
-削除後のシークレットと未作成の関数を照会するときは、HTTP 4xx の復号を意図的に検証します。
+For DynamoDB, the test waits for the table to become ACTIVE by calling DescribeTable up to 40 times at 250 ms intervals.
+The total number of HTTP requests therefore varies.
+The queries for a deleted secret and a function that was never created intentionally test decoding of HTTP 4xx responses.
 
-## 実行環境
+## Environment
 
-[run.sh](run.sh) は初期状態の専用インスタンスを前提とします。
-既存のインスタンスを使い回すと作成済みのリソースや削除待ちのシークレットが残るため、再試行もルートのコマンドから行ってください。
+[run.sh](run.sh) assumes a dedicated instance in its initial state.
+Reusing an existing instance leaves behind created resources and secrets pending deletion, so use the command from the repository root for retries as well.
 
-起動スクリプトは一時ディレクトリを `EMULATOR_DIR` で渡します。
-この中の `credentials` と `ca.pem` はインスタンスが発行した認証情報と CA 証明書、`port` はホスト側のポート番号です。
-同じディレクトリにコピーする [local.mjs](local.mjs) を Node.js の `--import` で先に読み込みます。
-SDK はテスト用の認証情報で通常どおり署名します。
-HTTP クライアントの `fetch` 呼び出しをテスト用プロセス内で置き換え、署名対象の Host、パス、クエリを保持しながら、TLS の接続先を `127.0.0.1` に固定します。
-リダイレクトは追跡しません。
-応答ごとに `EMULATOR_HTTP` とステータスコードを標準出力へ記録します。
+The launch script passes a temporary directory in `EMULATOR_DIR`.
+In this directory, `credentials` and `ca.pem` are the credentials and CA certificate issued by the instance, and `port` is the port number on the host.
+[local.mjs](local.mjs), which is copied to the same directory, is loaded first with the Node.js `--import` option.
+The SDK signs requests as usual with the test credentials.
+Within the test process, the HTTP client's `fetch` calls are replaced so that the TLS connection is pinned to `127.0.0.1` while the signed Host, path, and query are preserved.
+Redirects are not followed.
+For each response, `EMULATOR_HTTP` and the status code are written to standard output.
