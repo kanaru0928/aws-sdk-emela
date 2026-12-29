@@ -1,0 +1,858 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonCloudSearch2013 {
+  suspend fn search(input: Types.SearchRequest) -> Types.SearchResponse
+    fails Types.SearchException | ClientError
+  suspend fn suggest(input: Types.SuggestRequest) -> Types.SuggestResponse
+    fails Types.SearchException | ClientError
+  suspend fn upload_documents(input: Types.UploadDocumentsRequest) -> Types.UploadDocumentsResponse
+    fails Types.DocumentServiceException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudsearchdomain-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudsearchdomain-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudsearchdomain.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudsearchdomain.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "cloudsearch",
+    region,
+    parameters,
+  )
+}
+
+fn encode_query_parser(value: Types.QueryParser) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.QueryParser.Simple       -> Dynamic.Text("simple")
+    Types.QueryParser.Structured   -> Dynamic.Text("structured")
+    Types.QueryParser.Lucene       -> Dynamic.Text("lucene")
+    Types.QueryParser.Dismax       -> Dynamic.Text("dismax")
+    Types.QueryParser.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_content_type(value: Types.ContentType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ContentType.ApplicationJson -> Dynamic.Text("application/json")
+    Types.ContentType.ApplicationXml  -> Dynamic.Text("application/xml")
+    Types.ContentType.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_search_response(value: Dynamic.Dynamic) -> Types.SearchResponse fails InvalidWire {
+  {
+    Types.SearchResponse(
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_search_status(item),
+      ),
+      hits: Option.map(without_null(wire_key(value, "hits")), |item| decode_hits(item)),
+      facets: Option.map(
+        without_null(wire_key(value, "facets")),
+        |item| Map.map_values(wire_fields(item), |x| decode_bucket_info(x)),
+      ),
+      stats: Option.map(
+        without_null(wire_key(value, "stats")),
+        |item| Map.map_values(wire_fields(item), |x| decode_field_stats(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_search_status(value: Dynamic.Dynamic) -> Types.SearchStatus fails InvalidWire {
+  {
+    Types.SearchStatus(
+      timems: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "timems")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      rid: Option.map(without_null(wire_key(value, "rid")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_hits(value: Dynamic.Dynamic) -> Types.Hits fails InvalidWire {
+  {
+    Types.Hits(
+      found: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "found")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      start: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "start")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      cursor: Option.map(without_null(wire_key(value, "cursor")), |item| Dynamic.string(item)),
+      hit: Option.map(
+        without_null(wire_key(value, "hit")),
+        |item| List.map(wire_items(item), |x| decode_hit(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_hit(value: Dynamic.Dynamic) -> Types.Hit fails InvalidWire {
+  {
+    Types.Hit(
+      id: Option.map(without_null(wire_key(value, "id")), |item| Dynamic.string(item)),
+      fields: Option.map(
+        without_null(wire_key(value, "fields")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| List.map(wire_items(x), |x| Dynamic.string(x)),
+        ),
+      ),
+      exprs: Option.map(
+        without_null(wire_key(value, "exprs")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      highlights: Option.map(
+        without_null(wire_key(value, "highlights")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bucket_info(value: Dynamic.Dynamic) -> Types.BucketInfo fails InvalidWire {
+  {
+    Types.BucketInfo(
+      buckets: Option.map(
+        without_null(wire_key(value, "buckets")),
+        |item| List.map(wire_items(item), |x| decode_bucket(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bucket(value: Dynamic.Dynamic) -> Types.Bucket fails InvalidWire {
+  {
+    Types.Bucket(
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+      count: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "count")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_field_stats(value: Dynamic.Dynamic) -> Types.FieldStats fails InvalidWire {
+  {
+    Types.FieldStats(
+      min: Option.map(without_null(wire_key(value, "min")), |item| Dynamic.string(item)),
+      max: Option.map(without_null(wire_key(value, "max")), |item| Dynamic.string(item)),
+      count: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "count")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      missing: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "missing")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sum: Types.Double(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "sum")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sum_of_squares: Types.Double(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "sumOfSquares")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      mean: Option.map(without_null(wire_key(value, "mean")), |item| Dynamic.string(item)),
+      stddev: Types.Double(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "stddev")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_search_exception(value: Dynamic.Dynamic) -> Types.SearchException fails InvalidWire {
+  {
+    Types.SearchException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_response(value: Dynamic.Dynamic) -> Types.SuggestResponse fails InvalidWire {
+  {
+    Types.SuggestResponse(
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_suggest_status(item),
+      ),
+      suggest: Option.map(
+        without_null(wire_key(value, "suggest")),
+        |item| decode_suggest_model(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_status(value: Dynamic.Dynamic) -> Types.SuggestStatus fails InvalidWire {
+  {
+    Types.SuggestStatus(
+      timems: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "timems")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      rid: Option.map(without_null(wire_key(value, "rid")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_model(value: Dynamic.Dynamic) -> Types.SuggestModel fails InvalidWire {
+  {
+    Types.SuggestModel(
+      query: Option.map(without_null(wire_key(value, "query")), |item| Dynamic.string(item)),
+      found: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "found")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      suggestions: Option.map(
+        without_null(wire_key(value, "suggestions")),
+        |item| List.map(wire_items(item), |x| decode_suggestion_match(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggestion_match(value: Dynamic.Dynamic) -> Types.SuggestionMatch fails InvalidWire {
+  {
+    Types.SuggestionMatch(
+      suggestion: Option.map(
+        without_null(wire_key(value, "suggestion")),
+        |item| Dynamic.string(item),
+      ),
+      score: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "score")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      id: Option.map(without_null(wire_key(value, "id")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upload_documents_response(value: Dynamic.Dynamic) -> Types.UploadDocumentsResponse
+  fails InvalidWire {
+  {
+    Types.UploadDocumentsResponse(
+      status: Option.map(without_null(wire_key(value, "status")), |item| Dynamic.string(item)),
+      adds: Types.Adds(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "adds")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      deletes: Types.Deletes(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "deletes")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      warnings: Option.map(
+        without_null(wire_key(value, "warnings")),
+        |item| List.map(wire_items(item), |x| decode_document_service_warning(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_document_service_warning(value: Dynamic.Dynamic) -> Types.DocumentServiceWarning
+  fails InvalidWire {
+  {
+    Types.DocumentServiceWarning(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_document_service_exception(value: Dynamic.Dynamic) -> Types.DocumentServiceException
+  fails InvalidWire {
+  {
+    Types.DocumentServiceException(
+      status: Option.map(without_null(wire_key(value, "status")), |item| Dynamic.string(item)),
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_search(endpoint: String, input: Types.SearchRequest) {
+  url = wire_url(
+    endpoint,
+    "/2013-01-01/search",
+    "format=sdk&pretty=true",
+    [
+      (
+        "cursor",
+        Option.or(
+          Option.map(Option.map(input.cursor, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "expr",
+        Option.or(
+          Option.map(Option.map(input.expr, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "facet",
+        Option.or(
+          Option.map(Option.map(input.facet, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "fq",
+        Option.or(
+          Option.map(Option.map(input.filter_query, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "highlight",
+        Option.or(
+          Option.map(Option.map(input.highlight, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "partial",
+        Option.or(
+          Option.map(Option.map(input.partial, |item| Dynamic.Bool(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "q",
+        Option.or(
+          Option.map(Option.map(input.query, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "q.options",
+        Option.or(
+          Option.map(Option.map(input.query_options, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "q.parser",
+        Option.or(
+          Option.map(Option.map(input.query_parser, |item| encode_query_parser(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "return",
+        Option.or(
+          Option.map(Option.map(input.return_value, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "size",
+        Option.or(
+          Option.map(
+            Option.map(input.size, |item| Dynamic.Number(Number.from_int64(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "sort",
+        Option.or(
+          Option.map(Option.map(input.sort, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "start",
+        Option.or(
+          Option.map(
+            Option.map(input.start, |item| Dynamic.Number(Number.from_int64(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "stats",
+        Option.or(
+          Option.map(Option.map(input.stats, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_suggest(endpoint: String, input: Types.SuggestRequest) {
+  url = wire_url(
+    endpoint,
+    "/2013-01-01/suggest",
+    "format=sdk&pretty=true",
+    [
+      (
+        "q",
+        Option.or(
+          Option.map(Option.map(input.query, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "size",
+        Option.or(
+          Option.map(
+            Option.map(input.size, |item| Dynamic.Number(Number.from_int64(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "suggester",
+        Option.or(
+          Option.map(Option.map(input.suggester, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_upload_documents(endpoint: String, input: Types.UploadDocumentsRequest) {
+  url = wire_url(endpoint, "/2013-01-01/documents/batch", "format=sdk", [], Map.empty())
+  (body, media) = Option.or(
+    Option.map(
+      Option.map(input.documents, |item| Dynamic.Binary(item.value)),
+      |v| (Dynamic.bytes(v), Some("application/octet-stream")),
+    ),
+    (Bytes.empty(), None),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.content_type, |item| encode_content_type(item)),
+            |v| ("Content-Type", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+pub opaque type AmazonCloudSearch2013ClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonCloudSearch2013ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonCloudSearch2013ClientConfig(region:, credentials:)
+}
+
+pub handler AmazonCloudSearch2013Client(
+  config: AmazonCloudSearch2013ClientConfig,
+): AmazonCloudSearch2013 {
+  init(config: AmazonCloudSearch2013ClientConfig) { Self(config: config) }
+
+  suspend fn search(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Search", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_search(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Search", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Search",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Search", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Search", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_search_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "Search",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("SearchException") -> {
+          modeled = decode_search_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Search",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Search",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn suggest(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_suggest(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_suggest_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("SearchException") -> {
+          modeled = decode_search_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Suggest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn upload_documents(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UploadDocuments", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_upload_documents(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UploadDocuments", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UploadDocuments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UploadDocuments", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UploadDocuments", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_upload_documents_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UploadDocuments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DocumentServiceException") -> {
+          modeled = decode_document_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UploadDocuments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UploadDocuments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

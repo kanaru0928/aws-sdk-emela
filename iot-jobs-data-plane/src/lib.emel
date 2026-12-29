@@ -1,0 +1,1359 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect IotLaserThingJobManagerExternalService {
+  suspend fn describe_job_execution(
+    input: Types.DescribeJobExecutionRequest,
+  ) -> Types.DescribeJobExecutionResponse
+    fails Types.CertificateValidationException | Types.InvalidRequestException | Types.ResourceNotFoundException | Types.ServiceUnavailableException | Types.TerminalStateException | Types.ThrottlingException | ClientError
+  suspend fn get_pending_job_executions(
+    input: Types.GetPendingJobExecutionsRequest,
+  ) -> Types.GetPendingJobExecutionsResponse
+    fails Types.CertificateValidationException | Types.InvalidRequestException | Types.ResourceNotFoundException | Types.ServiceUnavailableException | Types.ThrottlingException | ClientError
+  suspend fn start_command_execution(
+    input: Types.StartCommandExecutionRequest,
+  ) -> Types.StartCommandExecutionResponse
+    fails Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn start_next_pending_job_execution(
+    input: Types.StartNextPendingJobExecutionRequest,
+  ) -> Types.StartNextPendingJobExecutionResponse
+    fails Types.CertificateValidationException | Types.InvalidRequestException | Types.ResourceNotFoundException | Types.ServiceUnavailableException | Types.ThrottlingException | ClientError
+  suspend fn update_job_execution(
+    input: Types.UpdateJobExecutionRequest,
+  ) -> Types.UpdateJobExecutionResponse
+    fails Types.CertificateValidationException | Types.InvalidRequestException | Types.InvalidStateTransitionException | Types.ResourceNotFoundException | Types.ServiceUnavailableException | Types.ThrottlingException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://data.jobs.iot-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://data.jobs.iot-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://data.jobs.iot.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://data.jobs.iot.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "iot-jobs-data",
+    region,
+    parameters,
+  )
+}
+
+fn encode_command_parameter_value(value: Types.CommandParameterValue) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.s, |item| ("S", Dynamic.Text(item.value))),
+        Option.map(value.b, |item| ("B", Dynamic.Bool(item.value))),
+        Option.map(value.i, |item| ("I", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(value.l, |item| ("L", Dynamic.Number(Number.from_int64(item.value)))),
+        Option.map(value.d, |item| ("D", Scalar.encode_float(item.value))),
+        Option.map(value.bin, |item| ("BIN", Dynamic.Text(Bytes.to_base64(item.value)))),
+        Option.map(value.ul, |item| ("UL", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_job_execution_status(value: Types.JobExecutionStatus) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.JobExecutionStatus.Queued       -> Dynamic.Text("QUEUED")
+    Types.JobExecutionStatus.InProgress   -> Dynamic.Text("IN_PROGRESS")
+    Types.JobExecutionStatus.Succeeded    -> Dynamic.Text("SUCCEEDED")
+    Types.JobExecutionStatus.Failed       -> Dynamic.Text("FAILED")
+    Types.JobExecutionStatus.TimedOut     -> Dynamic.Text("TIMED_OUT")
+    Types.JobExecutionStatus.Rejected     -> Dynamic.Text("REJECTED")
+    Types.JobExecutionStatus.Removed      -> Dynamic.Text("REMOVED")
+    Types.JobExecutionStatus.Canceled     -> Dynamic.Text("CANCELED")
+    Types.JobExecutionStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_describe_job_execution_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeJobExecutionResponse fails InvalidWire {
+  {
+    Types.DescribeJobExecutionResponse(
+      execution: Option.map(
+        without_null(wire_key(value, "execution")),
+        |item| decode_job_execution(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_job_execution(value: Dynamic.Dynamic) -> Types.JobExecution fails InvalidWire {
+  {
+    Types.JobExecution(
+      job_id: Option.map(
+        without_null(wire_key(value, "jobId")),
+        |item| Types.JobId(value: Dynamic.string(item)),
+      ),
+      thing_name: Option.map(
+        without_null(wire_key(value, "thingName")),
+        |item| Types.ThingName(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_job_execution_status(item),
+      ),
+      status_details: Option.map(
+        without_null(wire_key(value, "statusDetails")),
+        |item| Map.map_values(wire_fields(item), |x| Types.DetailsValue(value: Dynamic.string(x))),
+      ),
+      queued_at: Types.QueuedAt(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "queuedAt")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      started_at: Option.map(
+        without_null(wire_key(value, "startedAt")),
+        |item| Types.StartedAt(value: Dynamic.int64(item)),
+      ),
+      last_updated_at: Types.LastUpdatedAt(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "lastUpdatedAt")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      approximate_seconds_before_timed_out: Option.map(
+        without_null(wire_key(value, "approximateSecondsBeforeTimedOut")),
+        |item| Types.ApproximateSecondsBeforeTimedOut(value: Dynamic.int64(item)),
+      ),
+      version_number: Types.VersionNumber(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "versionNumber")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      execution_number: Option.map(
+        without_null(wire_key(value, "executionNumber")),
+        |item| Types.ExecutionNumber(value: Dynamic.int64(item)),
+      ),
+      job_document: Option.map(
+        without_null(wire_key(value, "jobDocument")),
+        |item| Types.JobDocument(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_job_execution_status(value: Dynamic.Dynamic) -> Types.JobExecutionStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "QUEUED"      -> Types.JobExecutionStatus.Queued
+      "IN_PROGRESS" -> Types.JobExecutionStatus.InProgress
+      "SUCCEEDED"   -> Types.JobExecutionStatus.Succeeded
+      "FAILED"      -> Types.JobExecutionStatus.Failed
+      "TIMED_OUT"   -> Types.JobExecutionStatus.TimedOut
+      "REJECTED"    -> Types.JobExecutionStatus.Rejected
+      "REMOVED"     -> Types.JobExecutionStatus.Removed
+      "CANCELED"    -> Types.JobExecutionStatus.Canceled
+      raw           -> Types.JobExecutionStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_certificate_validation_exception(
+  value: Dynamic.Dynamic,
+) -> Types.CertificateValidationException fails InvalidWire {
+  {
+    Types.CertificateValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_unavailable_exception(value: Dynamic.Dynamic) -> Types.ServiceUnavailableException
+  fails InvalidWire {
+  {
+    Types.ServiceUnavailableException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_terminal_state_exception(value: Dynamic.Dynamic) -> Types.TerminalStateException
+  fails InvalidWire {
+  {
+    Types.TerminalStateException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      payload: Option.map(
+        without_null(wire_key(value, "payload")),
+        |item| Types.BinaryBlob(
+          value: Option.or_fail(Bytes.from_base64(Dynamic.string(item)), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_pending_job_executions_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetPendingJobExecutionsResponse fails InvalidWire {
+  {
+    Types.GetPendingJobExecutionsResponse(
+      in_progress_jobs: Option.map(
+        without_null(wire_key(value, "inProgressJobs")),
+        |item| List.map(wire_items(item), |x| decode_job_execution_summary(x)),
+      ),
+      queued_jobs: Option.map(
+        without_null(wire_key(value, "queuedJobs")),
+        |item| List.map(wire_items(item), |x| decode_job_execution_summary(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_job_execution_summary(value: Dynamic.Dynamic) -> Types.JobExecutionSummary
+  fails InvalidWire {
+  {
+    Types.JobExecutionSummary(
+      job_id: Option.map(
+        without_null(wire_key(value, "jobId")),
+        |item| Types.JobId(value: Dynamic.string(item)),
+      ),
+      queued_at: Types.QueuedAt(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "queuedAt")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      started_at: Option.map(
+        without_null(wire_key(value, "startedAt")),
+        |item| Types.StartedAt(value: Dynamic.int64(item)),
+      ),
+      last_updated_at: Types.LastUpdatedAt(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "lastUpdatedAt")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      version_number: Types.VersionNumber(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "versionNumber")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      execution_number: Option.map(
+        without_null(wire_key(value, "executionNumber")),
+        |item| Types.ExecutionNumber(value: Dynamic.int64(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_command_execution_response(
+  value: Dynamic.Dynamic,
+) -> Types.StartCommandExecutionResponse fails InvalidWire {
+  {
+    Types.StartCommandExecutionResponse(
+      execution_id: Option.map(
+        without_null(wire_key(value, "executionId")),
+        |item| Types.CommandExecutionId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Types.ResourceId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_next_pending_job_execution_response(
+  value: Dynamic.Dynamic,
+) -> Types.StartNextPendingJobExecutionResponse fails InvalidWire {
+  {
+    Types.StartNextPendingJobExecutionResponse(
+      execution: Option.map(
+        without_null(wire_key(value, "execution")),
+        |item| decode_job_execution(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_job_execution_response(value: Dynamic.Dynamic) -> Types.UpdateJobExecutionResponse
+  fails InvalidWire {
+  {
+    Types.UpdateJobExecutionResponse(
+      execution_state: Option.map(
+        without_null(wire_key(value, "executionState")),
+        |item| decode_job_execution_state(item),
+      ),
+      job_document: Option.map(
+        without_null(wire_key(value, "jobDocument")),
+        |item| Types.JobDocument(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_job_execution_state(value: Dynamic.Dynamic) -> Types.JobExecutionState fails InvalidWire {
+  {
+    Types.JobExecutionState(
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_job_execution_status(item),
+      ),
+      status_details: Option.map(
+        without_null(wire_key(value, "statusDetails")),
+        |item| Map.map_values(wire_fields(item), |x| Types.DetailsValue(value: Dynamic.string(x))),
+      ),
+      version_number: Types.VersionNumber(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "versionNumber")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_state_transition_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidStateTransitionException fails InvalidWire {
+  {
+    Types.InvalidStateTransitionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_describe_job_execution(endpoint: String, input: Types.DescribeJobExecutionRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.job_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.thing_name, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/things/#{label1}/jobs/#{label0}",
+    "",
+    [
+      (
+        "executionNumber",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.execution_number,
+              |item| Dynamic.Number(Number.from_int64(item.value)),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "includeJobDocument",
+        Option.or(
+          Option.map(
+            Option.map(input.include_job_document, |item| Dynamic.Bool(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_pending_job_executions(
+  endpoint: String,
+  input: Types.GetPendingJobExecutionsRequest,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.thing_name, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/things/#{label0}/jobs", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_command_execution(endpoint: String, input: Types.StartCommandExecutionRequest) {
+  url = wire_url(endpoint, "/command-executions", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.command_arn, |item| ("commandArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.execution_timeout_seconds,
+              |item| ("executionTimeoutSeconds", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(
+              input.parameters,
+              |item| (
+                "parameters",
+                Dynamic.Fields(Map.map_values(item, |x| encode_command_parameter_value(x))),
+              ),
+            ),
+            Option.map(input.target_arn, |item| ("targetArn", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_next_pending_job_execution(
+  endpoint: String,
+  input: Types.StartNextPendingJobExecutionRequest,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.thing_name, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/things/#{label0}/jobs/$next", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.status_details,
+              |item| (
+                "statusDetails",
+                Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(
+              input.step_timeout_in_minutes,
+              |item| ("stepTimeoutInMinutes", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_job_execution(endpoint: String, input: Types.UpdateJobExecutionRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.job_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.thing_name, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/things/#{label1}/jobs/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.execution_number,
+              |item| ("executionNumber", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(
+              input.expected_version,
+              |item| ("expectedVersion", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(
+              input.include_job_document,
+              |item| ("includeJobDocument", Dynamic.Bool(item.value)),
+            ),
+            Option.map(
+              input.include_job_execution_state,
+              |item| ("includeJobExecutionState", Dynamic.Bool(item.value)),
+            ),
+            Option.map(input.status, |item| ("status", encode_job_execution_status(item))),
+            Option.map(
+              input.status_details,
+              |item| (
+                "statusDetails",
+                Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(
+              input.step_timeout_in_minutes,
+              |item| ("stepTimeoutInMinutes", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type IotLaserThingJobManagerExternalServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> IotLaserThingJobManagerExternalServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  IotLaserThingJobManagerExternalServiceClientConfig(region:, credentials:)
+}
+
+pub handler IotLaserThingJobManagerExternalServiceClient(
+  config: IotLaserThingJobManagerExternalServiceClientConfig,
+): IotLaserThingJobManagerExternalService {
+  init(config: IotLaserThingJobManagerExternalServiceClientConfig) { Self(config: config) }
+
+  suspend fn describe_job_execution(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeJobExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_job_execution(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeJobExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeJobExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeJobExecution", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeJobExecution", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_job_execution_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeJobExecution",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CertificateValidationException") -> {
+          modeled = decode_certificate_validation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TerminalStateException") -> {
+          modeled = decode_terminal_state_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeJobExecution",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_pending_job_executions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetPendingJobExecutions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_pending_job_executions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetPendingJobExecutions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetPendingJobExecutions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetPendingJobExecutions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetPendingJobExecutions",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_pending_job_executions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetPendingJobExecutions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CertificateValidationException") -> {
+          modeled = decode_certificate_validation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPendingJobExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPendingJobExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPendingJobExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPendingJobExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPendingJobExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetPendingJobExecutions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_command_execution(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartCommandExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_command_execution(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartCommandExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartCommandExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "StartCommandExecution", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartCommandExecution", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_command_execution_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "StartCommandExecution",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartCommandExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartCommandExecution",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_next_pending_job_execution(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_start_next_pending_job_execution(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "StartNextPendingJobExecution",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_next_pending_job_execution_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CertificateValidationException") -> {
+          modeled = decode_certificate_validation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartNextPendingJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartNextPendingJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartNextPendingJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartNextPendingJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartNextPendingJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartNextPendingJobExecution",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_job_execution(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateJobExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_job_execution(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateJobExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateJobExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateJobExecution", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateJobExecution", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_job_execution_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "UpdateJobExecution",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CertificateValidationException") -> {
+          modeled = decode_certificate_validation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidStateTransitionException") -> {
+          modeled = decode_invalid_state_transition_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateJobExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateJobExecution",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

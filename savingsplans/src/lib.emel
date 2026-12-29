@@ -1,0 +1,2267 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSSavingsPlan {
+  suspend fn create_savings_plan(
+    input: Types.CreateSavingsPlanRequest,
+  ) -> Types.CreateSavingsPlanResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ValidationException | ClientError
+  suspend fn delete_queued_savings_plan(
+    input: Types.DeleteQueuedSavingsPlanRequest,
+  ) -> Types.DeleteQueuedSavingsPlanResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ValidationException | ClientError
+  suspend fn describe_savings_plan_rates(
+    input: Types.DescribeSavingsPlanRatesRequest,
+  ) -> Types.DescribeSavingsPlanRatesResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn describe_savings_plans(
+    input: Types.DescribeSavingsPlansRequest,
+  ) -> Types.DescribeSavingsPlansResponse
+    fails Types.InternalServerException | Types.ValidationException | ClientError
+  suspend fn describe_savings_plans_offering_rates(
+    input: Types.DescribeSavingsPlansOfferingRatesRequest,
+  ) -> Types.DescribeSavingsPlansOfferingRatesResponse
+    fails Types.InternalServerException | Types.ValidationException | ClientError
+  suspend fn describe_savings_plans_offerings(
+    input: Types.DescribeSavingsPlansOfferingsRequest,
+  ) -> Types.DescribeSavingsPlansOfferingsResponse
+    fails Types.InternalServerException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn return_savings_plan(
+    input: Types.ReturnSavingsPlanRequest,
+  ) -> Types.ReturnSavingsPlanResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]},{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}],\"endpoint\":{\"url\":\"https://savingsplans.global.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"savingsplans\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://savingsplans.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}]}],\"endpoint\":{\"url\":\"https://savingsplans.global.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"savingsplans\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://savingsplans.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"savingsplans\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://savingsplans-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://savingsplans-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://savingsplans.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://savingsplans.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "savingsplans",
+    region,
+    parameters,
+  )
+}
+
+fn encode_savings_plan_rate_filter(value: Types.SavingsPlanRateFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("name", encode_savings_plan_rate_filter_name(item))),
+        Option.map(
+          value.values,
+          |item| ("values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_savings_plan_rate_filter_name(value: Types.SavingsPlanRateFilterName) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SavingsPlanRateFilterName.SavingsPlanRateFilterNameRegion -> Dynamic.Text("region")
+    Types.SavingsPlanRateFilterName.InstanceType       -> Dynamic.Text("instanceType")
+    Types.SavingsPlanRateFilterName.ProductDescription -> Dynamic.Text("productDescription")
+    Types.SavingsPlanRateFilterName.Tenancy            -> Dynamic.Text("tenancy")
+    Types.SavingsPlanRateFilterName.ProductType        -> Dynamic.Text("productType")
+    Types.SavingsPlanRateFilterName.ServiceCode        -> Dynamic.Text("serviceCode")
+    Types.SavingsPlanRateFilterName.UsageType          -> Dynamic.Text("usageType")
+    Types.SavingsPlanRateFilterName.Operation          -> Dynamic.Text("operation")
+    Types.SavingsPlanRateFilterName.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_filter(value: Types.SavingsPlanFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("name", encode_savings_plans_filter_name(item))),
+        Option.map(
+          value.values,
+          |item| ("values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_savings_plans_filter_name(value: Types.SavingsPlansFilterName) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SavingsPlansFilterName.SavingsPlansFilterNameRegion -> Dynamic.Text("region")
+    Types.SavingsPlansFilterName.Ec2InstanceFamily            -> Dynamic.Text("ec2-instance-family")
+    Types.SavingsPlansFilterName.Commitment                   -> Dynamic.Text("commitment")
+    Types.SavingsPlansFilterName.Upfront                      -> Dynamic.Text("upfront")
+    Types.SavingsPlansFilterName.Term                         -> Dynamic.Text("term")
+    Types.SavingsPlansFilterName.SavingsPlanType              -> Dynamic.Text("savings-plan-type")
+    Types.SavingsPlansFilterName.PaymentOption                -> Dynamic.Text("payment-option")
+    Types.SavingsPlansFilterName.Start                        -> Dynamic.Text("start")
+    Types.SavingsPlansFilterName.End                          -> Dynamic.Text("end")
+    Types.SavingsPlansFilterName.InstanceFamily               -> Dynamic.Text("instance-family")
+    Types.SavingsPlansFilterName.Unknown(raw)                 -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_state(value: Types.SavingsPlanState) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SavingsPlanState.PaymentPending -> Dynamic.Text("payment-pending")
+    Types.SavingsPlanState.PaymentFailed  -> Dynamic.Text("payment-failed")
+    Types.SavingsPlanState.Active         -> Dynamic.Text("active")
+    Types.SavingsPlanState.Retired        -> Dynamic.Text("retired")
+    Types.SavingsPlanState.Queued         -> Dynamic.Text("queued")
+    Types.SavingsPlanState.QueuedDeleted  -> Dynamic.Text("queued-deleted")
+    Types.SavingsPlanState.PendingReturn  -> Dynamic.Text("pending-return")
+    Types.SavingsPlanState.Returned       -> Dynamic.Text("returned")
+    Types.SavingsPlanState.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_offering_rate_filter_element(
+  value: Types.SavingsPlanOfferingRateFilterElement,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("name", encode_savings_plan_rate_filter_attribute(item))),
+        Option.map(
+          value.values,
+          |item| ("values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_savings_plan_rate_filter_attribute(
+  value: Types.SavingsPlanRateFilterAttribute,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SavingsPlanRateFilterAttribute.SavingsPlanRateFilterAttributeRegion -> Dynamic.Text(
+      "region",
+    )
+    Types.SavingsPlanRateFilterAttribute.InstanceFamily     -> Dynamic.Text("instanceFamily")
+    Types.SavingsPlanRateFilterAttribute.InstanceType       -> Dynamic.Text("instanceType")
+    Types.SavingsPlanRateFilterAttribute.ProductDescription -> Dynamic.Text("productDescription")
+    Types.SavingsPlanRateFilterAttribute.Tenancy            -> Dynamic.Text("tenancy")
+    Types.SavingsPlanRateFilterAttribute.ProductId          -> Dynamic.Text("productId")
+    Types.SavingsPlanRateFilterAttribute.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_product_type(value: Types.SavingsPlanProductType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SavingsPlanProductType.Ec2          -> Dynamic.Text("EC2")
+    Types.SavingsPlanProductType.Fargate      -> Dynamic.Text("Fargate")
+    Types.SavingsPlanProductType.Lambda       -> Dynamic.Text("Lambda")
+    Types.SavingsPlanProductType.Sagemaker    -> Dynamic.Text("SageMaker")
+    Types.SavingsPlanProductType.Rds          -> Dynamic.Text("RDS")
+    Types.SavingsPlanProductType.Dsql         -> Dynamic.Text("DSQL")
+    Types.SavingsPlanProductType.Dynamodb     -> Dynamic.Text("DynamoDB")
+    Types.SavingsPlanProductType.Elasticache  -> Dynamic.Text("ElastiCache")
+    Types.SavingsPlanProductType.Docdb        -> Dynamic.Text("DocDB")
+    Types.SavingsPlanProductType.Neptune      -> Dynamic.Text("Neptune")
+    Types.SavingsPlanProductType.Timestream   -> Dynamic.Text("Timestream")
+    Types.SavingsPlanProductType.Keyspaces    -> Dynamic.Text("Keyspaces")
+    Types.SavingsPlanProductType.Dms          -> Dynamic.Text("DMS")
+    Types.SavingsPlanProductType.Opensearch   -> Dynamic.Text("OpenSearch")
+    Types.SavingsPlanProductType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_payment_option(value: Types.SavingsPlanPaymentOption) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SavingsPlanPaymentOption.AllUpfront     -> Dynamic.Text("All Upfront")
+    Types.SavingsPlanPaymentOption.PartialUpfront -> Dynamic.Text("Partial Upfront")
+    Types.SavingsPlanPaymentOption.NoUpfront      -> Dynamic.Text("No Upfront")
+    Types.SavingsPlanPaymentOption.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_type(value: Types.SavingsPlanType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SavingsPlanType.Compute      -> Dynamic.Text("Compute")
+    Types.SavingsPlanType.Ec2Instance  -> Dynamic.Text("EC2Instance")
+    Types.SavingsPlanType.Sagemaker    -> Dynamic.Text("SageMaker")
+    Types.SavingsPlanType.Database     -> Dynamic.Text("Database")
+    Types.SavingsPlanType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_rate_service_code(value: Types.SavingsPlanRateServiceCode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SavingsPlanRateServiceCode.Ec2          -> Dynamic.Text("AmazonEC2")
+    Types.SavingsPlanRateServiceCode.Fargate      -> Dynamic.Text("AmazonECS")
+    Types.SavingsPlanRateServiceCode.FargateEks   -> Dynamic.Text("AmazonEKS")
+    Types.SavingsPlanRateServiceCode.Lambda       -> Dynamic.Text("AWSLambda")
+    Types.SavingsPlanRateServiceCode.Sagemaker    -> Dynamic.Text("AmazonSageMaker")
+    Types.SavingsPlanRateServiceCode.Rds          -> Dynamic.Text("AmazonRDS")
+    Types.SavingsPlanRateServiceCode.Aurora       -> Dynamic.Text("AuroraDSQL")
+    Types.SavingsPlanRateServiceCode.Dynamodb     -> Dynamic.Text("AmazonDynamoDB")
+    Types.SavingsPlanRateServiceCode.Elasticache  -> Dynamic.Text("AmazonElastiCache")
+    Types.SavingsPlanRateServiceCode.Docdb        -> Dynamic.Text("AmazonDocDB")
+    Types.SavingsPlanRateServiceCode.Neptune      -> Dynamic.Text("AmazonNeptune")
+    Types.SavingsPlanRateServiceCode.Timestream   -> Dynamic.Text("AmazonTimestream")
+    Types.SavingsPlanRateServiceCode.Mcs          -> Dynamic.Text("AmazonMCS")
+    Types.SavingsPlanRateServiceCode.Dms          -> Dynamic.Text("AWSDatabaseMigrationSvc")
+    Types.SavingsPlanRateServiceCode.Es           -> Dynamic.Text("AmazonES")
+    Types.SavingsPlanRateServiceCode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_currency_code(value: Types.CurrencyCode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.CurrencyCode.Cny          -> Dynamic.Text("CNY")
+    Types.CurrencyCode.Usd          -> Dynamic.Text("USD")
+    Types.CurrencyCode.Eur          -> Dynamic.Text("EUR")
+    Types.CurrencyCode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_savings_plan_offering_filter_element(
+  value: Types.SavingsPlanOfferingFilterElement,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.name,
+          |item| ("name", encode_savings_plan_offering_filter_attribute(item)),
+        ),
+        Option.map(
+          value.values,
+          |item| ("values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_savings_plan_offering_filter_attribute(
+  value: Types.SavingsPlanOfferingFilterAttribute,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SavingsPlanOfferingFilterAttribute.SavingsPlanOfferingFilterAttributeRegion -> Dynamic.Text(
+      "region",
+    )
+    Types.SavingsPlanOfferingFilterAttribute.InstanceFamily -> Dynamic.Text("instanceFamily")
+    Types.SavingsPlanOfferingFilterAttribute.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_savings_plan_response(value: Dynamic.Dynamic) -> Types.CreateSavingsPlanResponse
+  fails InvalidWire {
+  {
+    Types.CreateSavingsPlanResponse(
+      savings_plan_id: Option.map(
+        without_null(wire_key(value, "savingsPlanId")),
+        |item| Types.SavingsPlanId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_savings_plan_rates_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeSavingsPlanRatesResponse fails InvalidWire {
+  {
+    Types.DescribeSavingsPlanRatesResponse(
+      savings_plan_id: Option.map(
+        without_null(wire_key(value, "savingsPlanId")),
+        |item| Types.SavingsPlanId(value: Dynamic.string(item)),
+      ),
+      search_results: Option.map(
+        without_null(wire_key(value, "searchResults")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_rate(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_rate(value: Dynamic.Dynamic) -> Types.SavingsPlanRate fails InvalidWire {
+  {
+    Types.SavingsPlanRate(
+      rate: Option.map(
+        without_null(wire_key(value, "rate")),
+        |item| Types.Amount(value: Dynamic.string(item)),
+      ),
+      currency: Option.map(
+        without_null(wire_key(value, "currency")),
+        |item| decode_currency_code(item),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "unit")),
+        |item| decode_savings_plan_rate_unit(item),
+      ),
+      product_type: Option.map(
+        without_null(wire_key(value, "productType")),
+        |item| decode_savings_plan_product_type(item),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "serviceCode")),
+        |item| decode_savings_plan_rate_service_code(item),
+      ),
+      usage_type: Option.map(
+        without_null(wire_key(value, "usageType")),
+        |item| Types.SavingsPlanRateUsageType(value: Dynamic.string(item)),
+      ),
+      operation: Option.map(
+        without_null(wire_key(value, "operation")),
+        |item| Types.SavingsPlanRateOperation(value: Dynamic.string(item)),
+      ),
+      properties: Option.map(
+        without_null(wire_key(value, "properties")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_rate_property(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_currency_code(value: Dynamic.Dynamic) -> Types.CurrencyCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CNY" -> Types.CurrencyCode.Cny
+      "USD" -> Types.CurrencyCode.Usd
+      "EUR" -> Types.CurrencyCode.Eur
+      raw   -> Types.CurrencyCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_rate_unit(value: Dynamic.Dynamic) -> Types.SavingsPlanRateUnit
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Hrs"                             -> Types.SavingsPlanRateUnit.Hours
+      "Lambda-GB-Second"                -> Types.SavingsPlanRateUnit.LambdaGbSecond
+      "Request"                         -> Types.SavingsPlanRateUnit.Request
+      "ACU-Hr"                          -> Types.SavingsPlanRateUnit.AcuHr
+      "ReadRequestUnits"                -> Types.SavingsPlanRateUnit.ReadRequestUnits
+      "WriteRequestUnits"               -> Types.SavingsPlanRateUnit.WriteRequestUnits
+      "ReadCapacityUnit-Hrs"            -> Types.SavingsPlanRateUnit.ReadCapacityUnitHrs
+      "WriteCapacityUnit-Hrs"           -> Types.SavingsPlanRateUnit.WriteCapacityUnitHrs
+      "ReplicatedWriteRequestUnits"     -> Types.SavingsPlanRateUnit.ReplicatedWriteRequestUnits
+      "ReplicatedWriteCapacityUnit-Hrs" -> Types.SavingsPlanRateUnit.ReplicatedWriteCapacityUnitHrs
+      "GB-Hours"                        -> Types.SavingsPlanRateUnit.GbHours
+      "DPU"                             -> Types.SavingsPlanRateUnit.Dpu
+      "ElastiCacheProcessingUnit"       -> Types.SavingsPlanRateUnit.ElastiCacheProcessingUnit
+      "DCU-Hr"                          -> Types.SavingsPlanRateUnit.DcuHr
+      "NCU-hr"                          -> Types.SavingsPlanRateUnit.NcuHr
+      "OCU-hours"                       -> Types.SavingsPlanRateUnit.OcuHrs
+      "Jobs"                            -> Types.SavingsPlanRateUnit.Jobs
+      raw                               -> Types.SavingsPlanRateUnit.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_product_type(value: Dynamic.Dynamic) -> Types.SavingsPlanProductType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "EC2"         -> Types.SavingsPlanProductType.Ec2
+      "Fargate"     -> Types.SavingsPlanProductType.Fargate
+      "Lambda"      -> Types.SavingsPlanProductType.Lambda
+      "SageMaker"   -> Types.SavingsPlanProductType.Sagemaker
+      "RDS"         -> Types.SavingsPlanProductType.Rds
+      "DSQL"        -> Types.SavingsPlanProductType.Dsql
+      "DynamoDB"    -> Types.SavingsPlanProductType.Dynamodb
+      "ElastiCache" -> Types.SavingsPlanProductType.Elasticache
+      "DocDB"       -> Types.SavingsPlanProductType.Docdb
+      "Neptune"     -> Types.SavingsPlanProductType.Neptune
+      "Timestream"  -> Types.SavingsPlanProductType.Timestream
+      "Keyspaces"   -> Types.SavingsPlanProductType.Keyspaces
+      "DMS"         -> Types.SavingsPlanProductType.Dms
+      "OpenSearch"  -> Types.SavingsPlanProductType.Opensearch
+      raw           -> Types.SavingsPlanProductType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_rate_service_code(value: Dynamic.Dynamic) -> Types.SavingsPlanRateServiceCode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AmazonEC2"               -> Types.SavingsPlanRateServiceCode.Ec2
+      "AmazonECS"               -> Types.SavingsPlanRateServiceCode.Fargate
+      "AmazonEKS"               -> Types.SavingsPlanRateServiceCode.FargateEks
+      "AWSLambda"               -> Types.SavingsPlanRateServiceCode.Lambda
+      "AmazonSageMaker"         -> Types.SavingsPlanRateServiceCode.Sagemaker
+      "AmazonRDS"               -> Types.SavingsPlanRateServiceCode.Rds
+      "AuroraDSQL"              -> Types.SavingsPlanRateServiceCode.Aurora
+      "AmazonDynamoDB"          -> Types.SavingsPlanRateServiceCode.Dynamodb
+      "AmazonElastiCache"       -> Types.SavingsPlanRateServiceCode.Elasticache
+      "AmazonDocDB"             -> Types.SavingsPlanRateServiceCode.Docdb
+      "AmazonNeptune"           -> Types.SavingsPlanRateServiceCode.Neptune
+      "AmazonTimestream"        -> Types.SavingsPlanRateServiceCode.Timestream
+      "AmazonMCS"               -> Types.SavingsPlanRateServiceCode.Mcs
+      "AWSDatabaseMigrationSvc" -> Types.SavingsPlanRateServiceCode.Dms
+      "AmazonES"                -> Types.SavingsPlanRateServiceCode.Es
+      raw                       -> Types.SavingsPlanRateServiceCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_rate_property(value: Dynamic.Dynamic) -> Types.SavingsPlanRateProperty
+  fails InvalidWire {
+  {
+    Types.SavingsPlanRateProperty(
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| decode_savings_plan_rate_property_key(item),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "value")),
+        |item| Types.JsonSafeFilterValueString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_rate_property_key(value: Dynamic.Dynamic) -> Types.SavingsPlanRatePropertyKey
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "region"             -> Types.SavingsPlanRatePropertyKey.SavingsPlanRatePropertyKeyRegion
+      "instanceType"       -> Types.SavingsPlanRatePropertyKey.InstanceType
+      "instanceFamily"     -> Types.SavingsPlanRatePropertyKey.InstanceFamily
+      "productDescription" -> Types.SavingsPlanRatePropertyKey.ProductDescription
+      "tenancy"            -> Types.SavingsPlanRatePropertyKey.Tenancy
+      raw                  -> Types.SavingsPlanRatePropertyKey.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_savings_plans_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeSavingsPlansResponse fails InvalidWire {
+  {
+    Types.DescribeSavingsPlansResponse(
+      savings_plans: Option.map(
+        without_null(wire_key(value, "savingsPlans")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan(value: Dynamic.Dynamic) -> Types.SavingsPlan fails InvalidWire {
+  {
+    Types.SavingsPlan(
+      offering_id: Option.map(
+        without_null(wire_key(value, "offeringId")),
+        |item| Types.SavingsPlanOfferingId(value: Dynamic.string(item)),
+      ),
+      savings_plan_id: Option.map(
+        without_null(wire_key(value, "savingsPlanId")),
+        |item| Types.SavingsPlanId(value: Dynamic.string(item)),
+      ),
+      savings_plan_arn: Option.map(
+        without_null(wire_key(value, "savingsPlanArn")),
+        |item| Types.SavingsPlanArn(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Dynamic.string(item),
+      ),
+      start: Option.map(without_null(wire_key(value, "start")), |item| Dynamic.string(item)),
+      end: Option.map(without_null(wire_key(value, "end")), |item| Dynamic.string(item)),
+      state: Option.map(
+        without_null(wire_key(value, "state")),
+        |item| decode_savings_plan_state(item),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "region")),
+        |item| Types.Region(value: Dynamic.string(item)),
+      ),
+      ec2instance_family: Option.map(
+        without_null(wire_key(value, "ec2InstanceFamily")),
+        |item| Types.Ec2instanceFamily(value: Dynamic.string(item)),
+      ),
+      savings_plan_type: Option.map(
+        without_null(wire_key(value, "savingsPlanType")),
+        |item| decode_savings_plan_type(item),
+      ),
+      payment_option: Option.map(
+        without_null(wire_key(value, "paymentOption")),
+        |item| decode_savings_plan_payment_option(item),
+      ),
+      product_types: Option.map(
+        without_null(wire_key(value, "productTypes")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_product_type(x)),
+      ),
+      currency: Option.map(
+        without_null(wire_key(value, "currency")),
+        |item| decode_currency_code(item),
+      ),
+      commitment: Option.map(
+        without_null(wire_key(value, "commitment")),
+        |item| Types.Amount(value: Dynamic.string(item)),
+      ),
+      upfront_payment_amount: Option.map(
+        without_null(wire_key(value, "upfrontPaymentAmount")),
+        |item| Types.Amount(value: Dynamic.string(item)),
+      ),
+      recurring_payment_amount: Option.map(
+        without_null(wire_key(value, "recurringPaymentAmount")),
+        |item| Types.Amount(value: Dynamic.string(item)),
+      ),
+      term_duration_in_seconds: Types.TermDurationInSeconds(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "termDurationInSeconds")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+      returnable_until: Option.map(
+        without_null(wire_key(value, "returnableUntil")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_state(value: Dynamic.Dynamic) -> Types.SavingsPlanState fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "payment-pending" -> Types.SavingsPlanState.PaymentPending
+      "payment-failed"  -> Types.SavingsPlanState.PaymentFailed
+      "active"          -> Types.SavingsPlanState.Active
+      "retired"         -> Types.SavingsPlanState.Retired
+      "queued"          -> Types.SavingsPlanState.Queued
+      "queued-deleted"  -> Types.SavingsPlanState.QueuedDeleted
+      "pending-return"  -> Types.SavingsPlanState.PendingReturn
+      "returned"        -> Types.SavingsPlanState.Returned
+      raw               -> Types.SavingsPlanState.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_type(value: Dynamic.Dynamic) -> Types.SavingsPlanType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Compute"     -> Types.SavingsPlanType.Compute
+      "EC2Instance" -> Types.SavingsPlanType.Ec2Instance
+      "SageMaker"   -> Types.SavingsPlanType.Sagemaker
+      "Database"    -> Types.SavingsPlanType.Database
+      raw           -> Types.SavingsPlanType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_payment_option(value: Dynamic.Dynamic) -> Types.SavingsPlanPaymentOption
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "All Upfront"     -> Types.SavingsPlanPaymentOption.AllUpfront
+      "Partial Upfront" -> Types.SavingsPlanPaymentOption.PartialUpfront
+      "No Upfront"      -> Types.SavingsPlanPaymentOption.NoUpfront
+      raw               -> Types.SavingsPlanPaymentOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_savings_plans_offering_rates_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeSavingsPlansOfferingRatesResponse fails InvalidWire {
+  {
+    Types.DescribeSavingsPlansOfferingRatesResponse(
+      search_results: Option.map(
+        without_null(wire_key(value, "searchResults")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_offering_rate(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_offering_rate(value: Dynamic.Dynamic) -> Types.SavingsPlanOfferingRate
+  fails InvalidWire {
+  {
+    Types.SavingsPlanOfferingRate(
+      savings_plan_offering: Option.map(
+        without_null(wire_key(value, "savingsPlanOffering")),
+        |item| decode_parent_savings_plan_offering(item),
+      ),
+      rate: Option.map(
+        without_null(wire_key(value, "rate")),
+        |item| Types.SavingsPlanRatePricePerUnit(value: Dynamic.string(item)),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "unit")),
+        |item| decode_savings_plan_rate_unit(item),
+      ),
+      product_type: Option.map(
+        without_null(wire_key(value, "productType")),
+        |item| decode_savings_plan_product_type(item),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "serviceCode")),
+        |item| decode_savings_plan_rate_service_code(item),
+      ),
+      usage_type: Option.map(
+        without_null(wire_key(value, "usageType")),
+        |item| Types.SavingsPlanRateUsageType(value: Dynamic.string(item)),
+      ),
+      operation: Option.map(
+        without_null(wire_key(value, "operation")),
+        |item| Types.SavingsPlanRateOperation(value: Dynamic.string(item)),
+      ),
+      properties: Option.map(
+        without_null(wire_key(value, "properties")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_offering_rate_property(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parent_savings_plan_offering(value: Dynamic.Dynamic) -> Types.ParentSavingsPlanOffering
+  fails InvalidWire {
+  {
+    Types.ParentSavingsPlanOffering(
+      offering_id: Option.map(
+        without_null(wire_key(value, "offeringId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      payment_option: Option.map(
+        without_null(wire_key(value, "paymentOption")),
+        |item| decode_savings_plan_payment_option(item),
+      ),
+      plan_type: Option.map(
+        without_null(wire_key(value, "planType")),
+        |item| decode_savings_plan_type(item),
+      ),
+      duration_seconds: Types.SavingsPlansDuration(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "durationSeconds")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      currency: Option.map(
+        without_null(wire_key(value, "currency")),
+        |item| decode_currency_code(item),
+      ),
+      plan_description: Option.map(
+        without_null(wire_key(value, "planDescription")),
+        |item| Types.SavingsPlanDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_offering_rate_property(
+  value: Dynamic.Dynamic,
+) -> Types.SavingsPlanOfferingRateProperty fails InvalidWire {
+  {
+    Types.SavingsPlanOfferingRateProperty(
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.JsonSafeFilterValueString(value: Dynamic.string(item)),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "value")),
+        |item| Types.JsonSafeFilterValueString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_savings_plans_offerings_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeSavingsPlansOfferingsResponse fails InvalidWire {
+  {
+    Types.DescribeSavingsPlansOfferingsResponse(
+      search_results: Option.map(
+        without_null(wire_key(value, "searchResults")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_offering(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_offering(value: Dynamic.Dynamic) -> Types.SavingsPlanOffering
+  fails InvalidWire {
+  {
+    Types.SavingsPlanOffering(
+      offering_id: Option.map(
+        without_null(wire_key(value, "offeringId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      product_types: Option.map(
+        without_null(wire_key(value, "productTypes")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_product_type(x)),
+      ),
+      plan_type: Option.map(
+        without_null(wire_key(value, "planType")),
+        |item| decode_savings_plan_type(item),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.SavingsPlanDescription(value: Dynamic.string(item)),
+      ),
+      payment_option: Option.map(
+        without_null(wire_key(value, "paymentOption")),
+        |item| decode_savings_plan_payment_option(item),
+      ),
+      duration_seconds: Types.SavingsPlansDuration(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "durationSeconds")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      currency: Option.map(
+        without_null(wire_key(value, "currency")),
+        |item| decode_currency_code(item),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "serviceCode")),
+        |item| Types.SavingsPlanServiceCode(value: Dynamic.string(item)),
+      ),
+      usage_type: Option.map(
+        without_null(wire_key(value, "usageType")),
+        |item| Types.SavingsPlanUsageType(value: Dynamic.string(item)),
+      ),
+      operation: Option.map(
+        without_null(wire_key(value, "operation")),
+        |item| Types.SavingsPlanOperation(value: Dynamic.string(item)),
+      ),
+      properties: Option.map(
+        without_null(wire_key(value, "properties")),
+        |item| List.map(wire_items(item), |x| decode_savings_plan_offering_property(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_offering_property(
+  value: Dynamic.Dynamic,
+) -> Types.SavingsPlanOfferingProperty fails InvalidWire {
+  {
+    Types.SavingsPlanOfferingProperty(
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| decode_savings_plan_offering_property_key(item),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "value")),
+        |item| Types.JsonSafeFilterValueString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_savings_plan_offering_property_key(
+  value: Dynamic.Dynamic,
+) -> Types.SavingsPlanOfferingPropertyKey fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "region"         -> Types.SavingsPlanOfferingPropertyKey.SavingsPlanOfferingPropertyKeyRegion
+      "instanceFamily" -> Types.SavingsPlanOfferingPropertyKey.InstanceFamily
+      raw              -> Types.SavingsPlanOfferingPropertyKey.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_return_savings_plan_response(value: Dynamic.Dynamic) -> Types.ReturnSavingsPlanResponse
+  fails InvalidWire {
+  {
+    Types.ReturnSavingsPlanResponse(
+      savings_plan_id: Option.map(
+        without_null(wire_key(value, "savingsPlanId")),
+        |item| Types.SavingsPlanId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_savings_plan(endpoint: String, input: Types.CreateSavingsPlanRequest) {
+  url = wire_url(endpoint, "/CreateSavingsPlan", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.commitment, |item| ("commitment", Dynamic.Text(item.value))),
+            Option.map(
+              input.purchase_time,
+              |item| (
+                "purchaseTime",
+                Dynamic.Number(
+                  Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+                ),
+              ),
+            ),
+            Option.map(
+              input.savings_plan_offering_id,
+              |item| ("savingsPlanOfferingId", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.upfront_payment_amount,
+              |item| ("upfrontPaymentAmount", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_queued_savings_plan(
+  endpoint: String,
+  input: Types.DeleteQueuedSavingsPlanRequest,
+) {
+  url = wire_url(endpoint, "/DeleteQueuedSavingsPlan", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.savings_plan_id, |item| ("savingsPlanId", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_savings_plan_rates(
+  endpoint: String,
+  input: Types.DescribeSavingsPlanRatesRequest,
+) {
+  url = wire_url(endpoint, "/DescribeSavingsPlanRates", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.filters,
+              |item| (
+                "filters",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_rate_filter(x))),
+              ),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(input.savings_plan_id, |item| ("savingsPlanId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_savings_plans(endpoint: String, input: Types.DescribeSavingsPlansRequest) {
+  url = wire_url(endpoint, "/DescribeSavingsPlans", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.filters,
+              |item| ("filters", Dynamic.Items(List.map(item, |x| encode_savings_plan_filter(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.savings_plan_arns,
+              |item| ("savingsPlanArns", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.savings_plan_ids,
+              |item| ("savingsPlanIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.states,
+              |item| ("states", Dynamic.Items(List.map(item, |x| encode_savings_plan_state(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_savings_plans_offering_rates(
+  endpoint: String,
+  input: Types.DescribeSavingsPlansOfferingRatesRequest,
+) {
+  url = wire_url(endpoint, "/DescribeSavingsPlansOfferingRates", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.filters,
+              |item| (
+                "filters",
+                Dynamic.Items(
+                  List.map(item, |x| encode_savings_plan_offering_rate_filter_element(x)),
+                ),
+              ),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.operations,
+              |item| ("operations", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.products,
+              |item| (
+                "products",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_product_type(x))),
+              ),
+            ),
+            Option.map(
+              input.savings_plan_offering_ids,
+              |item| (
+                "savingsPlanOfferingIds",
+                Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(
+              input.savings_plan_payment_options,
+              |item| (
+                "savingsPlanPaymentOptions",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_payment_option(x))),
+              ),
+            ),
+            Option.map(
+              input.savings_plan_types,
+              |item| (
+                "savingsPlanTypes",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_type(x))),
+              ),
+            ),
+            Option.map(
+              input.service_codes,
+              |item| (
+                "serviceCodes",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_rate_service_code(x))),
+              ),
+            ),
+            Option.map(
+              input.usage_types,
+              |item| ("usageTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_savings_plans_offerings(
+  endpoint: String,
+  input: Types.DescribeSavingsPlansOfferingsRequest,
+) {
+  url = wire_url(endpoint, "/DescribeSavingsPlansOfferings", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.currencies,
+              |item| ("currencies", Dynamic.Items(List.map(item, |x| encode_currency_code(x)))),
+            ),
+            Option.map(
+              input.descriptions,
+              |item| ("descriptions", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.durations,
+              |item| (
+                "durations",
+                Dynamic.Items(List.map(item, |x| Dynamic.Number(Number.from_int64(x.value)))),
+              ),
+            ),
+            Option.map(
+              input.filters,
+              |item| (
+                "filters",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_offering_filter_element(x))),
+              ),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.offering_ids,
+              |item| ("offeringIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.operations,
+              |item| ("operations", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.payment_options,
+              |item| (
+                "paymentOptions",
+                Dynamic.Items(List.map(item, |x| encode_savings_plan_payment_option(x))),
+              ),
+            ),
+            Option.map(
+              input.plan_types,
+              |item| ("planTypes", Dynamic.Items(List.map(item, |x| encode_savings_plan_type(x)))),
+            ),
+            Option.map(
+              input.product_type,
+              |item| ("productType", encode_savings_plan_product_type(item)),
+            ),
+            Option.map(
+              input.service_codes,
+              |item| ("serviceCodes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.usage_types,
+              |item| ("usageTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  url = wire_url(endpoint, "/ListTagsForResource", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.resource_arn, |item| ("resourceArn", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_return_savings_plan(endpoint: String, input: Types.ReturnSavingsPlanRequest) {
+  url = wire_url(endpoint, "/ReturnSavingsPlan", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.savings_plan_id, |item| ("savingsPlanId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  url = wire_url(endpoint, "/TagResource", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.resource_arn, |item| ("resourceArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  url = wire_url(endpoint, "/UntagResource", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.resource_arn, |item| ("resourceArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.tag_keys,
+              |item| ("tagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AWSSavingsPlanClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSSavingsPlanClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSSavingsPlanClientConfig(region:, credentials:)
+}
+
+pub handler AWSSavingsPlanClient(config: AWSSavingsPlanClientConfig): AWSSavingsPlan {
+  init(config: AWSSavingsPlanClientConfig) { Self(config: config) }
+
+  suspend fn create_savings_plan(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_savings_plan(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateSavingsPlan",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateSavingsPlan", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateSavingsPlan", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_savings_plan_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateSavingsPlan",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateSavingsPlan",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_queued_savings_plan(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteQueuedSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_queued_savings_plan(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteQueuedSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteQueuedSavingsPlan",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteQueuedSavingsPlan", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DeleteQueuedSavingsPlan",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteQueuedSavingsPlanResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteQueuedSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteQueuedSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteQueuedSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteQueuedSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteQueuedSavingsPlan",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_savings_plan_rates(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlanRates", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_savings_plan_rates(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlanRates", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeSavingsPlanRates",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlanRates", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeSavingsPlanRates",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_savings_plan_rates_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlanRates",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlanRates",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlanRates",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlanRates",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlanRates",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_savings_plans(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlans", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_savings_plans(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlans", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeSavingsPlans",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeSavingsPlans", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeSavingsPlans", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_savings_plans_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlans",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlans",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlans",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlans",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_savings_plans_offering_rates(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_describe_savings_plans_offering_rates(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeSavingsPlansOfferingRates",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_savings_plans_offering_rates_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlansOfferingRates",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlansOfferingRates",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferingRates",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_savings_plans_offerings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_describe_savings_plans_offerings(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeSavingsPlansOfferings",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_savings_plans_offerings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlansOfferings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeSavingsPlansOfferings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeSavingsPlansOfferings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn return_savings_plan(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ReturnSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_return_savings_plan(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ReturnSavingsPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ReturnSavingsPlan",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ReturnSavingsPlan", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ReturnSavingsPlan", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_return_savings_plan_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ReturnSavingsPlan",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReturnSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ReturnSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ReturnSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReturnSavingsPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ReturnSavingsPlan",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

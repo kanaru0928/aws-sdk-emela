@@ -1,0 +1,2880 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect Oamservice {
+  suspend fn create_link(input: Types.CreateLinkInput) -> Types.CreateLinkOutput
+    fails Types.ConflictException | Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ServiceQuotaExceededException | ClientError
+  suspend fn create_sink(input: Types.CreateSinkInput) -> Types.CreateSinkOutput
+    fails Types.ConflictException | Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ServiceQuotaExceededException | ClientError
+  suspend fn delete_link(input: Types.DeleteLinkInput) -> Types.DeleteLinkOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn delete_sink(input: Types.DeleteSinkInput) -> Types.DeleteSinkOutput
+    fails Types.ConflictException | Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_link(input: Types.GetLinkInput) -> Types.GetLinkOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_sink(input: Types.GetSinkInput) -> Types.GetSinkOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_sink_policy(input: Types.GetSinkPolicyInput) -> Types.GetSinkPolicyOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_attached_links(
+    input: Types.ListAttachedLinksInput,
+  ) -> Types.ListAttachedLinksOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_links(input: Types.ListLinksInput) -> Types.ListLinksOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_sinks(input: Types.ListSinksInput) -> Types.ListSinksOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceInput,
+  ) -> Types.ListTagsForResourceOutput
+    fails Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn put_sink_policy(input: Types.PutSinkPolicyInput) -> Types.PutSinkPolicyOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceInput) -> Types.TagResourceOutput
+    fails Types.ResourceNotFoundException | Types.TooManyTagsException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceInput) -> Types.UntagResourceOutput
+    fails Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn update_link(input: Types.UpdateLinkInput) -> Types.UpdateLinkOutput
+    fails Types.InternalServiceFault | Types.InvalidParameterException | Types.MissingRequiredParameterException | Types.ResourceNotFoundException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oam-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oam-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oam.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oam.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "oam",
+    region,
+    parameters,
+  )
+}
+
+fn encode_link_configuration(value: Types.LinkConfiguration) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.log_group_configuration,
+            |item| ("LogGroupConfiguration", encode_log_group_configuration(item)),
+          ),
+          Option.map(
+            value.metric_configuration,
+            |item| ("MetricConfiguration", encode_metric_configuration(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_log_group_configuration(value: Types.LogGroupConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(List.filter_map([Some(("Filter", Dynamic.Text(value.filter.value)))], |pair| pair))
+}
+
+fn encode_metric_configuration(value: Types.MetricConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(List.filter_map([Some(("Filter", Dynamic.Text(value.filter.value)))], |pair| pair))
+}
+
+fn encode_resource_type(value: Types.ResourceType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ResourceType.AwsCloudwatchMetric -> Dynamic.Text("AWS::CloudWatch::Metric")
+    Types.ResourceType.AwsLogsLoggroup     -> Dynamic.Text("AWS::Logs::LogGroup")
+    Types.ResourceType.AwsXrayTrace        -> Dynamic.Text("AWS::XRay::Trace")
+    Types.ResourceType.AwsApplicationinsightsApplication -> Dynamic.Text(
+      "AWS::ApplicationInsights::Application",
+    )
+    Types.ResourceType.AwsInternetmonitorMonitor -> Dynamic.Text("AWS::InternetMonitor::Monitor")
+    Types.ResourceType.AwsApplicationSignalsService -> Dynamic.Text(
+      "AWS::ApplicationSignals::Service",
+    )
+    Types.ResourceType.AwsApplicationSignalsSlo -> Dynamic.Text(
+      "AWS::ApplicationSignals::ServiceLevelObjective",
+    )
+    Types.ResourceType.Unknown(raw)        -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_link_output(value: Dynamic.Dynamic) -> Types.CreateLinkOutput fails InvalidWire {
+  {
+    Types.CreateLinkOutput(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      label: Option.map(without_null(wire_key(value, "Label")), |item| Dynamic.string(item)),
+      label_template: Option.map(
+        without_null(wire_key(value, "LabelTemplate")),
+        |item| Dynamic.string(item),
+      ),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      link_configuration: Option.map(
+        without_null(wire_key(value, "LinkConfiguration")),
+        |item| decode_link_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_link_configuration(value: Dynamic.Dynamic) -> Types.LinkConfiguration fails InvalidWire {
+  {
+    Types.LinkConfiguration(
+      log_group_configuration: Option.map(
+        without_null(wire_key(value, "LogGroupConfiguration")),
+        |item| decode_log_group_configuration(item),
+      ),
+      metric_configuration: Option.map(
+        without_null(wire_key(value, "MetricConfiguration")),
+        |item| decode_metric_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_log_group_configuration(value: Dynamic.Dynamic) -> Types.LogGroupConfiguration
+  fails InvalidWire {
+  {
+    Types.LogGroupConfiguration(
+      filter: Types.LogsFilter(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Filter")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metric_configuration(value: Dynamic.Dynamic) -> Types.MetricConfiguration
+  fails InvalidWire {
+  {
+    Types.MetricConfiguration(
+      filter: Types.MetricsFilter(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Filter")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_sink_output(value: Dynamic.Dynamic) -> Types.CreateSinkOutput fails InvalidWire {
+  {
+    Types.CreateSinkOutput(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_link_output(value: Dynamic.Dynamic) -> Types.GetLinkOutput fails InvalidWire {
+  {
+    Types.GetLinkOutput(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      label: Option.map(without_null(wire_key(value, "Label")), |item| Dynamic.string(item)),
+      label_template: Option.map(
+        without_null(wire_key(value, "LabelTemplate")),
+        |item| Dynamic.string(item),
+      ),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      link_configuration: Option.map(
+        without_null(wire_key(value, "LinkConfiguration")),
+        |item| decode_link_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_sink_output(value: Dynamic.Dynamic) -> Types.GetSinkOutput fails InvalidWire {
+  {
+    Types.GetSinkOutput(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_sink_policy_output(value: Dynamic.Dynamic) -> Types.GetSinkPolicyOutput
+  fails InvalidWire {
+  {
+    Types.GetSinkPolicyOutput(
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+      sink_id: Option.map(without_null(wire_key(value, "SinkId")), |item| Dynamic.string(item)),
+      policy: Option.map(without_null(wire_key(value, "Policy")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_attached_links_output(value: Dynamic.Dynamic) -> Types.ListAttachedLinksOutput
+  fails InvalidWire {
+  {
+    Types.ListAttachedLinksOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Items")), InvalidWire)),
+        |x| decode_list_attached_links_item(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_attached_links_item(value: Dynamic.Dynamic) -> Types.ListAttachedLinksItem
+  fails InvalidWire {
+  {
+    Types.ListAttachedLinksItem(
+      label: Option.map(without_null(wire_key(value, "Label")), |item| Dynamic.string(item)),
+      link_arn: Option.map(without_null(wire_key(value, "LinkArn")), |item| Dynamic.string(item)),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_links_output(value: Dynamic.Dynamic) -> Types.ListLinksOutput fails InvalidWire {
+  {
+    Types.ListLinksOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Items")), InvalidWire)),
+        |x| decode_list_links_item(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_links_item(value: Dynamic.Dynamic) -> Types.ListLinksItem fails InvalidWire {
+  {
+    Types.ListLinksItem(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      label: Option.map(without_null(wire_key(value, "Label")), |item| Dynamic.string(item)),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_sinks_output(value: Dynamic.Dynamic) -> Types.ListSinksOutput fails InvalidWire {
+  {
+    Types.ListSinksOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Items")), InvalidWire)),
+        |x| decode_list_sinks_item(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_sinks_item(value: Dynamic.Dynamic) -> Types.ListSinksItem fails InvalidWire {
+  {
+    Types.ListSinksItem(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_output(value: Dynamic.Dynamic) -> Types.ListTagsForResourceOutput
+  fails InvalidWire {
+  {
+    Types.ListTagsForResourceOutput(
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_put_sink_policy_output(value: Dynamic.Dynamic) -> Types.PutSinkPolicyOutput
+  fails InvalidWire {
+  {
+    Types.PutSinkPolicyOutput(
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+      sink_id: Option.map(without_null(wire_key(value, "SinkId")), |item| Dynamic.string(item)),
+      policy: Option.map(without_null(wire_key(value, "Policy")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_too_many_tags_exception(value: Dynamic.Dynamic) -> Types.TooManyTagsException
+  fails InvalidWire {
+  {
+    Types.TooManyTagsException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_link_output(value: Dynamic.Dynamic) -> Types.UpdateLinkOutput fails InvalidWire {
+  {
+    Types.UpdateLinkOutput(
+      arn: Option.map(without_null(wire_key(value, "Arn")), |item| Dynamic.string(item)),
+      id: Option.map(without_null(wire_key(value, "Id")), |item| Dynamic.string(item)),
+      label: Option.map(without_null(wire_key(value, "Label")), |item| Dynamic.string(item)),
+      label_template: Option.map(
+        without_null(wire_key(value, "LabelTemplate")),
+        |item| Types.LabelTemplate(value: Dynamic.string(item)),
+      ),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      sink_arn: Option.map(without_null(wire_key(value, "SinkArn")), |item| Dynamic.string(item)),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      link_configuration: Option.map(
+        without_null(wire_key(value, "LinkConfiguration")),
+        |item| decode_link_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_link(endpoint: String, input: Types.CreateLinkInput) {
+  url = wire_url(endpoint, "/CreateLink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.label_template, |item| ("LabelTemplate", Dynamic.Text(item.value))),
+            Option.map(
+              input.link_configuration,
+              |item| ("LinkConfiguration", encode_link_configuration(item)),
+            ),
+            Option.map(
+              input.resource_types,
+              |item| ("ResourceTypes", Dynamic.Items(List.map(item, |x| encode_resource_type(x)))),
+            ),
+            Option.map(input.sink_identifier, |item| ("SinkIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_create_sink(endpoint: String, input: Types.CreateSinkInput) {
+  url = wire_url(endpoint, "/CreateSink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.name, |item| ("Name", Dynamic.Text(item.value))),
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_link(endpoint: String, input: Types.DeleteLinkInput) {
+  url = wire_url(endpoint, "/DeleteLink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.identifier, |item| ("Identifier", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_sink(endpoint: String, input: Types.DeleteSinkInput) {
+  url = wire_url(endpoint, "/DeleteSink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.identifier, |item| ("Identifier", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_link(endpoint: String, input: Types.GetLinkInput) {
+  url = wire_url(endpoint, "/GetLink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.identifier, |item| ("Identifier", Dynamic.Text(item.value))),
+            Option.map(input.include_tags, |item| ("IncludeTags", Dynamic.Bool(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_sink(endpoint: String, input: Types.GetSinkInput) {
+  url = wire_url(endpoint, "/GetSink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.identifier, |item| ("Identifier", Dynamic.Text(item.value))),
+            Option.map(input.include_tags, |item| ("IncludeTags", Dynamic.Bool(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_sink_policy(endpoint: String, input: Types.GetSinkPolicyInput) {
+  url = wire_url(endpoint, "/GetSinkPolicy", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.sink_identifier, |item| ("SinkIdentifier", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_attached_links(endpoint: String, input: Types.ListAttachedLinksInput) {
+  url = wire_url(endpoint, "/ListAttachedLinks", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.sink_identifier, |item| ("SinkIdentifier", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_links(endpoint: String, input: Types.ListLinksInput) {
+  url = wire_url(endpoint, "/ListLinks", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_sinks(endpoint: String, input: Types.ListSinksInput) {
+  url = wire_url(endpoint, "/ListSinks", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_put_sink_policy(endpoint: String, input: Types.PutSinkPolicyInput) {
+  url = wire_url(endpoint, "/PutSinkPolicy", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.policy, |item| ("Policy", Dynamic.Text(item.value))),
+            Option.map(input.sink_identifier, |item| ("SinkIdentifier", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.tag_keys,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_link(endpoint: String, input: Types.UpdateLinkInput) {
+  url = wire_url(endpoint, "/UpdateLink", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.identifier, |item| ("Identifier", Dynamic.Text(item.value))),
+            Option.map(input.include_tags, |item| ("IncludeTags", Dynamic.Bool(item.value))),
+            Option.map(
+              input.link_configuration,
+              |item| ("LinkConfiguration", encode_link_configuration(item)),
+            ),
+            Option.map(
+              input.resource_types,
+              |item| ("ResourceTypes", Dynamic.Items(List.map(item, |x| encode_resource_type(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type OamserviceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> OamserviceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  OamserviceClientConfig(region:, credentials:)
+}
+
+pub handler OamserviceClient(config: OamserviceClientConfig): Oamservice {
+  init(config: OamserviceClientConfig) { Self(config: config) }
+
+  suspend fn create_link(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateLink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_link(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateLink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateLink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreateLink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateLink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_link_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateLink",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ConflictException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ServiceQuotaExceededException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateLink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_sink(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateSink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_sink(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateSink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateSink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreateSink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateSink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_sink_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateSink",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ConflictException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ServiceQuotaExceededException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateSink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_link(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteLink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_link(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteLink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteLink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteLink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteLink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteLinkOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteLink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_sink(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteSink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_sink(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteSink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteSink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteSink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteSink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteSinkOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ConflictException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteSink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_link(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetLink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_link(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetLink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetLink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetLink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetLink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_link_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetLink",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetLink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_sink(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_sink(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetSink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_sink_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetSink",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_sink_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSinkPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_sink_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSinkPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSinkPolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetSinkPolicy", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSinkPolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_sink_policy_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetSinkPolicy",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSinkPolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_attached_links(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListAttachedLinks", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_attached_links(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListAttachedLinks", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListAttachedLinks",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListAttachedLinks", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListAttachedLinks", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_attached_links_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListAttachedLinks",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAttachedLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAttachedLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAttachedLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAttachedLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListAttachedLinks",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_links(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListLinks", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_links(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListLinks", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListLinks",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListLinks", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListLinks", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_links_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListLinks",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListLinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListLinks",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_sinks(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListSinks", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_sinks(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListSinks", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSinks",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListSinks", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListSinks", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_sinks_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListSinks",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSinks",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSinks",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_sink_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutSinkPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_sink_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutSinkPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutSinkPolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "PutSinkPolicy", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutSinkPolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_put_sink_policy_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "PutSinkPolicy",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "PutSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "PutSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "PutSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "PutSinkPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutSinkPolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TooManyTagsException") -> {
+          modeled = decode_too_many_tags_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_link(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateLink", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_link(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateLink", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateLink",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateLink", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateLink", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_link_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateLink",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceFault") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServiceFault(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InvalidParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingRequiredParameterException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.MissingRequiredParameterException(
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ResourceNotFoundException(
+              message: Option.map(
+                without_null(wire_key(doc, "Message")),
+                |item| Dynamic.string(item),
+              ),
+              amzn_error_type: Option.map(
+                without_null(
+                  Option.map(header_value(response.headers, "x-amzn-ErrorType", "single"), |v| v),
+                ),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateLink",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateLink",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

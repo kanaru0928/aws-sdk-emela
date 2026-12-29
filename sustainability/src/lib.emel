@@ -1,0 +1,1099 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AwsSustainabilityApiService {
+  suspend fn get_estimated_carbon_emissions(
+    input: Types.GetEstimatedCarbonEmissionsRequest,
+  ) -> Types.GetEstimatedCarbonEmissionsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_estimated_carbon_emissions_dimension_values(
+    input: Types.GetEstimatedCarbonEmissionsDimensionValuesRequest,
+  ) -> Types.GetEstimatedCarbonEmissionsDimensionValuesResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_estimated_water_allocation(
+    input: Types.GetEstimatedWaterAllocationRequest,
+  ) -> Types.GetEstimatedWaterAllocationResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_estimated_water_allocation_dimension_values(
+    input: Types.GetEstimatedWaterAllocationDimensionValuesRequest,
+  ) -> Types.GetEstimatedWaterAllocationDimensionValuesResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://api.sustainability.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://sustainability.us-gov.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\",\"signingRegion\":\"us-gov-west-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://sustainability-fips.us-gov.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\",\"signingRegion\":\"us-gov-west-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://sustainability-fips.global.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://sustainability.global.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4a\",\"signingRegionSet\":[\"*\"]},{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "sustainability",
+    region,
+    parameters,
+  )
+}
+
+fn encode_emissions_type(value: Types.EmissionsType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.EmissionsType.TotalLbmCarbonEmissions    -> Dynamic.Text("TOTAL_LBM_CARBON_EMISSIONS")
+    Types.EmissionsType.TotalMbmCarbonEmissions    -> Dynamic.Text("TOTAL_MBM_CARBON_EMISSIONS")
+    Types.EmissionsType.TotalScope1CarbonEmissions -> Dynamic.Text("TOTAL_SCOPE_1_CARBON_EMISSIONS")
+    Types.EmissionsType.TotalScope2LbmCarbonEmissions -> Dynamic.Text(
+      "TOTAL_SCOPE_2_LBM_CARBON_EMISSIONS",
+    )
+    Types.EmissionsType.TotalScope2MbmCarbonEmissions -> Dynamic.Text(
+      "TOTAL_SCOPE_2_MBM_CARBON_EMISSIONS",
+    )
+    Types.EmissionsType.TotalScope3LbmCarbonEmissions -> Dynamic.Text(
+      "TOTAL_SCOPE_3_LBM_CARBON_EMISSIONS",
+    )
+    Types.EmissionsType.TotalScope3MbmCarbonEmissions -> Dynamic.Text(
+      "TOTAL_SCOPE_3_MBM_CARBON_EMISSIONS",
+    )
+    Types.EmissionsType.Unknown(raw)               -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_filter_expression(value: Types.FilterExpression) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.dimensions,
+          |item| (
+            "Dimensions",
+            Dynamic.Fields(
+              Map.map_values(item, |x| Dynamic.Items(List.map(x, |x| Dynamic.Text(x.value)))),
+            ),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_time_granularity(value: Types.TimeGranularity) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TimeGranularity.YearlyCalendar    -> Dynamic.Text("YEARLY_CALENDAR")
+    Types.TimeGranularity.YearlyFiscal      -> Dynamic.Text("YEARLY_FISCAL")
+    Types.TimeGranularity.QuarterlyCalendar -> Dynamic.Text("QUARTERLY_CALENDAR")
+    Types.TimeGranularity.QuarterlyFiscal   -> Dynamic.Text("QUARTERLY_FISCAL")
+    Types.TimeGranularity.Monthly           -> Dynamic.Text("MONTHLY")
+    Types.TimeGranularity.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_granularity_configuration(value: Types.GranularityConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "FiscalYearStartMonth",
+            Dynamic.Number(Number.from_int(value.fiscal_year_start_month.value)),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dimension(value: Types.Dimension) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Dimension.UsageAccountId -> Dynamic.Text("USAGE_ACCOUNT_ID")
+    Types.Dimension.Region         -> Dynamic.Text("REGION")
+    Types.Dimension.Service        -> Dynamic.Text("SERVICE")
+    Types.Dimension.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_time_period(value: Types.TimePeriod) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            ("Start", Dynamic.Text(Scalar.format_timestamp(value.start.value, Scalar.DateTime))),
+          ),
+          Some(("End", Dynamic.Text(Scalar.format_timestamp(value.end.value, Scalar.DateTime)))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_water_allocation_type(value: Types.WaterAllocationType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.WaterAllocationType.TotalWaterWithdrawals -> Dynamic.Text("TOTAL_WATER_WITHDRAWALS")
+    Types.WaterAllocationType.Unknown(raw)          -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_get_estimated_carbon_emissions_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetEstimatedCarbonEmissionsResponse fails InvalidWire {
+  {
+    Types.GetEstimatedCarbonEmissionsResponse(
+      results: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Results")), InvalidWire)),
+        |x| decode_estimated_carbon_emissions(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_estimated_carbon_emissions(value: Dynamic.Dynamic) -> Types.EstimatedCarbonEmissions
+  fails InvalidWire {
+  {
+    Types.EstimatedCarbonEmissions(
+      time_period: decode_time_period(
+        Option.or_fail(without_null(wire_key(value, "TimePeriod")), InvalidWire),
+      ),
+      dimensions_values: Map.map_values(
+        wire_fields(Option.or_fail(without_null(wire_key(value, "DimensionsValues")), InvalidWire)),
+        |x| Types.DimensionValue(value: Dynamic.string(x)),
+      ),
+      model_version: Types.ModelVersion(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ModelVersion")), InvalidWire),
+        ),
+      ),
+      emissions_values: Map.map_values(
+        wire_fields(Option.or_fail(without_null(wire_key(value, "EmissionsValues")), InvalidWire)),
+        |x| decode_emissions(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_time_period(value: Dynamic.Dynamic) -> Types.TimePeriod fails InvalidWire {
+  {
+    Types.TimePeriod(
+      start: Types.Timestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "Start")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      end: Types.Timestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "End")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_emissions(value: Dynamic.Dynamic) -> Types.Emissions fails InvalidWire {
+  {
+    Types.Emissions(
+      value: Scalar.decode_float(
+        Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire),
+      ),
+      unit: decode_emissions_unit(
+        Option.or_fail(without_null(wire_key(value, "Unit")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_emissions_unit(value: Dynamic.Dynamic) -> Types.EmissionsUnit fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "MTCO2e" -> Types.EmissionsUnit.MtCo2e
+      raw      -> Types.EmissionsUnit.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_estimated_carbon_emissions_dimension_values_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetEstimatedCarbonEmissionsDimensionValuesResponse fails InvalidWire {
+  {
+    Types.GetEstimatedCarbonEmissionsDimensionValuesResponse(
+      results: Option.map(
+        without_null(wire_key(value, "Results")),
+        |item| List.map(wire_items(item), |x| decode_dimension_entry(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dimension_entry(value: Dynamic.Dynamic) -> Types.DimensionEntry fails InvalidWire {
+  {
+    Types.DimensionEntry(
+      dimension: decode_dimension(
+        Option.or_fail(without_null(wire_key(value, "Dimension")), InvalidWire),
+      ),
+      value: Types.DimensionValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dimension(value: Dynamic.Dynamic) -> Types.Dimension fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "USAGE_ACCOUNT_ID" -> Types.Dimension.UsageAccountId
+      "REGION"           -> Types.Dimension.Region
+      "SERVICE"          -> Types.Dimension.Service
+      raw                -> Types.Dimension.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_estimated_water_allocation_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetEstimatedWaterAllocationResponse fails InvalidWire {
+  {
+    Types.GetEstimatedWaterAllocationResponse(
+      results: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Results")), InvalidWire)),
+        |x| decode_estimated_water_allocation(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_estimated_water_allocation(value: Dynamic.Dynamic) -> Types.EstimatedWaterAllocation
+  fails InvalidWire {
+  {
+    Types.EstimatedWaterAllocation(
+      time_period: decode_time_period(
+        Option.or_fail(without_null(wire_key(value, "TimePeriod")), InvalidWire),
+      ),
+      dimensions_values: Map.map_values(
+        wire_fields(Option.or_fail(without_null(wire_key(value, "DimensionsValues")), InvalidWire)),
+        |x| Types.DimensionValue(value: Dynamic.string(x)),
+      ),
+      model_version: Types.ModelVersion(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ModelVersion")), InvalidWire),
+        ),
+      ),
+      allocation_values: Map.map_values(
+        wire_fields(Option.or_fail(without_null(wire_key(value, "AllocationValues")), InvalidWire)),
+        |x| decode_water_allocation(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_water_allocation(value: Dynamic.Dynamic) -> Types.WaterAllocation fails InvalidWire {
+  {
+    Types.WaterAllocation(
+      value: Scalar.decode_float(
+        Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire),
+      ),
+      unit: decode_water_allocation_unit(
+        Option.or_fail(without_null(wire_key(value, "Unit")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_water_allocation_unit(value: Dynamic.Dynamic) -> Types.WaterAllocationUnit
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "m3" -> Types.WaterAllocationUnit.CubicMeters
+      raw  -> Types.WaterAllocationUnit.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_estimated_water_allocation_dimension_values_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetEstimatedWaterAllocationDimensionValuesResponse fails InvalidWire {
+  {
+    Types.GetEstimatedWaterAllocationDimensionValuesResponse(
+      results: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Results")), InvalidWire)),
+        |x| decode_dimension_entry(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_estimated_carbon_emissions(
+  endpoint: String,
+  input: Types.GetEstimatedCarbonEmissionsRequest,
+) {
+  url = wire_url(endpoint, "/v1/estimated-carbon-emissions", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.emissions_types,
+              |item| (
+                "EmissionsTypes",
+                Dynamic.Items(List.map(item, |x| encode_emissions_type(x))),
+              ),
+            ),
+            Option.map(input.filter_by, |item| ("FilterBy", encode_filter_expression(item))),
+            Option.map(input.granularity, |item| ("Granularity", encode_time_granularity(item))),
+            Option.map(
+              input.granularity_configuration,
+              |item| ("GranularityConfiguration", encode_granularity_configuration(item)),
+            ),
+            Option.map(
+              input.group_by,
+              |item| ("GroupBy", Dynamic.Items(List.map(item, |x| encode_dimension(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.time_period, |item| ("TimePeriod", encode_time_period(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_estimated_carbon_emissions_dimension_values(
+  endpoint: String,
+  input: Types.GetEstimatedCarbonEmissionsDimensionValuesRequest,
+) {
+  url = wire_url(endpoint, "/v1/estimated-carbon-emissions-dimension-values", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.dimensions,
+              |item| ("Dimensions", Dynamic.Items(List.map(item, |x| encode_dimension(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.time_period, |item| ("TimePeriod", encode_time_period(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_estimated_water_allocation(
+  endpoint: String,
+  input: Types.GetEstimatedWaterAllocationRequest,
+) {
+  url = wire_url(endpoint, "/v1/estimated-water-allocation", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.allocation_types,
+              |item| (
+                "AllocationTypes",
+                Dynamic.Items(List.map(item, |x| encode_water_allocation_type(x))),
+              ),
+            ),
+            Option.map(input.filter_by, |item| ("FilterBy", encode_filter_expression(item))),
+            Option.map(input.granularity, |item| ("Granularity", encode_time_granularity(item))),
+            Option.map(
+              input.group_by,
+              |item| ("GroupBy", Dynamic.Items(List.map(item, |x| encode_dimension(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.time_period, |item| ("TimePeriod", encode_time_period(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_estimated_water_allocation_dimension_values(
+  endpoint: String,
+  input: Types.GetEstimatedWaterAllocationDimensionValuesRequest,
+) {
+  url = wire_url(endpoint, "/v1/estimated-water-allocation-dimension-values", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.dimensions,
+              |item| ("Dimensions", Dynamic.Items(List.map(item, |x| encode_dimension(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.time_period, |item| ("TimePeriod", encode_time_period(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AwsSustainabilityApiServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AwsSustainabilityApiServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AwsSustainabilityApiServiceClientConfig(region:, credentials:)
+}
+
+pub handler AwsSustainabilityApiServiceClient(
+  config: AwsSustainabilityApiServiceClientConfig,
+): AwsSustainabilityApiService {
+  init(config: AwsSustainabilityApiServiceClientConfig) { Self(config: config) }
+
+  suspend fn get_estimated_carbon_emissions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_estimated_carbon_emissions(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetEstimatedCarbonEmissions",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_estimated_carbon_emissions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_estimated_carbon_emissions_dimension_values(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_estimated_carbon_emissions_dimension_values(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetEstimatedCarbonEmissionsDimensionValues",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_estimated_carbon_emissions_dimension_values_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissionsDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissionsDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissionsDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedCarbonEmissionsDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetEstimatedCarbonEmissionsDimensionValues",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_estimated_water_allocation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_estimated_water_allocation(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetEstimatedWaterAllocation",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_estimated_water_allocation_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_estimated_water_allocation_dimension_values(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_estimated_water_allocation_dimension_values(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetEstimatedWaterAllocationDimensionValues",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_estimated_water_allocation_dimension_values_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocationDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocationDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocationDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEstimatedWaterAllocationDimensionValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetEstimatedWaterAllocationDimensionValues",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

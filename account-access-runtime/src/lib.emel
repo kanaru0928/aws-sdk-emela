@@ -1,0 +1,564 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSAccountAccessRuntime {
+  suspend fn get_role_credentials(
+    input: Types.GetRoleCredentialsRequest,
+  ) -> Types.GetRoleCredentialsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.UnauthorizedException | Types.ValidationException | ClientError
+  suspend fn list_roles(input: Types.ListRolesRequest) -> Types.ListRolesResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.UnauthorizedException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://account-access-runtime-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://account-access-runtime.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "",
+    region,
+    parameters,
+  )
+}
+
+fn encode_access_type(value: Types.AccessType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AccessType.ProgrammaticAccess -> Dynamic.Text("PROGRAMMATIC_ACCESS")
+    Types.AccessType.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_get_role_credentials_response(value: Dynamic.Dynamic) -> Types.GetRoleCredentialsResponse
+  fails InvalidWire {
+  {
+    Types.GetRoleCredentialsResponse(
+      credentials_details: Option.map(
+        without_null(wire_key(value, "credentialsDetails")),
+        |item| decode_credentials_details(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_credentials_details(value: Dynamic.Dynamic) -> Types.CredentialsDetails
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("programmaticAccess", item) -> Types.CredentialsDetails.ProgrammaticAccess(
+        decode_programmatic_access_details(item),
+      )
+      (tag, item) -> Types.CredentialsDetails.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_programmatic_access_details(value: Dynamic.Dynamic) -> Types.ProgrammaticAccessDetails
+  fails InvalidWire {
+  {
+    Types.ProgrammaticAccessDetails(
+      access_key_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "accessKeyId")), InvalidWire),
+      ),
+      secret_access_key: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "secretAccessKey")), InvalidWire),
+      ),
+      session_token: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "sessionToken")), InvalidWire),
+      ),
+      expires_at: Option.map(
+        without_null(wire_key(value, "expiresAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_unauthorized_exception(value: Dynamic.Dynamic) -> Types.UnauthorizedException
+  fails InvalidWire {
+  {
+    Types.UnauthorizedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_roles_response(value: Dynamic.Dynamic) -> Types.ListRolesResponse fails InvalidWire {
+  {
+    Types.ListRolesResponse(
+      roles: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "roles")), InvalidWire)),
+        |x| decode_access_details(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_details(value: Dynamic.Dynamic) -> Types.AccessDetails fails InvalidWire {
+  {
+    Types.AccessDetails(
+      account_id: Types.Account(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "accountId")), InvalidWire),
+        ),
+      ),
+      account_name: Option.map(
+        without_null(wire_key(value, "accountName")),
+        |item| Dynamic.string(item),
+      ),
+      role_arn: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "roleArn")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_role_credentials(endpoint: String, input: Types.GetRoleCredentialsRequest) {
+  url = wire_url(
+    endpoint,
+    "/access/credentials",
+    "",
+    [
+      (
+        "accessType",
+        Option.or(
+          Option.map(Option.map(input.access_type, |item| encode_access_type(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "roleArn",
+        Option.or(
+          Option.map(Option.map(input.role_arn, |item| Dynamic.Text(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "sessionDuration",
+        Option.or(
+          Option.map(
+            Option.map(input.session_duration, |item| Dynamic.Number(Number.from_int(item))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "sessionName",
+        Option.or(
+          Option.map(Option.map(input.session_name, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "tenantId",
+        Option.or(
+          Option.map(Option.map(input.tenant_id, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_roles(endpoint: String, input: Types.ListRolesRequest) {
+  url = wire_url(
+    endpoint,
+    "/access",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "tenantId",
+        Option.or(
+          Option.map(Option.map(input.tenant_id, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AWSAccountAccessRuntimeClientConfig(region: String, token: String)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[String],
+) -> AWSAccountAccessRuntimeClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  token = Auth.resolve(provider)
+  if String.trim(token) == "" { fail Auth.ConfigError }
+  Http.validate_header("Authorization", token) escape { _ -> fail Auth.ConfigError }
+  AWSAccountAccessRuntimeClientConfig(region:, token:)
+}
+
+pub handler AWSAccountAccessRuntimeClient(
+  config: AWSAccountAccessRuntimeClientConfig,
+): AWSAccountAccessRuntime {
+  init(config: AWSAccountAccessRuntimeClientConfig) { Self(config: config) }
+
+  suspend fn get_role_credentials(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetRoleCredentials", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_role_credentials(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetRoleCredentials", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      if List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "authorization") {
+        fail ClientError(operation: "GetRoleCredentials", kind: SmithyEmelaRuntime.Auth)
+      }
+      headers = [("Authorization", "Bearer #{self.config.token}"), ..headers]
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetRoleCredentials", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_role_credentials_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetRoleCredentials",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRoleCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRoleCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRoleCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnauthorizedException") -> {
+          modeled = decode_unauthorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRoleCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRoleCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetRoleCredentials",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_roles(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListRoles", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_roles(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListRoles", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      if List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "authorization") {
+        fail ClientError(operation: "ListRoles", kind: SmithyEmelaRuntime.Auth)
+      }
+      headers = [("Authorization", "Bearer #{self.config.token}"), ..headers]
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListRoles", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_roles_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListRoles",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRoles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRoles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnauthorizedException") -> {
+          modeled = decode_unauthorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRoles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRoles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRoles",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

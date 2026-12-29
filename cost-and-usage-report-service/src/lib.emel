@@ -1,0 +1,1437 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSOrigamiServiceGatewayService {
+  suspend fn delete_report_definition(
+    input: Types.DeleteReportDefinitionRequest,
+  ) -> Types.DeleteReportDefinitionResponse
+    fails Types.InternalErrorException | Types.ValidationException | ClientError
+  suspend fn describe_report_definitions(
+    input: Types.DescribeReportDefinitionsRequest,
+  ) -> Types.DescribeReportDefinitionsResponse
+    fails Types.InternalErrorException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InternalErrorException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn modify_report_definition(
+    input: Types.ModifyReportDefinitionRequest,
+  ) -> Types.ModifyReportDefinitionResponse
+    fails Types.InternalErrorException | Types.ValidationException | ClientError
+  suspend fn put_report_definition(
+    input: Types.PutReportDefinitionRequest,
+  ) -> Types.PutReportDefinitionResponse
+    fails Types.DuplicateReportNameException | Types.InternalErrorException | Types.ReportLimitReachedException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InternalErrorException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InternalErrorException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cur-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cur-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cur.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://cur.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "cur",
+    region,
+    parameters,
+  )
+}
+
+fn encode_delete_report_definition_request(
+  value: Types.DeleteReportDefinitionRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.report_name, |item| ("ReportName", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_report_definitions_request(
+  value: Types.DescribeReportDefinitionsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_tags_for_resource_request(value: Types.ListTagsForResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.report_name, |item| ("ReportName", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_modify_report_definition_request(
+  value: Types.ModifyReportDefinitionRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.report_name, |item| ("ReportName", Dynamic.Text(item.value))),
+          Option.map(
+            value.report_definition,
+            |item| ("ReportDefinition", encode_report_definition(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_report_definition(value: Types.ReportDefinition) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("ReportName", Dynamic.Text(value.report_name.value))),
+          Some(("TimeUnit", encode_time_unit(value.time_unit))),
+          Some(("Format", encode_report_format(value.format))),
+          Some(("Compression", encode_compression_format(value.compression))),
+          Some(
+            (
+              "AdditionalSchemaElements",
+              Dynamic.Items(
+                List.map(value.additional_schema_elements, |x| encode_schema_element(x)),
+              ),
+            ),
+          ),
+          Some(("S3Bucket", Dynamic.Text(value.s3bucket.value))),
+          Some(("S3Prefix", Dynamic.Text(value.s3prefix.value))),
+          Some(("S3Region", encode_aws_region(value.s3region))),
+          Option.map(
+            value.additional_artifacts,
+            |item| (
+              "AdditionalArtifacts",
+              Dynamic.Items(List.map(item, |x| encode_additional_artifact(x))),
+            ),
+          ),
+          Option.map(
+            value.refresh_closed_reports,
+            |item| ("RefreshClosedReports", Dynamic.Bool(item.value)),
+          ),
+          Option.map(
+            value.report_versioning,
+            |item| ("ReportVersioning", encode_report_versioning(item)),
+          ),
+          Option.map(value.billing_view_arn, |item| ("BillingViewArn", Dynamic.Text(item.value))),
+          Option.map(value.report_status, |item| ("ReportStatus", encode_report_status(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_time_unit(value: Types.TimeUnit) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TimeUnit.Hourly       -> Dynamic.Text("HOURLY")
+    Types.TimeUnit.Daily        -> Dynamic.Text("DAILY")
+    Types.TimeUnit.Monthly      -> Dynamic.Text("MONTHLY")
+    Types.TimeUnit.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_report_format(value: Types.ReportFormat) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ReportFormat.Csv          -> Dynamic.Text("textORcsv")
+    Types.ReportFormat.Parquet      -> Dynamic.Text("Parquet")
+    Types.ReportFormat.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_compression_format(value: Types.CompressionFormat) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.CompressionFormat.Zip          -> Dynamic.Text("ZIP")
+    Types.CompressionFormat.Gzip         -> Dynamic.Text("GZIP")
+    Types.CompressionFormat.Parquet      -> Dynamic.Text("Parquet")
+    Types.CompressionFormat.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_schema_element(value: Types.SchemaElement) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SchemaElement.Resources                   -> Dynamic.Text("RESOURCES")
+    Types.SchemaElement.SplitCostAllocationData     -> Dynamic.Text("SPLIT_COST_ALLOCATION_DATA")
+    Types.SchemaElement.ManualDiscountCompatibility -> Dynamic.Text("MANUAL_DISCOUNT_COMPATIBILITY")
+    Types.SchemaElement.Unknown(raw)                -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_aws_region(value: Types.AwsRegion) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AwsRegion.CapeTown           -> Dynamic.Text("af-south-1")
+    Types.AwsRegion.HongKong           -> Dynamic.Text("ap-east-1")
+    Types.AwsRegion.Mumbai             -> Dynamic.Text("ap-south-1")
+    Types.AwsRegion.Hyderabad          -> Dynamic.Text("ap-south-2")
+    Types.AwsRegion.Singapore          -> Dynamic.Text("ap-southeast-1")
+    Types.AwsRegion.Sydney             -> Dynamic.Text("ap-southeast-2")
+    Types.AwsRegion.Jakarta            -> Dynamic.Text("ap-southeast-3")
+    Types.AwsRegion.Tokyo              -> Dynamic.Text("ap-northeast-1")
+    Types.AwsRegion.Seoul              -> Dynamic.Text("ap-northeast-2")
+    Types.AwsRegion.Osaka              -> Dynamic.Text("ap-northeast-3")
+    Types.AwsRegion.CanadaCentral      -> Dynamic.Text("ca-central-1")
+    Types.AwsRegion.Frankfurt          -> Dynamic.Text("eu-central-1")
+    Types.AwsRegion.Zurich             -> Dynamic.Text("eu-central-2")
+    Types.AwsRegion.Ireland            -> Dynamic.Text("eu-west-1")
+    Types.AwsRegion.London             -> Dynamic.Text("eu-west-2")
+    Types.AwsRegion.Paris              -> Dynamic.Text("eu-west-3")
+    Types.AwsRegion.Stockholm          -> Dynamic.Text("eu-north-1")
+    Types.AwsRegion.Milano             -> Dynamic.Text("eu-south-1")
+    Types.AwsRegion.Spain              -> Dynamic.Text("eu-south-2")
+    Types.AwsRegion.Uae                -> Dynamic.Text("me-central-1")
+    Types.AwsRegion.Bahrain            -> Dynamic.Text("me-south-1")
+    Types.AwsRegion.SaoPaulo           -> Dynamic.Text("sa-east-1")
+    Types.AwsRegion.UsStandard         -> Dynamic.Text("us-east-1")
+    Types.AwsRegion.Ohio               -> Dynamic.Text("us-east-2")
+    Types.AwsRegion.NorthernCalifornia -> Dynamic.Text("us-west-1")
+    Types.AwsRegion.Oregon             -> Dynamic.Text("us-west-2")
+    Types.AwsRegion.Beijing            -> Dynamic.Text("cn-north-1")
+    Types.AwsRegion.Ningxia            -> Dynamic.Text("cn-northwest-1")
+    Types.AwsRegion.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_additional_artifact(value: Types.AdditionalArtifact) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.AdditionalArtifact.Redshift     -> Dynamic.Text("REDSHIFT")
+    Types.AdditionalArtifact.Quicksight   -> Dynamic.Text("QUICKSIGHT")
+    Types.AdditionalArtifact.Athena       -> Dynamic.Text("ATHENA")
+    Types.AdditionalArtifact.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_report_versioning(value: Types.ReportVersioning) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ReportVersioning.CreateNewReport -> Dynamic.Text("CREATE_NEW_REPORT")
+    Types.ReportVersioning.OverwriteReport -> Dynamic.Text("OVERWRITE_REPORT")
+    Types.ReportVersioning.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_report_status(value: Types.ReportStatus) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.last_delivery, |item| ("lastDelivery", Dynamic.Text(item.value))),
+        Option.map(value.last_status, |item| ("lastStatus", encode_last_status(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_last_status(value: Types.LastStatus) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.LastStatus.Success          -> Dynamic.Text("SUCCESS")
+    Types.LastStatus.ErrorPermissions -> Dynamic.Text("ERROR_PERMISSIONS")
+    Types.LastStatus.ErrorNoBucket    -> Dynamic.Text("ERROR_NO_BUCKET")
+    Types.LastStatus.Unknown(raw)     -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_put_report_definition_request(value: Types.PutReportDefinitionRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.report_definition,
+            |item| ("ReportDefinition", encode_report_definition(item)),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag_resource_request(value: Types.TagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.report_name, |item| ("ReportName", Dynamic.Text(item.value))),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_untag_resource_request(value: Types.UntagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.report_name, |item| ("ReportName", Dynamic.Text(item.value))),
+        Option.map(
+          value.tag_keys,
+          |item| ("TagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_delete_report_definition_response(
+  value: Dynamic.Dynamic,
+) -> Types.DeleteReportDefinitionResponse fails InvalidWire {
+  {
+    Types.DeleteReportDefinitionResponse(
+      response_message: Option.map(
+        without_null(wire_key(value, "ResponseMessage")),
+        |item| Types.DeleteResponseMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_error_exception(value: Dynamic.Dynamic) -> Types.InternalErrorException
+  fails InvalidWire {
+  {
+    Types.InternalErrorException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_report_definitions_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeReportDefinitionsResponse fails InvalidWire {
+  {
+    Types.DescribeReportDefinitionsResponse(
+      report_definitions: Option.map(
+        without_null(wire_key(value, "ReportDefinitions")),
+        |item| List.map(wire_items(item), |x| decode_report_definition(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_definition(value: Dynamic.Dynamic) -> Types.ReportDefinition fails InvalidWire {
+  {
+    Types.ReportDefinition(
+      report_name: Types.ReportName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ReportName")), InvalidWire),
+        ),
+      ),
+      time_unit: decode_time_unit(
+        Option.or_fail(without_null(wire_key(value, "TimeUnit")), InvalidWire),
+      ),
+      format: decode_report_format(
+        Option.or_fail(without_null(wire_key(value, "Format")), InvalidWire),
+      ),
+      compression: decode_compression_format(
+        Option.or_fail(without_null(wire_key(value, "Compression")), InvalidWire),
+      ),
+      additional_schema_elements: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "AdditionalSchemaElements")), InvalidWire),
+        ),
+        |x| decode_schema_element(x),
+      ),
+      s3bucket: Types.S3bucket(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "S3Bucket")), InvalidWire),
+        ),
+      ),
+      s3prefix: Types.S3prefix(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "S3Prefix")), InvalidWire),
+        ),
+      ),
+      s3region: decode_aws_region(
+        Option.or_fail(without_null(wire_key(value, "S3Region")), InvalidWire),
+      ),
+      additional_artifacts: Option.map(
+        without_null(wire_key(value, "AdditionalArtifacts")),
+        |item| List.map(wire_items(item), |x| decode_additional_artifact(x)),
+      ),
+      refresh_closed_reports: Option.map(
+        without_null(wire_key(value, "RefreshClosedReports")),
+        |item| Types.RefreshClosedReports(value: Dynamic.bool(item)),
+      ),
+      report_versioning: Option.map(
+        without_null(wire_key(value, "ReportVersioning")),
+        |item| decode_report_versioning(item),
+      ),
+      billing_view_arn: Option.map(
+        without_null(wire_key(value, "BillingViewArn")),
+        |item| Types.BillingViewArn(value: Dynamic.string(item)),
+      ),
+      report_status: Option.map(
+        without_null(wire_key(value, "ReportStatus")),
+        |item| decode_report_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_time_unit(value: Dynamic.Dynamic) -> Types.TimeUnit fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HOURLY"  -> Types.TimeUnit.Hourly
+      "DAILY"   -> Types.TimeUnit.Daily
+      "MONTHLY" -> Types.TimeUnit.Monthly
+      raw       -> Types.TimeUnit.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_format(value: Dynamic.Dynamic) -> Types.ReportFormat fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "textORcsv" -> Types.ReportFormat.Csv
+      "Parquet"   -> Types.ReportFormat.Parquet
+      raw         -> Types.ReportFormat.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_compression_format(value: Dynamic.Dynamic) -> Types.CompressionFormat fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ZIP"     -> Types.CompressionFormat.Zip
+      "GZIP"    -> Types.CompressionFormat.Gzip
+      "Parquet" -> Types.CompressionFormat.Parquet
+      raw       -> Types.CompressionFormat.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_schema_element(value: Dynamic.Dynamic) -> Types.SchemaElement fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "RESOURCES"                     -> Types.SchemaElement.Resources
+      "SPLIT_COST_ALLOCATION_DATA"    -> Types.SchemaElement.SplitCostAllocationData
+      "MANUAL_DISCOUNT_COMPATIBILITY" -> Types.SchemaElement.ManualDiscountCompatibility
+      raw                             -> Types.SchemaElement.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_aws_region(value: Dynamic.Dynamic) -> Types.AwsRegion fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "af-south-1"     -> Types.AwsRegion.CapeTown
+      "ap-east-1"      -> Types.AwsRegion.HongKong
+      "ap-south-1"     -> Types.AwsRegion.Mumbai
+      "ap-south-2"     -> Types.AwsRegion.Hyderabad
+      "ap-southeast-1" -> Types.AwsRegion.Singapore
+      "ap-southeast-2" -> Types.AwsRegion.Sydney
+      "ap-southeast-3" -> Types.AwsRegion.Jakarta
+      "ap-northeast-1" -> Types.AwsRegion.Tokyo
+      "ap-northeast-2" -> Types.AwsRegion.Seoul
+      "ap-northeast-3" -> Types.AwsRegion.Osaka
+      "ca-central-1"   -> Types.AwsRegion.CanadaCentral
+      "eu-central-1"   -> Types.AwsRegion.Frankfurt
+      "eu-central-2"   -> Types.AwsRegion.Zurich
+      "eu-west-1"      -> Types.AwsRegion.Ireland
+      "eu-west-2"      -> Types.AwsRegion.London
+      "eu-west-3"      -> Types.AwsRegion.Paris
+      "eu-north-1"     -> Types.AwsRegion.Stockholm
+      "eu-south-1"     -> Types.AwsRegion.Milano
+      "eu-south-2"     -> Types.AwsRegion.Spain
+      "me-central-1"   -> Types.AwsRegion.Uae
+      "me-south-1"     -> Types.AwsRegion.Bahrain
+      "sa-east-1"      -> Types.AwsRegion.SaoPaulo
+      "us-east-1"      -> Types.AwsRegion.UsStandard
+      "us-east-2"      -> Types.AwsRegion.Ohio
+      "us-west-1"      -> Types.AwsRegion.NorthernCalifornia
+      "us-west-2"      -> Types.AwsRegion.Oregon
+      "cn-north-1"     -> Types.AwsRegion.Beijing
+      "cn-northwest-1" -> Types.AwsRegion.Ningxia
+      raw              -> Types.AwsRegion.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_additional_artifact(value: Dynamic.Dynamic) -> Types.AdditionalArtifact
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "REDSHIFT"   -> Types.AdditionalArtifact.Redshift
+      "QUICKSIGHT" -> Types.AdditionalArtifact.Quicksight
+      "ATHENA"     -> Types.AdditionalArtifact.Athena
+      raw          -> Types.AdditionalArtifact.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_versioning(value: Dynamic.Dynamic) -> Types.ReportVersioning fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CREATE_NEW_REPORT" -> Types.ReportVersioning.CreateNewReport
+      "OVERWRITE_REPORT"  -> Types.ReportVersioning.OverwriteReport
+      raw                 -> Types.ReportVersioning.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_status(value: Dynamic.Dynamic) -> Types.ReportStatus fails InvalidWire {
+  {
+    Types.ReportStatus(
+      last_delivery: Option.map(
+        without_null(wire_key(value, "lastDelivery")),
+        |item| Types.LastDelivery(value: Dynamic.string(item)),
+      ),
+      last_status: Option.map(
+        without_null(wire_key(value, "lastStatus")),
+        |item| decode_last_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_last_status(value: Dynamic.Dynamic) -> Types.LastStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SUCCESS"           -> Types.LastStatus.Success
+      "ERROR_PERMISSIONS" -> Types.LastStatus.ErrorPermissions
+      "ERROR_NO_BUCKET"   -> Types.LastStatus.ErrorNoBucket
+      raw                 -> Types.LastStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_duplicate_report_name_exception(
+  value: Dynamic.Dynamic,
+) -> Types.DuplicateReportNameException fails InvalidWire {
+  {
+    Types.DuplicateReportNameException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_limit_reached_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ReportLimitReachedException fails InvalidWire {
+  {
+    Types.ReportLimitReachedException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_delete_report_definition(endpoint: String, input: Types.DeleteReportDefinitionRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "DeleteReportDefinition",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_report_definition_request(input)),
+  )
+}
+
+fn request_describe_report_definitions(
+  endpoint: String,
+  input: Types.DescribeReportDefinitionsRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "DescribeReportDefinitions",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_report_definitions_request(input)),
+  )
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "ListTagsForResource",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tags_for_resource_request(input)),
+  )
+}
+
+fn request_modify_report_definition(endpoint: String, input: Types.ModifyReportDefinitionRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "ModifyReportDefinition",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_modify_report_definition_request(input)),
+  )
+}
+
+fn request_put_report_definition(endpoint: String, input: Types.PutReportDefinitionRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "PutReportDefinition",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_put_report_definition_request(input)),
+  )
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AWSOrigamiServiceGatewayService", "TagResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_tag_resource_request(input)),
+  )
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSOrigamiServiceGatewayService",
+    "UntagResource",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_untag_resource_request(input)),
+  )
+}
+
+pub opaque type AWSOrigamiServiceGatewayServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSOrigamiServiceGatewayServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSOrigamiServiceGatewayServiceClientConfig(region:, credentials:)
+}
+
+pub handler AWSOrigamiServiceGatewayServiceClient(
+  config: AWSOrigamiServiceGatewayServiceClientConfig,
+): AWSOrigamiServiceGatewayService {
+  init(config: AWSOrigamiServiceGatewayServiceClientConfig) { Self(config: config) }
+
+  suspend fn delete_report_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_report_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteReportDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteReportDefinition", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteReportDefinition", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_delete_report_definition_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DeleteReportDefinition",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteReportDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_report_definitions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DescribeReportDefinitions",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_describe_report_definitions(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DescribeReportDefinitions",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeReportDefinitions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeReportDefinitions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeReportDefinitions",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_report_definitions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeReportDefinitions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeReportDefinitions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeReportDefinitions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn modify_report_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ModifyReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_modify_report_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ModifyReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ModifyReportDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ModifyReportDefinition", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ModifyReportDefinition", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.ModifyReportDefinitionResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ModifyReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ModifyReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ModifyReportDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_report_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_report_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutReportDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutReportDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "PutReportDefinition", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutReportDefinition", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.PutReportDefinitionResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DuplicateReportNameException") -> {
+          modeled = decode_duplicate_report_name_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ReportLimitReachedException") -> {
+          modeled = decode_report_limit_reached_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutReportDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutReportDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalErrorException") -> {
+          modeled = decode_internal_error_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

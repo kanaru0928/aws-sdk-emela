@@ -1,0 +1,4546 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect PaymentCryptographyDataPlane {
+  suspend fn decrypt_data(input: Types.DecryptDataInput) -> Types.DecryptDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn encrypt_data(input: Types.EncryptDataInput) -> Types.EncryptDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_as2805kek_validation(
+    input: Types.GenerateAs2805kekValidationInput,
+  ) -> Types.GenerateAs2805kekValidationOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_auth_request_cryptogram(
+    input: Types.GenerateAuthRequestCryptogramInput,
+  ) -> Types.GenerateAuthRequestCryptogramOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_card_validation_data(
+    input: Types.GenerateCardValidationDataInput,
+  ) -> Types.GenerateCardValidationDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_mac(input: Types.GenerateMacInput) -> Types.GenerateMacOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_mac_emv_pin_change(
+    input: Types.GenerateMacEmvPinChangeInput,
+  ) -> Types.GenerateMacEmvPinChangeOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn generate_pin_data(input: Types.GeneratePinDataInput) -> Types.GeneratePinDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn re_encrypt_data(input: Types.ReEncryptDataInput) -> Types.ReEncryptDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn translate_key_material(
+    input: Types.TranslateKeyMaterialInput,
+  ) -> Types.TranslateKeyMaterialOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn translate_pin_data(input: Types.TranslatePinDataInput) -> Types.TranslatePinDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn verify_auth_request_cryptogram(
+    input: Types.VerifyAuthRequestCryptogramInput,
+  ) -> Types.VerifyAuthRequestCryptogramOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | Types.VerificationFailedException | ClientError
+  suspend fn verify_card_validation_data(
+    input: Types.VerifyCardValidationDataInput,
+  ) -> Types.VerifyCardValidationDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | Types.VerificationFailedException | ClientError
+  suspend fn verify_mac(input: Types.VerifyMacInput) -> Types.VerifyMacOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | Types.VerificationFailedException | ClientError
+  suspend fn verify_pin_data(input: Types.VerifyPinDataInput) -> Types.VerifyPinDataOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | Types.VerificationFailedException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dataplane.payment-cryptography-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dataplane.payment-cryptography-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dataplane.payment-cryptography.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dataplane.payment-cryptography.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "payment-cryptography",
+    region,
+    parameters,
+  )
+}
+
+fn encode_encryption_decryption_attributes(
+  value: Types.EncryptionDecryptionAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.EncryptionDecryptionAttributes.Symmetric(item) -> Dynamic.object(
+        [("Symmetric", encode_symmetric_encryption_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.Asymmetric(item) -> Dynamic.object(
+        [("Asymmetric", encode_asymmetric_encryption_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.Dukpt(item) -> Dynamic.object(
+        [("Dukpt", encode_dukpt_encryption_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.Emv(item) -> Dynamic.object(
+        [("Emv", encode_emv_encryption_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.ZkaEncrypt(item) -> Dynamic.object(
+        [("ZkaEncrypt", encode_zka_encrypt_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.ZkaDecrypt(item) -> Dynamic.object(
+        [("ZkaDecrypt", encode_zka_decrypt_attributes(item))],
+      )
+      Types.EncryptionDecryptionAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_symmetric_encryption_attributes(
+  value: Types.SymmetricEncryptionAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Mode", encode_encryption_mode(value.mode))),
+        Option.map(
+          value.initialization_vector,
+          |item| ("InitializationVector", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.padding_type, |item| ("PaddingType", encode_padding_type(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_encryption_mode(value: Types.EncryptionMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.EncryptionMode.Ecb          -> Dynamic.Text("ECB")
+    Types.EncryptionMode.Cbc          -> Dynamic.Text("CBC")
+    Types.EncryptionMode.Cfb          -> Dynamic.Text("CFB")
+    Types.EncryptionMode.Cfb1         -> Dynamic.Text("CFB1")
+    Types.EncryptionMode.Cfb8         -> Dynamic.Text("CFB8")
+    Types.EncryptionMode.Cfb64        -> Dynamic.Text("CFB64")
+    Types.EncryptionMode.Cfb128       -> Dynamic.Text("CFB128")
+    Types.EncryptionMode.Ofb          -> Dynamic.Text("OFB")
+    Types.EncryptionMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_padding_type(value: Types.PaddingType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PaddingType.Pkcs1        -> Dynamic.Text("PKCS1")
+    Types.PaddingType.OaepSha1     -> Dynamic.Text("OAEP_SHA1")
+    Types.PaddingType.OaepSha256   -> Dynamic.Text("OAEP_SHA256")
+    Types.PaddingType.OaepSha512   -> Dynamic.Text("OAEP_SHA512")
+    Types.PaddingType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_asymmetric_encryption_attributes(
+  value: Types.AsymmetricEncryptionAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.padding_type, |item| ("PaddingType", encode_padding_type(item)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dukpt_encryption_attributes(value: Types.DukptEncryptionAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("KeySerialNumber", Dynamic.Text(value.key_serial_number.value))),
+        Option.map(value.mode, |item| ("Mode", encode_dukpt_encryption_mode(item))),
+        Option.map(
+          value.dukpt_key_derivation_type,
+          |item| ("DukptKeyDerivationType", encode_dukpt_derivation_type(item)),
+        ),
+        Option.map(
+          value.dukpt_key_variant,
+          |item| ("DukptKeyVariant", encode_dukpt_key_variant(item)),
+        ),
+        Option.map(
+          value.initialization_vector,
+          |item| ("InitializationVector", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dukpt_encryption_mode(value: Types.DukptEncryptionMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DukptEncryptionMode.Ecb          -> Dynamic.Text("ECB")
+    Types.DukptEncryptionMode.Cbc          -> Dynamic.Text("CBC")
+    Types.DukptEncryptionMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_dukpt_derivation_type(value: Types.DukptDerivationType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DukptDerivationType.Tdes2key     -> Dynamic.Text("TDES_2KEY")
+    Types.DukptDerivationType.Tdes3key     -> Dynamic.Text("TDES_3KEY")
+    Types.DukptDerivationType.Aes128       -> Dynamic.Text("AES_128")
+    Types.DukptDerivationType.Aes192       -> Dynamic.Text("AES_192")
+    Types.DukptDerivationType.Aes256       -> Dynamic.Text("AES_256")
+    Types.DukptDerivationType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_dukpt_key_variant(value: Types.DukptKeyVariant) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DukptKeyVariant.Bidirectional -> Dynamic.Text("BIDIRECTIONAL")
+    Types.DukptKeyVariant.Request       -> Dynamic.Text("REQUEST")
+    Types.DukptKeyVariant.Response      -> Dynamic.Text("RESPONSE")
+    Types.DukptKeyVariant.Unknown(raw)  -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_emv_encryption_attributes(value: Types.EmvEncryptionAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "MajorKeyDerivationMode",
+            encode_emv_major_key_derivation_mode(value.major_key_derivation_mode),
+          ),
+        ),
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(("SessionDerivationData", Dynamic.Text(value.session_derivation_data.value))),
+        Option.map(value.mode, |item| ("Mode", encode_emv_encryption_mode(item))),
+        Option.map(
+          value.initialization_vector,
+          |item| ("InitializationVector", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_emv_major_key_derivation_mode(value: Types.EmvMajorKeyDerivationMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.EmvMajorKeyDerivationMode.EmvOptionA   -> Dynamic.Text("EMV_OPTION_A")
+    Types.EmvMajorKeyDerivationMode.EmvOptionB   -> Dynamic.Text("EMV_OPTION_B")
+    Types.EmvMajorKeyDerivationMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_emv_encryption_mode(value: Types.EmvEncryptionMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.EmvEncryptionMode.Ecb          -> Dynamic.Text("ECB")
+    Types.EmvEncryptionMode.Cbc          -> Dynamic.Text("CBC")
+    Types.EmvEncryptionMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_zka_encrypt_attributes(value: Types.ZkaEncryptAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Mode", encode_zka_encryption_mode(value.mode))),
+        Option.map(value.random_value, |item| ("RandomValue", Dynamic.Text(item.value))),
+        Option.map(
+          value.initialization_vector,
+          |item| ("InitializationVector", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_zka_encryption_mode(value: Types.ZkaEncryptionMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ZkaEncryptionMode.Cbc          -> Dynamic.Text("CBC")
+    Types.ZkaEncryptionMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_zka_decrypt_attributes(value: Types.ZkaDecryptAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Mode", encode_zka_encryption_mode(value.mode))),
+        Some(("RandomValue", Dynamic.Text(value.random_value.value))),
+        Option.map(
+          value.initialization_vector,
+          |item| ("InitializationVector", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_wrapped_key(value: Types.WrappedKey) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("WrappedKeyMaterial", encode_wrapped_key_material(value.wrapped_key_material))),
+          Option.map(
+            value.key_check_value_algorithm,
+            |item| ("KeyCheckValueAlgorithm", encode_key_check_value_algorithm(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_wrapped_key_material(value: Types.WrappedKeyMaterial) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.WrappedKeyMaterial.Tr31keyBlock(item) -> Dynamic.object(
+        [("Tr31KeyBlock", Dynamic.Text(item.value))],
+      )
+      Types.WrappedKeyMaterial.DiffieHellmanSymmetricKey(item) -> Dynamic.object(
+        [("DiffieHellmanSymmetricKey", encode_ecdh_derivation_attributes(item))],
+      )
+      Types.WrappedKeyMaterial.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_ecdh_derivation_attributes(value: Types.EcdhDerivationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "CertificateAuthorityPublicKeyIdentifier",
+            Dynamic.Text(value.certificate_authority_public_key_identifier.value),
+          ),
+        ),
+        Some(("PublicKeyCertificate", Dynamic.Text(value.public_key_certificate.value))),
+        Some(("KeyAlgorithm", encode_symmetric_key_algorithm(value.key_algorithm))),
+        Some(
+          ("KeyDerivationFunction", encode_key_derivation_function(value.key_derivation_function)),
+        ),
+        Some(
+          (
+            "KeyDerivationHashAlgorithm",
+            encode_key_derivation_hash_algorithm(value.key_derivation_hash_algorithm),
+          ),
+        ),
+        Some(("SharedInformation", Dynamic.Text(value.shared_information.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_symmetric_key_algorithm(value: Types.SymmetricKeyAlgorithm) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SymmetricKeyAlgorithm.Tdes2key     -> Dynamic.Text("TDES_2KEY")
+    Types.SymmetricKeyAlgorithm.Tdes3key     -> Dynamic.Text("TDES_3KEY")
+    Types.SymmetricKeyAlgorithm.Aes128       -> Dynamic.Text("AES_128")
+    Types.SymmetricKeyAlgorithm.Aes192       -> Dynamic.Text("AES_192")
+    Types.SymmetricKeyAlgorithm.Aes256       -> Dynamic.Text("AES_256")
+    Types.SymmetricKeyAlgorithm.HmacSha256   -> Dynamic.Text("HMAC_SHA256")
+    Types.SymmetricKeyAlgorithm.HmacSha384   -> Dynamic.Text("HMAC_SHA384")
+    Types.SymmetricKeyAlgorithm.HmacSha512   -> Dynamic.Text("HMAC_SHA512")
+    Types.SymmetricKeyAlgorithm.HmacSha224   -> Dynamic.Text("HMAC_SHA224")
+    Types.SymmetricKeyAlgorithm.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_key_derivation_function(value: Types.KeyDerivationFunction) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.KeyDerivationFunction.NistSp800    -> Dynamic.Text("NIST_SP800")
+    Types.KeyDerivationFunction.AnsiX963     -> Dynamic.Text("ANSI_X963")
+    Types.KeyDerivationFunction.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_key_derivation_hash_algorithm(value: Types.KeyDerivationHashAlgorithm) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.KeyDerivationHashAlgorithm.Sha256       -> Dynamic.Text("SHA_256")
+    Types.KeyDerivationHashAlgorithm.Sha384       -> Dynamic.Text("SHA_384")
+    Types.KeyDerivationHashAlgorithm.Sha512       -> Dynamic.Text("SHA_512")
+    Types.KeyDerivationHashAlgorithm.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_key_check_value_algorithm(value: Types.KeyCheckValueAlgorithm) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.KeyCheckValueAlgorithm.Cmac         -> Dynamic.Text("CMAC")
+    Types.KeyCheckValueAlgorithm.AnsiX924     -> Dynamic.Text("ANSI_X9_24")
+    Types.KeyCheckValueAlgorithm.Hmac         -> Dynamic.Text("HMAC")
+    Types.KeyCheckValueAlgorithm.Sha1         -> Dynamic.Text("SHA_1")
+    Types.KeyCheckValueAlgorithm.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_as2805kek_validation_type(value: Types.As2805kekValidationType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.As2805kekValidationType.As2805kekValidationTypeKekValidationRequest(
+        item,
+      ) -> Dynamic.object([("KekValidationRequest", encode_kek_validation_request(item))])
+      Types.As2805kekValidationType.As2805kekValidationTypeKekValidationResponse(
+        item,
+      ) -> Dynamic.object([("KekValidationResponse", encode_kek_validation_response(item))])
+      Types.As2805kekValidationType.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_kek_validation_request(value: Types.KekValidationRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DeriveKeyAlgorithm", encode_symmetric_key_algorithm(value.derive_key_algorithm))),
+        Option.map(
+          value.random_key_max_length,
+          |item| ("RandomKeyMaxLength", encode_random_key_max_length(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_random_key_max_length(value: Types.RandomKeyMaxLength) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.RandomKeyMaxLength.Bytes8       -> Dynamic.Text("BYTES_8")
+    Types.RandomKeyMaxLength.Bytes16      -> Dynamic.Text("BYTES_16")
+    Types.RandomKeyMaxLength.Bytes24      -> Dynamic.Text("BYTES_24")
+    Types.RandomKeyMaxLength.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_kek_validation_response(value: Types.KekValidationResponse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("RandomKeySend", Dynamic.Text(value.random_key_send.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_random_key_send_variant_mask(value: Types.RandomKeySendVariantMask) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.RandomKeySendVariantMask.VariantMask82c0 -> Dynamic.Text("VARIANT_MASK_82C0")
+    Types.RandomKeySendVariantMask.VariantMask82   -> Dynamic.Text("VARIANT_MASK_82")
+    Types.RandomKeySendVariantMask.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_major_key_derivation_mode(value: Types.MajorKeyDerivationMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.MajorKeyDerivationMode.EmvOptionA   -> Dynamic.Text("EMV_OPTION_A")
+    Types.MajorKeyDerivationMode.EmvOptionB   -> Dynamic.Text("EMV_OPTION_B")
+    Types.MajorKeyDerivationMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_session_key_derivation(value: Types.SessionKeyDerivation) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.SessionKeyDerivation.EmvCommon(item) -> Dynamic.object(
+        [("EmvCommon", encode_session_key_emv_common(item))],
+      )
+      Types.SessionKeyDerivation.Mastercard(item) -> Dynamic.object(
+        [("Mastercard", encode_session_key_mastercard(item))],
+      )
+      Types.SessionKeyDerivation.Emv2000(item) -> Dynamic.object(
+        [("Emv2000", encode_session_key_emv2000(item))],
+      )
+      Types.SessionKeyDerivation.Amex(item) -> Dynamic.object(
+        [("Amex", encode_session_key_amex(item))],
+      )
+      Types.SessionKeyDerivation.Visa(item) -> Dynamic.object(
+        [("Visa", encode_session_key_visa(item))],
+      )
+      Types.SessionKeyDerivation.UnionPay(item) -> Dynamic.object(
+        [("UnionPay", encode_session_key_union_pay(item))],
+      )
+      Types.SessionKeyDerivation.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_session_key_emv_common(value: Types.SessionKeyEmvCommon) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_session_key_mastercard(value: Types.SessionKeyMastercard) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+        Some(("UnpredictableNumber", Dynamic.Text(value.unpredictable_number.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_session_key_emv2000(value: Types.SessionKeyEmv2000) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_session_key_amex(value: Types.SessionKeyAmex) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_session_key_visa(value: Types.SessionKeyVisa) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_session_key_union_pay(value: Types.SessionKeyUnionPay) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_card_generation_attributes(value: Types.CardGenerationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.CardGenerationAttributes.CardGenerationAttributesAmexCardSecurityCodeVersion1(
+        item,
+      ) -> Dynamic.object(
+        [("AmexCardSecurityCodeVersion1", encode_amex_card_security_code_version1(item))],
+      )
+      Types.CardGenerationAttributes.CardGenerationAttributesAmexCardSecurityCodeVersion2(
+        item,
+      ) -> Dynamic.object(
+        [("AmexCardSecurityCodeVersion2", encode_amex_card_security_code_version2(item))],
+      )
+      Types.CardGenerationAttributes.CardGenerationAttributesCardVerificationValue1(
+        item,
+      ) -> Dynamic.object([("CardVerificationValue1", encode_card_verification_value1(item))])
+      Types.CardGenerationAttributes.CardGenerationAttributesCardVerificationValue2(
+        item,
+      ) -> Dynamic.object([("CardVerificationValue2", encode_card_verification_value2(item))])
+      Types.CardGenerationAttributes.CardGenerationAttributesCardHolderVerificationValue(
+        item,
+      ) -> Dynamic.object(
+        [("CardHolderVerificationValue", encode_card_holder_verification_value(item))],
+      )
+      Types.CardGenerationAttributes.CardGenerationAttributesDynamicCardVerificationCode(
+        item,
+      ) -> Dynamic.object(
+        [("DynamicCardVerificationCode", encode_dynamic_card_verification_code(item))],
+      )
+      Types.CardGenerationAttributes.CardGenerationAttributesDynamicCardVerificationValue(
+        item,
+      ) -> Dynamic.object(
+        [("DynamicCardVerificationValue", encode_dynamic_card_verification_value(item))],
+      )
+      Types.CardGenerationAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_amex_card_security_code_version1(
+  value: Types.AmexCardSecurityCodeVersion1,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_amex_card_security_code_version2(
+  value: Types.AmexCardSecurityCodeVersion2,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value))),
+        Some(("ServiceCode", Dynamic.Text(value.service_code.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_card_verification_value1(value: Types.CardVerificationValue1) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value))),
+        Some(("ServiceCode", Dynamic.Text(value.service_code.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_card_verification_value2(value: Types.CardVerificationValue2) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_card_holder_verification_value(
+  value: Types.CardHolderVerificationValue,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("UnpredictableNumber", Dynamic.Text(value.unpredictable_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dynamic_card_verification_code(
+  value: Types.DynamicCardVerificationCode,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("UnpredictableNumber", Dynamic.Text(value.unpredictable_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+        Some(("TrackData", Dynamic.Text(value.track_data.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dynamic_card_verification_value(
+  value: Types.DynamicCardVerificationValue,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value))),
+        Some(("ServiceCode", Dynamic.Text(value.service_code.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_mac_attributes(value: Types.MacAttributes) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.MacAttributes.Algorithm(item) -> Dynamic.object(
+        [("Algorithm", encode_mac_algorithm(item))],
+      )
+      Types.MacAttributes.EmvMac(item) -> Dynamic.object(
+        [("EmvMac", encode_mac_algorithm_emv(item))],
+      )
+      Types.MacAttributes.DukptIso9797algorithm1(item) -> Dynamic.object(
+        [("DukptIso9797Algorithm1", encode_mac_algorithm_dukpt(item))],
+      )
+      Types.MacAttributes.DukptIso9797algorithm3(item) -> Dynamic.object(
+        [("DukptIso9797Algorithm3", encode_mac_algorithm_dukpt(item))],
+      )
+      Types.MacAttributes.DukptCmac(item) -> Dynamic.object(
+        [("DukptCmac", encode_mac_algorithm_dukpt(item))],
+      )
+      Types.MacAttributes.ZkaGenerate(item) -> Dynamic.object(
+        [("ZkaGenerate", encode_mac_algorithm_zka_generate(item))],
+      )
+      Types.MacAttributes.ZkaVerify(item) -> Dynamic.object(
+        [("ZkaVerify", encode_mac_algorithm_zka_verify(item))],
+      )
+      Types.MacAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_mac_algorithm(value: Types.MacAlgorithm) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MacAlgorithm.Iso9797Algorithm1 -> Dynamic.Text("ISO9797_ALGORITHM1")
+    Types.MacAlgorithm.Iso9797Algorithm3 -> Dynamic.Text("ISO9797_ALGORITHM3")
+    Types.MacAlgorithm.Cmac              -> Dynamic.Text("CMAC")
+    Types.MacAlgorithm.Hmac              -> Dynamic.Text("HMAC")
+    Types.MacAlgorithm.HmacSha224        -> Dynamic.Text("HMAC_SHA224")
+    Types.MacAlgorithm.HmacSha256        -> Dynamic.Text("HMAC_SHA256")
+    Types.MacAlgorithm.HmacSha384        -> Dynamic.Text("HMAC_SHA384")
+    Types.MacAlgorithm.HmacSha512        -> Dynamic.Text("HMAC_SHA512")
+    Types.MacAlgorithm.As280541          -> Dynamic.Text("AS2805_4_1")
+    Types.MacAlgorithm.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_mac_algorithm_emv(value: Types.MacAlgorithmEmv) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "MajorKeyDerivationMode",
+              encode_major_key_derivation_mode(value.major_key_derivation_mode),
+            ),
+          ),
+          Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+          Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+          Some(
+            (
+              "SessionKeyDerivationMode",
+              encode_session_key_derivation_mode(value.session_key_derivation_mode),
+            ),
+          ),
+          Some(
+            (
+              "SessionKeyDerivationValue",
+              encode_session_key_derivation_value(value.session_key_derivation_value),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_session_key_derivation_mode(value: Types.SessionKeyDerivationMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SessionKeyDerivationMode.EmvCommonSessionKey  -> Dynamic.Text("EMV_COMMON_SESSION_KEY")
+    Types.SessionKeyDerivationMode.Emv2000              -> Dynamic.Text("EMV2000")
+    Types.SessionKeyDerivationMode.Amex                 -> Dynamic.Text("AMEX")
+    Types.SessionKeyDerivationMode.MastercardSessionKey -> Dynamic.Text("MASTERCARD_SESSION_KEY")
+    Types.SessionKeyDerivationMode.Visa                 -> Dynamic.Text("VISA")
+    Types.SessionKeyDerivationMode.UnionPay             -> Dynamic.Text("UNION_PAY")
+    Types.SessionKeyDerivationMode.Unknown(raw)         -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_session_key_derivation_value(value: Types.SessionKeyDerivationValue) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SessionKeyDerivationValue.ApplicationCryptogram(item) -> Dynamic.object(
+      [("ApplicationCryptogram", Dynamic.Text(item.value))],
+    )
+    Types.SessionKeyDerivationValue.ApplicationTransactionCounter(item) -> Dynamic.object(
+      [("ApplicationTransactionCounter", Dynamic.Text(item.value))],
+    )
+    Types.SessionKeyDerivationValue.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_mac_algorithm_dukpt(value: Types.MacAlgorithmDukpt) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("KeySerialNumber", Dynamic.Text(value.key_serial_number.value))),
+        Some(("DukptKeyVariant", encode_dukpt_key_variant(value.dukpt_key_variant))),
+        Option.map(
+          value.dukpt_derivation_type,
+          |item| ("DukptDerivationType", encode_dukpt_derivation_type(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_mac_algorithm_zka_generate(value: Types.MacAlgorithmZkaGenerate) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Algorithm", encode_zka_mac_algorithm(value.algorithm))),
+        Option.map(value.random_value, |item| ("RandomValue", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_zka_mac_algorithm(value: Types.ZkaMacAlgorithm) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ZkaMacAlgorithm.Iso9797Algorithm3 -> Dynamic.Text("ISO9797_ALGORITHM3")
+    Types.ZkaMacAlgorithm.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_mac_algorithm_zka_verify(value: Types.MacAlgorithmZkaVerify) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Algorithm", encode_zka_mac_algorithm(value.algorithm))),
+        Some(("RandomValue", Dynamic.Text(value.random_value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_derivation_method_attributes(value: Types.DerivationMethodAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.DerivationMethodAttributes.EmvCommon(item) -> Dynamic.object(
+        [("EmvCommon", encode_emv_common_attributes(item))],
+      )
+      Types.DerivationMethodAttributes.Amex(item) -> Dynamic.object(
+        [("Amex", encode_amex_attributes(item))],
+      )
+      Types.DerivationMethodAttributes.Visa(item) -> Dynamic.object(
+        [("Visa", encode_visa_attributes(item))],
+      )
+      Types.DerivationMethodAttributes.Emv2000(item) -> Dynamic.object(
+        [("Emv2000", encode_emv2000attributes(item))],
+      )
+      Types.DerivationMethodAttributes.Mastercard(item) -> Dynamic.object(
+        [("Mastercard", encode_master_card_attributes(item))],
+      )
+      Types.DerivationMethodAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_emv_common_attributes(value: Types.EmvCommonAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "MajorKeyDerivationMode",
+            encode_major_key_derivation_mode(value.major_key_derivation_mode),
+          ),
+        ),
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(("ApplicationCryptogram", Dynamic.Text(value.application_cryptogram.value))),
+        Some(("Mode", encode_emv_encryption_mode(value.mode))),
+        Some(("PinBlockPaddingType", encode_pin_block_padding_type(value.pin_block_padding_type))),
+        Some(
+          (
+            "PinBlockLengthPosition",
+            encode_pin_block_length_position(value.pin_block_length_position),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pin_block_padding_type(value: Types.PinBlockPaddingType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.PinBlockPaddingType.NoPadding    -> Dynamic.Text("NO_PADDING")
+    Types.PinBlockPaddingType.IsoIec78164  -> Dynamic.Text("ISO_IEC_7816_4")
+    Types.PinBlockPaddingType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_pin_block_length_position(value: Types.PinBlockLengthPosition) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.PinBlockLengthPosition.NoneValue       -> Dynamic.Text("NONE")
+    Types.PinBlockLengthPosition.FrontOfPinBlock -> Dynamic.Text("FRONT_OF_PIN_BLOCK")
+    Types.PinBlockLengthPosition.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_amex_attributes(value: Types.AmexAttributes) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "MajorKeyDerivationMode",
+              encode_major_key_derivation_mode(value.major_key_derivation_mode),
+            ),
+          ),
+          Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+          Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+          Some(
+            (
+              "ApplicationTransactionCounter",
+              Dynamic.Text(value.application_transaction_counter.value),
+            ),
+          ),
+          Some(
+            (
+              "AuthorizationRequestKeyIdentifier",
+              Dynamic.Text(value.authorization_request_key_identifier.value),
+            ),
+          ),
+          Option.map(
+            value.current_pin_attributes,
+            |item| ("CurrentPinAttributes", encode_current_pin_attributes(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_current_pin_attributes(value: Types.CurrentPinAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("CurrentPinPekIdentifier", Dynamic.Text(value.current_pin_pek_identifier.value))),
+        Some(("CurrentEncryptedPinBlock", Dynamic.Text(value.current_encrypted_pin_block.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_visa_attributes(value: Types.VisaAttributes) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "MajorKeyDerivationMode",
+              encode_major_key_derivation_mode(value.major_key_derivation_mode),
+            ),
+          ),
+          Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+          Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+          Some(
+            (
+              "ApplicationTransactionCounter",
+              Dynamic.Text(value.application_transaction_counter.value),
+            ),
+          ),
+          Some(
+            (
+              "AuthorizationRequestKeyIdentifier",
+              Dynamic.Text(value.authorization_request_key_identifier.value),
+            ),
+          ),
+          Option.map(
+            value.current_pin_attributes,
+            |item| ("CurrentPinAttributes", encode_current_pin_attributes(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_emv2000attributes(value: Types.Emv2000attributes) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "MajorKeyDerivationMode",
+            encode_major_key_derivation_mode(value.major_key_derivation_mode),
+          ),
+        ),
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_master_card_attributes(value: Types.MasterCardAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "MajorKeyDerivationMode",
+            encode_major_key_derivation_mode(value.major_key_derivation_mode),
+          ),
+        ),
+        Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value))),
+        Some(("PanSequenceNumber", Dynamic.Text(value.pan_sequence_number.value))),
+        Some(("ApplicationCryptogram", Dynamic.Text(value.application_cryptogram.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pin_block_format_for_emv_pin_change(
+  value: Types.PinBlockFormatForEmvPinChange,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PinBlockFormatForEmvPinChange.IsoFormat0   -> Dynamic.Text("ISO_FORMAT_0")
+    Types.PinBlockFormatForEmvPinChange.IsoFormat1   -> Dynamic.Text("ISO_FORMAT_1")
+    Types.PinBlockFormatForEmvPinChange.IsoFormat3   -> Dynamic.Text("ISO_FORMAT_3")
+    Types.PinBlockFormatForEmvPinChange.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_pin_generation_attributes(value: Types.PinGenerationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.PinGenerationAttributes.PinGenerationAttributesVisaPin(item) -> Dynamic.object(
+        [("VisaPin", encode_visa_pin(item))],
+      )
+      Types.PinGenerationAttributes.PinGenerationAttributesVisaPinVerificationValue(
+        item,
+      ) -> Dynamic.object([("VisaPinVerificationValue", encode_visa_pin_verification_value(item))])
+      Types.PinGenerationAttributes.PinGenerationAttributesIbm3624pinOffset(item) -> Dynamic.object(
+        [("Ibm3624PinOffset", encode_ibm3624pin_offset(item))],
+      )
+      Types.PinGenerationAttributes.PinGenerationAttributesIbm3624naturalPin(
+        item,
+      ) -> Dynamic.object([("Ibm3624NaturalPin", encode_ibm3624natural_pin(item))])
+      Types.PinGenerationAttributes.PinGenerationAttributesIbm3624randomPin(item) -> Dynamic.object(
+        [("Ibm3624RandomPin", encode_ibm3624random_pin(item))],
+      )
+      Types.PinGenerationAttributes.PinGenerationAttributesIbm3624pinFromOffset(
+        item,
+      ) -> Dynamic.object([("Ibm3624PinFromOffset", encode_ibm3624pin_from_offset(item))])
+      Types.PinGenerationAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_visa_pin(value: Types.VisaPin) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "PinVerificationKeyIndex",
+            Dynamic.Number(Number.from_int(value.pin_verification_key_index.value)),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_visa_pin_verification_value(value: Types.VisaPinVerificationValue) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("EncryptedPinBlock", Dynamic.Text(value.encrypted_pin_block.value))),
+        Some(
+          (
+            "PinVerificationKeyIndex",
+            Dynamic.Number(Number.from_int(value.pin_verification_key_index.value)),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ibm3624pin_offset(value: Types.Ibm3624pinOffset) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("EncryptedPinBlock", Dynamic.Text(value.encrypted_pin_block.value))),
+        Some(("DecimalizationTable", Dynamic.Text(value.decimalization_table.value))),
+        Some(
+          (
+            "PinValidationDataPadCharacter",
+            Dynamic.Text(value.pin_validation_data_pad_character.value),
+          ),
+        ),
+        Some(("PinValidationData", Dynamic.Text(value.pin_validation_data.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ibm3624natural_pin(value: Types.Ibm3624naturalPin) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DecimalizationTable", Dynamic.Text(value.decimalization_table.value))),
+        Some(
+          (
+            "PinValidationDataPadCharacter",
+            Dynamic.Text(value.pin_validation_data_pad_character.value),
+          ),
+        ),
+        Some(("PinValidationData", Dynamic.Text(value.pin_validation_data.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ibm3624random_pin(value: Types.Ibm3624randomPin) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DecimalizationTable", Dynamic.Text(value.decimalization_table.value))),
+        Some(
+          (
+            "PinValidationDataPadCharacter",
+            Dynamic.Text(value.pin_validation_data_pad_character.value),
+          ),
+        ),
+        Some(("PinValidationData", Dynamic.Text(value.pin_validation_data.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ibm3624pin_from_offset(value: Types.Ibm3624pinFromOffset) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DecimalizationTable", Dynamic.Text(value.decimalization_table.value))),
+        Some(
+          (
+            "PinValidationDataPadCharacter",
+            Dynamic.Text(value.pin_validation_data_pad_character.value),
+          ),
+        ),
+        Some(("PinValidationData", Dynamic.Text(value.pin_validation_data.value))),
+        Some(("PinOffset", Dynamic.Text(value.pin_offset.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pin_block_format_for_pin_data(value: Types.PinBlockFormatForPinData) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.PinBlockFormatForPinData.IsoFormat0   -> Dynamic.Text("ISO_FORMAT_0")
+    Types.PinBlockFormatForPinData.IsoFormat1   -> Dynamic.Text("ISO_FORMAT_1")
+    Types.PinBlockFormatForPinData.IsoFormat3   -> Dynamic.Text("ISO_FORMAT_3")
+    Types.PinBlockFormatForPinData.IsoFormat4   -> Dynamic.Text("ISO_FORMAT_4")
+    Types.PinBlockFormatForPinData.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_re_encryption_attributes(value: Types.ReEncryptionAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.ReEncryptionAttributes.Symmetric(item) -> Dynamic.object(
+        [("Symmetric", encode_symmetric_encryption_attributes(item))],
+      )
+      Types.ReEncryptionAttributes.Asymmetric(item) -> Dynamic.object(
+        [("Asymmetric", encode_asymmetric_encryption_attributes(item))],
+      )
+      Types.ReEncryptionAttributes.Dukpt(item) -> Dynamic.object(
+        [("Dukpt", encode_dukpt_encryption_attributes(item))],
+      )
+      Types.ReEncryptionAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_incoming_key_material(value: Types.IncomingKeyMaterial) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.IncomingKeyMaterial.DiffieHellmanTr31keyBlock(item) -> Dynamic.object(
+        [("DiffieHellmanTr31KeyBlock", encode_incoming_diffie_hellman_tr31key_block(item))],
+      )
+      Types.IncomingKeyMaterial.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_incoming_diffie_hellman_tr31key_block(
+  value: Types.IncomingDiffieHellmanTr31keyBlock,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("PrivateKeyIdentifier", Dynamic.Text(value.private_key_identifier.value))),
+          Some(
+            (
+              "CertificateAuthorityPublicKeyIdentifier",
+              Dynamic.Text(value.certificate_authority_public_key_identifier.value),
+            ),
+          ),
+          Some(("PublicKeyCertificate", Dynamic.Text(value.public_key_certificate.value))),
+          Some(("DeriveKeyAlgorithm", encode_symmetric_key_algorithm(value.derive_key_algorithm))),
+          Some(
+            (
+              "KeyDerivationFunction",
+              encode_key_derivation_function(value.key_derivation_function),
+            ),
+          ),
+          Some(
+            (
+              "KeyDerivationHashAlgorithm",
+              encode_key_derivation_hash_algorithm(value.key_derivation_hash_algorithm),
+            ),
+          ),
+          Some(("DerivationData", encode_diffie_hellman_derivation_data(value.derivation_data))),
+          Some(("WrappedKeyBlock", Dynamic.Text(value.wrapped_key_block.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_diffie_hellman_derivation_data(
+  value: Types.DiffieHellmanDerivationData,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DiffieHellmanDerivationData.DiffieHellmanDerivationDataSharedInformation(
+      item,
+    ) -> Dynamic.object([("SharedInformation", Dynamic.Text(item.value))])
+    Types.DiffieHellmanDerivationData.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_outgoing_key_material(value: Types.OutgoingKeyMaterial) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.OutgoingKeyMaterial.Tr31keyBlock(item) -> Dynamic.object(
+        [("Tr31KeyBlock", encode_outgoing_tr31key_block(item))],
+      )
+      Types.OutgoingKeyMaterial.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_outgoing_tr31key_block(value: Types.OutgoingTr31keyBlock) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("WrappingKeyIdentifier", Dynamic.Text(value.wrapping_key_identifier.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_as2805pek_derivation_attributes(
+  value: Types.As2805pekDerivationAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("SystemTraceAuditNumber", Dynamic.Text(value.system_trace_audit_number.value))),
+        Some(("TransactionAmount", Dynamic.Text(value.transaction_amount.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dukpt_derivation_attributes(value: Types.DukptDerivationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("KeySerialNumber", Dynamic.Text(value.key_serial_number.value))),
+        Option.map(
+          value.dukpt_key_derivation_type,
+          |item| ("DukptKeyDerivationType", encode_dukpt_derivation_type(item)),
+        ),
+        Option.map(
+          value.dukpt_key_variant,
+          |item| ("DukptKeyVariant", encode_dukpt_key_variant(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_translation_iso_formats(value: Types.TranslationIsoFormats) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.TranslationIsoFormats.IsoFormat0(item) -> Dynamic.object(
+        [("IsoFormat0", encode_translation_pin_data_iso_format034(item))],
+      )
+      Types.TranslationIsoFormats.IsoFormat1(item) -> Dynamic.object(
+        [("IsoFormat1", encode_translation_pin_data_iso_format1(item))],
+      )
+      Types.TranslationIsoFormats.IsoFormat3(item) -> Dynamic.object(
+        [("IsoFormat3", encode_translation_pin_data_iso_format034(item))],
+      )
+      Types.TranslationIsoFormats.IsoFormat4(item) -> Dynamic.object(
+        [("IsoFormat4", encode_translation_pin_data_iso_format034(item))],
+      )
+      Types.TranslationIsoFormats.As2805format0(item) -> Dynamic.object(
+        [("As2805Format0", encode_translation_pin_data_as2805format0(item))],
+      )
+      Types.TranslationIsoFormats.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_translation_pin_data_iso_format034(
+  value: Types.TranslationPinDataIsoFormat034,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_translation_pin_data_iso_format1(
+  value: Types.TranslationPinDataIsoFormat1,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_translation_pin_data_as2805format0(
+  value: Types.TranslationPinDataAs2805format0,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("PrimaryAccountNumber", Dynamic.Text(value.primary_account_number.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_incoming_zka_pek_derivation_attributes(
+  value: Types.IncomingZkaPekDerivationAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("RandomValue", Dynamic.Text(value.random_value.value)))], |pair| pair),
+  )
+}
+
+fn encode_outgoing_zka_pek_derivation_attributes(
+  value: Types.OutgoingZkaPekDerivationAttributes,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.random_value, |item| ("RandomValue", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cryptogram_auth_response(value: Types.CryptogramAuthResponse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.CryptogramAuthResponse.ArpcMethod1(item) -> Dynamic.object(
+        [("ArpcMethod1", encode_cryptogram_verification_arpc_method1(item))],
+      )
+      Types.CryptogramAuthResponse.ArpcMethod2(item) -> Dynamic.object(
+        [("ArpcMethod2", encode_cryptogram_verification_arpc_method2(item))],
+      )
+      Types.CryptogramAuthResponse.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_cryptogram_verification_arpc_method1(
+  value: Types.CryptogramVerificationArpcMethod1,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("AuthResponseCode", Dynamic.Text(value.auth_response_code.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cryptogram_verification_arpc_method2(
+  value: Types.CryptogramVerificationArpcMethod2,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("CardStatusUpdate", Dynamic.Text(value.card_status_update.value))),
+        Option.map(
+          value.proprietary_authentication_data,
+          |item| ("ProprietaryAuthenticationData", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_card_verification_attributes(value: Types.CardVerificationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.CardVerificationAttributes.CardVerificationAttributesAmexCardSecurityCodeVersion1(
+        item,
+      ) -> Dynamic.object(
+        [("AmexCardSecurityCodeVersion1", encode_amex_card_security_code_version1(item))],
+      )
+      Types.CardVerificationAttributes.CardVerificationAttributesAmexCardSecurityCodeVersion2(
+        item,
+      ) -> Dynamic.object(
+        [("AmexCardSecurityCodeVersion2", encode_amex_card_security_code_version2(item))],
+      )
+      Types.CardVerificationAttributes.CardVerificationAttributesCardVerificationValue1(
+        item,
+      ) -> Dynamic.object([("CardVerificationValue1", encode_card_verification_value1(item))])
+      Types.CardVerificationAttributes.CardVerificationAttributesCardVerificationValue2(
+        item,
+      ) -> Dynamic.object([("CardVerificationValue2", encode_card_verification_value2(item))])
+      Types.CardVerificationAttributes.CardVerificationAttributesCardHolderVerificationValue(
+        item,
+      ) -> Dynamic.object(
+        [("CardHolderVerificationValue", encode_card_holder_verification_value(item))],
+      )
+      Types.CardVerificationAttributes.CardVerificationAttributesDynamicCardVerificationCode(
+        item,
+      ) -> Dynamic.object(
+        [("DynamicCardVerificationCode", encode_dynamic_card_verification_code(item))],
+      )
+      Types.CardVerificationAttributes.CardVerificationAttributesDynamicCardVerificationValue(
+        item,
+      ) -> Dynamic.object(
+        [("DynamicCardVerificationValue", encode_dynamic_card_verification_value(item))],
+      )
+      Types.CardVerificationAttributes.CardVerificationAttributesDiscoverDynamicCardVerificationCode(
+        item,
+      ) -> Dynamic.object(
+        [
+          (
+            "DiscoverDynamicCardVerificationCode",
+            encode_discover_dynamic_card_verification_code(item),
+          ),
+        ],
+      )
+      Types.CardVerificationAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_discover_dynamic_card_verification_code(
+  value: Types.DiscoverDynamicCardVerificationCode,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("CardExpiryDate", Dynamic.Text(value.card_expiry_date.value))),
+        Some(("UnpredictableNumber", Dynamic.Text(value.unpredictable_number.value))),
+        Some(
+          (
+            "ApplicationTransactionCounter",
+            Dynamic.Text(value.application_transaction_counter.value),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dukpt_attributes(value: Types.DukptAttributes) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("KeySerialNumber", Dynamic.Text(value.key_serial_number.value))),
+        Some(("DukptDerivationType", encode_dukpt_derivation_type(value.dukpt_derivation_type))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pin_verification_attributes(value: Types.PinVerificationAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.PinVerificationAttributes.PinVerificationAttributesVisaPin(item) -> Dynamic.object(
+        [("VisaPin", encode_visa_pin_verification(item))],
+      )
+      Types.PinVerificationAttributes.Ibm3624pin(item) -> Dynamic.object(
+        [("Ibm3624Pin", encode_ibm3624pin_verification(item))],
+      )
+      Types.PinVerificationAttributes.StoredPinBlock(item) -> Dynamic.object(
+        [("StoredPinBlock", encode_stored_pin_block_verification(item))],
+      )
+      Types.PinVerificationAttributes.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_visa_pin_verification(value: Types.VisaPinVerification) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "PinVerificationKeyIndex",
+            Dynamic.Number(Number.from_int(value.pin_verification_key_index.value)),
+          ),
+        ),
+        Some(("VerificationValue", Dynamic.Text(value.verification_value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ibm3624pin_verification(value: Types.Ibm3624pinVerification) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DecimalizationTable", Dynamic.Text(value.decimalization_table.value))),
+        Some(
+          (
+            "PinValidationDataPadCharacter",
+            Dynamic.Text(value.pin_validation_data_pad_character.value),
+          ),
+        ),
+        Some(("PinValidationData", Dynamic.Text(value.pin_validation_data.value))),
+        Some(("PinOffset", Dynamic.Text(value.pin_offset.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_stored_pin_block_verification(value: Types.StoredPinBlockVerification) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("EncryptedPinBlock", Dynamic.Text(value.encrypted_pin_block.value))),
+        Some(("PinBlockFormat", encode_pin_block_format_for_pin_data(value.pin_block_format))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_decrypt_data_output(value: Dynamic.Dynamic) -> Types.DecryptDataOutput fails InvalidWire {
+  {
+    Types.DecryptDataOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      plain_text: Types.PlainTextOutputType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlainText")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      resource_id: Option.map(
+        without_null(wire_key(value, "ResourceId")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      path: Dynamic.string(Option.or_fail(without_null(wire_key(value, "path")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_encrypt_data_output(value: Dynamic.Dynamic) -> Types.EncryptDataOutput fails InvalidWire {
+  {
+    Types.EncryptDataOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Option.map(
+        without_null(wire_key(value, "KeyCheckValue")),
+        |item| Types.KeyCheckValue(value: Dynamic.string(item)),
+      ),
+      cipher_text: Types.CipherTextType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "CipherText")), InvalidWire),
+        ),
+      ),
+      random_value: Option.map(
+        without_null(wire_key(value, "RandomValue")),
+        |item| Types.ZkaRandomValue(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_as2805kek_validation_output(
+  value: Dynamic.Dynamic,
+) -> Types.GenerateAs2805kekValidationOutput fails InvalidWire {
+  {
+    Types.GenerateAs2805kekValidationOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      random_key_send: Types.As2805randomKeyMaterial(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "RandomKeySend")), InvalidWire),
+        ),
+      ),
+      random_key_receive: Types.As2805randomKeyMaterial(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "RandomKeyReceive")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_auth_request_cryptogram_output(
+  value: Dynamic.Dynamic,
+) -> Types.GenerateAuthRequestCryptogramOutput fails InvalidWire {
+  {
+    Types.GenerateAuthRequestCryptogramOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      auth_request_cryptogram: Types.AuthRequestCryptogramType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AuthRequestCryptogram")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_card_validation_data_output(
+  value: Dynamic.Dynamic,
+) -> Types.GenerateCardValidationDataOutput fails InvalidWire {
+  {
+    Types.GenerateCardValidationDataOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      validation_data: Types.ValidationDataType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ValidationData")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_mac_output(value: Dynamic.Dynamic) -> Types.GenerateMacOutput fails InvalidWire {
+  {
+    Types.GenerateMacOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      mac: Types.MacOutputType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Mac")), InvalidWire)),
+      ),
+      random_value: Option.map(
+        without_null(wire_key(value, "RandomValue")),
+        |item| Types.ZkaRandomValue(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_mac_emv_pin_change_output(
+  value: Dynamic.Dynamic,
+) -> Types.GenerateMacEmvPinChangeOutput fails InvalidWire {
+  {
+    Types.GenerateMacEmvPinChangeOutput(
+      new_pin_pek_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "NewPinPekArn")), InvalidWire),
+        ),
+      ),
+      secure_messaging_integrity_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(
+            without_null(wire_key(value, "SecureMessagingIntegrityKeyArn")),
+            InvalidWire,
+          ),
+        ),
+      ),
+      secure_messaging_confidentiality_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(
+            without_null(wire_key(value, "SecureMessagingConfidentialityKeyArn")),
+            InvalidWire,
+          ),
+        ),
+      ),
+      mac: Types.PinChangeMacOutputType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Mac")), InvalidWire)),
+      ),
+      encrypted_pin_block: Types.EncryptedPinBlockType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptedPinBlock")), InvalidWire),
+        ),
+      ),
+      new_pin_pek_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "NewPinPekKeyCheckValue")), InvalidWire),
+        ),
+      ),
+      secure_messaging_integrity_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(
+            without_null(wire_key(value, "SecureMessagingIntegrityKeyCheckValue")),
+            InvalidWire,
+          ),
+        ),
+      ),
+      secure_messaging_confidentiality_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(
+            without_null(wire_key(value, "SecureMessagingConfidentialityKeyCheckValue")),
+            InvalidWire,
+          ),
+        ),
+      ),
+      visa_amex_derivation_outputs: Option.map(
+        without_null(wire_key(value, "VisaAmexDerivationOutputs")),
+        |item| decode_visa_amex_derivation_outputs(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_visa_amex_derivation_outputs(value: Dynamic.Dynamic) -> Types.VisaAmexDerivationOutputs
+  fails InvalidWire {
+  {
+    Types.VisaAmexDerivationOutputs(
+      authorization_request_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AuthorizationRequestKeyArn")), InvalidWire),
+        ),
+      ),
+      authorization_request_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(
+            without_null(wire_key(value, "AuthorizationRequestKeyCheckValue")),
+            InvalidWire,
+          ),
+        ),
+      ),
+      current_pin_pek_arn: Option.map(
+        without_null(wire_key(value, "CurrentPinPekArn")),
+        |item| Types.KeyArn(value: Dynamic.string(item)),
+      ),
+      current_pin_pek_key_check_value: Option.map(
+        without_null(wire_key(value, "CurrentPinPekKeyCheckValue")),
+        |item| Types.KeyCheckValue(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_generate_pin_data_output(value: Dynamic.Dynamic) -> Types.GeneratePinDataOutput
+  fails InvalidWire {
+  {
+    Types.GeneratePinDataOutput(
+      generation_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "GenerationKeyArn")), InvalidWire),
+        ),
+      ),
+      generation_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "GenerationKeyCheckValue")), InvalidWire),
+        ),
+      ),
+      encryption_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptionKeyArn")), InvalidWire),
+        ),
+      ),
+      encryption_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptionKeyCheckValue")), InvalidWire),
+        ),
+      ),
+      encrypted_pin_block: Types.EncryptedPinBlockType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptedPinBlock")), InvalidWire),
+        ),
+      ),
+      pin_data: decode_pin_data(
+        Option.or_fail(without_null(wire_key(value, "PinData")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pin_data(value: Dynamic.Dynamic) -> Types.PinData fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("PinOffset", item) -> Types.PinData.PinOffset(
+        Types.PinOffsetType(value: Dynamic.string(item)),
+      )
+      ("VerificationValue", item) -> Types.PinData.VerificationValue(
+        Types.VerificationValueType(value: Dynamic.string(item)),
+      )
+      (tag, item) -> Types.PinData.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_re_encrypt_data_output(value: Dynamic.Dynamic) -> Types.ReEncryptDataOutput
+  fails InvalidWire {
+  {
+    Types.ReEncryptDataOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      cipher_text: Types.CipherTextType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "CipherText")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_translate_key_material_output(value: Dynamic.Dynamic) -> Types.TranslateKeyMaterialOutput
+  fails InvalidWire {
+  {
+    Types.TranslateKeyMaterialOutput(
+      wrapped_key: decode_wrapped_working_key(
+        Option.or_fail(without_null(wire_key(value, "WrappedKey")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_wrapped_working_key(value: Dynamic.Dynamic) -> Types.WrappedWorkingKey fails InvalidWire {
+  {
+    Types.WrappedWorkingKey(
+      wrapped_key_material: Types.KeyMaterial(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "WrappedKeyMaterial")), InvalidWire),
+        ),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      wrapped_key_material_format: decode_wrapped_key_material_format(
+        Option.or_fail(without_null(wire_key(value, "WrappedKeyMaterialFormat")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_wrapped_key_material_format(value: Dynamic.Dynamic) -> Types.WrappedKeyMaterialFormat
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "KEY_CRYPTOGRAM" -> Types.WrappedKeyMaterialFormat.KeyCryptogram
+      "TR31_KEY_BLOCK" -> Types.WrappedKeyMaterialFormat.Tr31KeyBlock
+      "TR34_KEY_BLOCK" -> Types.WrappedKeyMaterialFormat.Tr34KeyBlock
+      raw              -> Types.WrappedKeyMaterialFormat.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_translate_pin_data_output(value: Dynamic.Dynamic) -> Types.TranslatePinDataOutput
+  fails InvalidWire {
+  {
+    Types.TranslatePinDataOutput(
+      pin_block: Types.EncryptedPinBlockType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PinBlock")), InvalidWire),
+        ),
+      ),
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      random_value: Option.map(
+        without_null(wire_key(value, "RandomValue")),
+        |item| Types.ZkaRandomValue(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verify_auth_request_cryptogram_output(
+  value: Dynamic.Dynamic,
+) -> Types.VerifyAuthRequestCryptogramOutput fails InvalidWire {
+  {
+    Types.VerifyAuthRequestCryptogramOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+      auth_response_value: Option.map(
+        without_null(wire_key(value, "AuthResponseValue")),
+        |item| Types.AuthResponseValueType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verification_failed_exception(value: Dynamic.Dynamic) -> Types.VerificationFailedException
+  fails InvalidWire {
+  {
+    Types.VerificationFailedException(
+      reason: decode_verification_failed_reason(
+        Option.or_fail(without_null(wire_key(value, "Reason")), InvalidWire),
+      ),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verification_failed_reason(value: Dynamic.Dynamic) -> Types.VerificationFailedReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INVALID_MAC"             -> Types.VerificationFailedReason.InvalidMac
+      "INVALID_PIN"             -> Types.VerificationFailedReason.InvalidPin
+      "INVALID_VALIDATION_DATA" -> Types.VerificationFailedReason.InvalidValidationData
+      "INVALID_AUTH_REQUEST_CRYPTOGRAM" -> Types.VerificationFailedReason.InvalidAuthRequestCryptogram
+      raw                       -> Types.VerificationFailedReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verify_card_validation_data_output(
+  value: Dynamic.Dynamic,
+) -> Types.VerifyCardValidationDataOutput fails InvalidWire {
+  {
+    Types.VerifyCardValidationDataOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verify_mac_output(value: Dynamic.Dynamic) -> Types.VerifyMacOutput fails InvalidWire {
+  {
+    Types.VerifyMacOutput(
+      key_arn: Types.KeyArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "KeyArn")), InvalidWire)),
+      ),
+      key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KeyCheckValue")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_verify_pin_data_output(value: Dynamic.Dynamic) -> Types.VerifyPinDataOutput
+  fails InvalidWire {
+  {
+    Types.VerifyPinDataOutput(
+      verification_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "VerificationKeyArn")), InvalidWire),
+        ),
+      ),
+      verification_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "VerificationKeyCheckValue")), InvalidWire),
+        ),
+      ),
+      encryption_key_arn: Types.KeyArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptionKeyArn")), InvalidWire),
+        ),
+      ),
+      encryption_key_check_value: Types.KeyCheckValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "EncryptionKeyCheckValue")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_decrypt_data(endpoint: String, input: Types.DecryptDataInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.key_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/keys/#{label0}/decrypt", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.cipher_text, |item| ("CipherText", Dynamic.Text(item.value))),
+            Option.map(
+              input.decryption_attributes,
+              |item| ("DecryptionAttributes", encode_encryption_decryption_attributes(item)),
+            ),
+            Option.map(input.wrapped_key, |item| ("WrappedKey", encode_wrapped_key(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_encrypt_data(endpoint: String, input: Types.EncryptDataInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.key_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/keys/#{label0}/encrypt", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.encryption_attributes,
+              |item| ("EncryptionAttributes", encode_encryption_decryption_attributes(item)),
+            ),
+            Option.map(input.plain_text, |item| ("PlainText", Dynamic.Text(item.value))),
+            Option.map(input.wrapped_key, |item| ("WrappedKey", encode_wrapped_key(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_as2805kek_validation(
+  endpoint: String,
+  input: Types.GenerateAs2805kekValidationInput,
+) {
+  url = wire_url(endpoint, "/as2805kekvalidation/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.kek_validation_type,
+              |item| ("KekValidationType", encode_as2805kek_validation_type(item)),
+            ),
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.random_key_send_variant_mask,
+              |item| ("RandomKeySendVariantMask", encode_random_key_send_variant_mask(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_auth_request_cryptogram(
+  endpoint: String,
+  input: Types.GenerateAuthRequestCryptogramInput,
+) {
+  url = wire_url(endpoint, "/cryptogram/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.major_key_derivation_mode,
+              |item| ("MajorKeyDerivationMode", encode_major_key_derivation_mode(item)),
+            ),
+            Option.map(
+              input.session_key_derivation_attributes,
+              |item| ("SessionKeyDerivationAttributes", encode_session_key_derivation(item)),
+            ),
+            Option.map(
+              input.transaction_data,
+              |item| ("TransactionData", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_card_validation_data(
+  endpoint: String,
+  input: Types.GenerateCardValidationDataInput,
+) {
+  url = wire_url(endpoint, "/cardvalidationdata/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.generation_attributes,
+              |item| ("GenerationAttributes", encode_card_generation_attributes(item)),
+            ),
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.primary_account_number,
+              |item| ("PrimaryAccountNumber", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.validation_data_length,
+              |item| ("ValidationDataLength", Dynamic.Number(Number.from_int(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_mac(endpoint: String, input: Types.GenerateMacInput) {
+  url = wire_url(endpoint, "/mac/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.generation_attributes,
+              |item| ("GenerationAttributes", encode_mac_attributes(item)),
+            ),
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.mac_length,
+              |item| ("MacLength", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.message_data, |item| ("MessageData", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_mac_emv_pin_change(
+  endpoint: String,
+  input: Types.GenerateMacEmvPinChangeInput,
+) {
+  url = wire_url(endpoint, "/macemvpinchange/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.derivation_method_attributes,
+              |item| ("DerivationMethodAttributes", encode_derivation_method_attributes(item)),
+            ),
+            Option.map(input.message_data, |item| ("MessageData", Dynamic.Text(item.value))),
+            Option.map(
+              input.new_encrypted_pin_block,
+              |item| ("NewEncryptedPinBlock", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.new_pin_pek_identifier,
+              |item| ("NewPinPekIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.pin_block_format,
+              |item| ("PinBlockFormat", encode_pin_block_format_for_emv_pin_change(item)),
+            ),
+            Option.map(
+              input.secure_messaging_confidentiality_key_identifier,
+              |item| ("SecureMessagingConfidentialityKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.secure_messaging_integrity_key_identifier,
+              |item| ("SecureMessagingIntegrityKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_generate_pin_data(endpoint: String, input: Types.GeneratePinDataInput) {
+  url = wire_url(endpoint, "/pindata/generate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.encryption_key_identifier,
+              |item| ("EncryptionKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.encryption_wrapped_key,
+              |item| ("EncryptionWrappedKey", encode_wrapped_key(item)),
+            ),
+            Option.map(
+              input.generation_attributes,
+              |item| ("GenerationAttributes", encode_pin_generation_attributes(item)),
+            ),
+            Option.map(
+              input.generation_key_identifier,
+              |item| ("GenerationKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.pin_block_format,
+              |item| ("PinBlockFormat", encode_pin_block_format_for_pin_data(item)),
+            ),
+            Option.map(
+              input.pin_data_length,
+              |item| ("PinDataLength", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.primary_account_number,
+              |item| ("PrimaryAccountNumber", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_re_encrypt_data(endpoint: String, input: Types.ReEncryptDataInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.incoming_key_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/keys/#{label0}/reencrypt", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.cipher_text, |item| ("CipherText", Dynamic.Text(item.value))),
+            Option.map(
+              input.incoming_encryption_attributes,
+              |item| ("IncomingEncryptionAttributes", encode_re_encryption_attributes(item)),
+            ),
+            Option.map(
+              input.incoming_wrapped_key,
+              |item| ("IncomingWrappedKey", encode_wrapped_key(item)),
+            ),
+            Option.map(
+              input.outgoing_encryption_attributes,
+              |item| ("OutgoingEncryptionAttributes", encode_re_encryption_attributes(item)),
+            ),
+            Option.map(
+              input.outgoing_key_identifier,
+              |item| ("OutgoingKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.outgoing_wrapped_key,
+              |item| ("OutgoingWrappedKey", encode_wrapped_key(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_translate_key_material(endpoint: String, input: Types.TranslateKeyMaterialInput) {
+  url = wire_url(endpoint, "/keymaterial/translate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.incoming_key_material,
+              |item| ("IncomingKeyMaterial", encode_incoming_key_material(item)),
+            ),
+            Option.map(
+              input.key_check_value_algorithm,
+              |item| ("KeyCheckValueAlgorithm", encode_key_check_value_algorithm(item)),
+            ),
+            Option.map(
+              input.outgoing_key_material,
+              |item| ("OutgoingKeyMaterial", encode_outgoing_key_material(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_translate_pin_data(endpoint: String, input: Types.TranslatePinDataInput) {
+  url = wire_url(endpoint, "/pindata/translate", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.encrypted_pin_block,
+              |item| ("EncryptedPinBlock", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.incoming_as2805attributes,
+              |item| ("IncomingAs2805Attributes", encode_as2805pek_derivation_attributes(item)),
+            ),
+            Option.map(
+              input.incoming_dukpt_attributes,
+              |item| ("IncomingDukptAttributes", encode_dukpt_derivation_attributes(item)),
+            ),
+            Option.map(
+              input.incoming_key_identifier,
+              |item| ("IncomingKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.incoming_translation_attributes,
+              |item| ("IncomingTranslationAttributes", encode_translation_iso_formats(item)),
+            ),
+            Option.map(
+              input.incoming_wrapped_key,
+              |item| ("IncomingWrappedKey", encode_wrapped_key(item)),
+            ),
+            Option.map(
+              input.incoming_zka_attributes,
+              |item| ("IncomingZkaAttributes", encode_incoming_zka_pek_derivation_attributes(item)),
+            ),
+            Option.map(
+              input.outgoing_dukpt_attributes,
+              |item| ("OutgoingDukptAttributes", encode_dukpt_derivation_attributes(item)),
+            ),
+            Option.map(
+              input.outgoing_key_identifier,
+              |item| ("OutgoingKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.outgoing_translation_attributes,
+              |item| ("OutgoingTranslationAttributes", encode_translation_iso_formats(item)),
+            ),
+            Option.map(
+              input.outgoing_wrapped_key,
+              |item| ("OutgoingWrappedKey", encode_wrapped_key(item)),
+            ),
+            Option.map(
+              input.outgoing_zka_attributes,
+              |item| ("OutgoingZkaAttributes", encode_outgoing_zka_pek_derivation_attributes(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_verify_auth_request_cryptogram(
+  endpoint: String,
+  input: Types.VerifyAuthRequestCryptogramInput,
+) {
+  url = wire_url(endpoint, "/cryptogram/verify", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.auth_request_cryptogram,
+              |item| ("AuthRequestCryptogram", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.auth_response_attributes,
+              |item| ("AuthResponseAttributes", encode_cryptogram_auth_response(item)),
+            ),
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.major_key_derivation_mode,
+              |item| ("MajorKeyDerivationMode", encode_major_key_derivation_mode(item)),
+            ),
+            Option.map(
+              input.session_key_derivation_attributes,
+              |item| ("SessionKeyDerivationAttributes", encode_session_key_derivation(item)),
+            ),
+            Option.map(
+              input.transaction_data,
+              |item| ("TransactionData", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_verify_card_validation_data(
+  endpoint: String,
+  input: Types.VerifyCardValidationDataInput,
+) {
+  url = wire_url(endpoint, "/cardvalidationdata/verify", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(
+              input.primary_account_number,
+              |item| ("PrimaryAccountNumber", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.validation_data, |item| ("ValidationData", Dynamic.Text(item.value))),
+            Option.map(
+              input.verification_attributes,
+              |item| ("VerificationAttributes", encode_card_verification_attributes(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_verify_mac(endpoint: String, input: Types.VerifyMacInput) {
+  url = wire_url(endpoint, "/mac/verify", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.key_identifier, |item| ("KeyIdentifier", Dynamic.Text(item.value))),
+            Option.map(input.mac, |item| ("Mac", Dynamic.Text(item.value))),
+            Option.map(
+              input.mac_length,
+              |item| ("MacLength", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.message_data, |item| ("MessageData", Dynamic.Text(item.value))),
+            Option.map(
+              input.verification_attributes,
+              |item| ("VerificationAttributes", encode_mac_attributes(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_verify_pin_data(endpoint: String, input: Types.VerifyPinDataInput) {
+  url = wire_url(endpoint, "/pindata/verify", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.dukpt_attributes,
+              |item| ("DukptAttributes", encode_dukpt_attributes(item)),
+            ),
+            Option.map(
+              input.encrypted_pin_block,
+              |item| ("EncryptedPinBlock", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.encryption_key_identifier,
+              |item| ("EncryptionKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.encryption_wrapped_key,
+              |item| ("EncryptionWrappedKey", encode_wrapped_key(item)),
+            ),
+            Option.map(
+              input.pin_block_format,
+              |item| ("PinBlockFormat", encode_pin_block_format_for_pin_data(item)),
+            ),
+            Option.map(
+              input.pin_data_length,
+              |item| ("PinDataLength", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.primary_account_number,
+              |item| ("PrimaryAccountNumber", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.verification_attributes,
+              |item| ("VerificationAttributes", encode_pin_verification_attributes(item)),
+            ),
+            Option.map(
+              input.verification_key_identifier,
+              |item| ("VerificationKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type PaymentCryptographyDataPlaneClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> PaymentCryptographyDataPlaneClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  PaymentCryptographyDataPlaneClientConfig(region:, credentials:)
+}
+
+pub handler PaymentCryptographyDataPlaneClient(
+  config: PaymentCryptographyDataPlaneClientConfig,
+): PaymentCryptographyDataPlane {
+  init(config: PaymentCryptographyDataPlaneClientConfig) { Self(config: config) }
+
+  suspend fn decrypt_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DecryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_decrypt_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DecryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DecryptData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DecryptData", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DecryptData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_decrypt_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DecryptData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DecryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DecryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DecryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DecryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DecryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DecryptData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn encrypt_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "EncryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_encrypt_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "EncryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "EncryptData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "EncryptData", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "EncryptData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_encrypt_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "EncryptData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "EncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "EncryptData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_as2805kek_validation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_generate_as2805kek_validation(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GenerateAs2805KekValidation",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_as2805kek_validation_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAs2805KekValidation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAs2805KekValidation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAs2805KekValidation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAs2805KekValidation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAs2805KekValidation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GenerateAs2805KekValidation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_auth_request_cryptogram(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_generate_auth_request_cryptogram(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GenerateAuthRequestCryptogram",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_auth_request_cryptogram_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GenerateAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_card_validation_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_generate_card_validation_data(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GenerateCardValidationData",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_card_validation_data_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GenerateCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GenerateCardValidationData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_mac(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GenerateMac", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_generate_mac(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GenerateMac", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GenerateMac",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GenerateMac", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GenerateMac", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_mac_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GenerateMac",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GenerateMac",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_mac_emv_pin_change(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GenerateMacEmvPinChange", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_generate_mac_emv_pin_change(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GenerateMacEmvPinChange", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GenerateMacEmvPinChange",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GenerateMacEmvPinChange", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GenerateMacEmvPinChange",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_mac_emv_pin_change_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GenerateMacEmvPinChange",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMacEmvPinChange",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMacEmvPinChange",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMacEmvPinChange",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMacEmvPinChange",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GenerateMacEmvPinChange",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GenerateMacEmvPinChange",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn generate_pin_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GeneratePinData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_generate_pin_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GeneratePinData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GeneratePinData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GeneratePinData", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GeneratePinData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_generate_pin_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GeneratePinData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GeneratePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GeneratePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GeneratePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GeneratePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GeneratePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GeneratePinData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn re_encrypt_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ReEncryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_re_encrypt_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ReEncryptData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ReEncryptData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ReEncryptData", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ReEncryptData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_re_encrypt_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ReEncryptData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReEncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReEncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ReEncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReEncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReEncryptData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ReEncryptData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn translate_key_material(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TranslateKeyMaterial", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_translate_key_material(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TranslateKeyMaterial", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TranslateKeyMaterial",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "TranslateKeyMaterial", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TranslateKeyMaterial", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_translate_key_material_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "TranslateKeyMaterial",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslateKeyMaterial",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslateKeyMaterial",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TranslateKeyMaterial",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslateKeyMaterial",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslateKeyMaterial",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TranslateKeyMaterial",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn translate_pin_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TranslatePinData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_translate_pin_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TranslatePinData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TranslatePinData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "TranslatePinData", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TranslatePinData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_translate_pin_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "TranslatePinData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslatePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslatePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TranslatePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslatePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TranslatePinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TranslatePinData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn verify_auth_request_cryptogram(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_verify_auth_request_cryptogram(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "VerifyAuthRequestCryptogram",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_verify_auth_request_cryptogram_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("VerificationFailedException") -> {
+          modeled = decode_verification_failed_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyAuthRequestCryptogram",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "VerifyAuthRequestCryptogram",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn verify_card_validation_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "VerifyCardValidationData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_verify_card_validation_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "VerifyCardValidationData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "VerifyCardValidationData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "VerifyCardValidationData", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "VerifyCardValidationData",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_verify_card_validation_data_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "VerifyCardValidationData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("VerificationFailedException") -> {
+          modeled = decode_verification_failed_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyCardValidationData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "VerifyCardValidationData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn verify_mac(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "VerifyMac", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_verify_mac(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "VerifyMac", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "VerifyMac",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "VerifyMac", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "VerifyMac", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_verify_mac_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "VerifyMac",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("VerificationFailedException") -> {
+          modeled = decode_verification_failed_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyMac",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "VerifyMac",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn verify_pin_data(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "VerifyPinData", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_verify_pin_data(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "VerifyPinData", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "VerifyPinData",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "VerifyPinData", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "VerifyPinData", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_verify_pin_data_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "VerifyPinData",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("VerificationFailedException") -> {
+          modeled = decode_verification_failed_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "VerifyPinData",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "VerifyPinData",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

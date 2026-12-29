@@ -1,0 +1,3932 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect ThinClient {
+  suspend fn create_environment(
+    input: Types.CreateEnvironmentRequest,
+  ) -> Types.CreateEnvironmentResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_device(input: Types.DeleteDeviceRequest) -> Types.DeleteDeviceResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_environment(
+    input: Types.DeleteEnvironmentRequest,
+  ) -> Types.DeleteEnvironmentResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn deregister_device(
+    input: Types.DeregisterDeviceRequest,
+  ) -> Types.DeregisterDeviceResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_device(input: Types.GetDeviceRequest) -> Types.GetDeviceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_environment(input: Types.GetEnvironmentRequest) -> Types.GetEnvironmentResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_software_set(input: Types.GetSoftwareSetRequest) -> Types.GetSoftwareSetResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_devices(input: Types.ListDevicesRequest) -> Types.ListDevicesResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_environments(
+    input: Types.ListEnvironmentsRequest,
+  ) -> Types.ListEnvironmentsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_software_sets(
+    input: Types.ListSoftwareSetsRequest,
+  ) -> Types.ListSoftwareSetsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_device(input: Types.UpdateDeviceRequest) -> Types.UpdateDeviceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_environment(
+    input: Types.UpdateEnvironmentRequest,
+  ) -> Types.UpdateEnvironmentResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_software_set(
+    input: Types.UpdateSoftwareSetRequest,
+  ) -> Types.UpdateSoftwareSetResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://thinclient-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://thinclient-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://thinclient.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://thinclient.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "thinclient",
+    region,
+    parameters,
+  )
+}
+
+fn prefix_endpoint(endpoint: AwsRuntime.Resolved, prefix: String) {
+  String.split(endpoint.url, "://") match {
+    ["https", host] -> AwsRuntime.Resolved(url: "https://#{prefix}#{host}", ..endpoint)
+    _               -> fail InvalidWire
+  }
+}
+
+fn encode_maintenance_window(value: Types.MaintenanceWindow) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("type", encode_maintenance_window_type(value.type_value))),
+        Option.map(
+          value.start_time_hour,
+          |item| ("startTimeHour", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.start_time_minute,
+          |item| ("startTimeMinute", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.end_time_hour,
+          |item| ("endTimeHour", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.end_time_minute,
+          |item| ("endTimeMinute", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.days_of_the_week,
+          |item| ("daysOfTheWeek", Dynamic.Items(List.map(item, |x| encode_day_of_week(x)))),
+        ),
+        Option.map(value.apply_time_of, |item| ("applyTimeOf", encode_apply_time_of(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_maintenance_window_type(value: Types.MaintenanceWindowType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.MaintenanceWindowType.System       -> Dynamic.Text("SYSTEM")
+    Types.MaintenanceWindowType.Custom       -> Dynamic.Text("CUSTOM")
+    Types.MaintenanceWindowType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_day_of_week(value: Types.DayOfWeek) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DayOfWeek.Monday       -> Dynamic.Text("MONDAY")
+    Types.DayOfWeek.Tuesday      -> Dynamic.Text("TUESDAY")
+    Types.DayOfWeek.Wednesday    -> Dynamic.Text("WEDNESDAY")
+    Types.DayOfWeek.Thursday     -> Dynamic.Text("THURSDAY")
+    Types.DayOfWeek.Friday       -> Dynamic.Text("FRIDAY")
+    Types.DayOfWeek.Saturday     -> Dynamic.Text("SATURDAY")
+    Types.DayOfWeek.Sunday       -> Dynamic.Text("SUNDAY")
+    Types.DayOfWeek.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_apply_time_of(value: Types.ApplyTimeOf) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ApplyTimeOf.Utc               -> Dynamic.Text("UTC")
+    Types.ApplyTimeOf.ApplyTimeOfDevice -> Dynamic.Text("DEVICE")
+    Types.ApplyTimeOf.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_software_set_update_mode(value: Types.SoftwareSetUpdateMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SoftwareSetUpdateMode.UseLatest    -> Dynamic.Text("USE_LATEST")
+    Types.SoftwareSetUpdateMode.UseDesired   -> Dynamic.Text("USE_DESIRED")
+    Types.SoftwareSetUpdateMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_software_set_update_schedule(value: Types.SoftwareSetUpdateSchedule) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SoftwareSetUpdateSchedule.UseMaintenanceWindow -> Dynamic.Text("USE_MAINTENANCE_WINDOW")
+    Types.SoftwareSetUpdateSchedule.ApplyImmediately     -> Dynamic.Text("APPLY_IMMEDIATELY")
+    Types.SoftwareSetUpdateSchedule.Unknown(raw)         -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_target_device_status(value: Types.TargetDeviceStatus) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.TargetDeviceStatus.Deregistered -> Dynamic.Text("DEREGISTERED")
+    Types.TargetDeviceStatus.Archived     -> Dynamic.Text("ARCHIVED")
+    Types.TargetDeviceStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_software_set_validation_status(
+  value: Types.SoftwareSetValidationStatus,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SoftwareSetValidationStatus.Validated    -> Dynamic.Text("VALIDATED")
+    Types.SoftwareSetValidationStatus.NotValidated -> Dynamic.Text("NOT_VALIDATED")
+    Types.SoftwareSetValidationStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_environment_response(value: Dynamic.Dynamic) -> Types.CreateEnvironmentResponse
+  fails InvalidWire {
+  {
+    Types.CreateEnvironmentResponse(
+      environment: Option.map(
+        without_null(wire_key(value, "environment")),
+        |item| decode_environment_summary(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_environment_summary(value: Dynamic.Dynamic) -> Types.EnvironmentSummary
+  fails InvalidWire {
+  {
+    Types.EnvironmentSummary(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.EnvironmentId(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.EnvironmentName(value: Dynamic.string(item)),
+      ),
+      desktop_arn: Option.map(
+        without_null(wire_key(value, "desktopArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      desktop_endpoint: Option.map(
+        without_null(wire_key(value, "desktopEndpoint")),
+        |item| Types.DesktopEndpoint(value: Dynamic.string(item)),
+      ),
+      desktop_type: Option.map(
+        without_null(wire_key(value, "desktopType")),
+        |item| decode_desktop_type(item),
+      ),
+      activation_code: Option.map(
+        without_null(wire_key(value, "activationCode")),
+        |item| Types.ActivationCode(value: Dynamic.string(item)),
+      ),
+      software_set_update_schedule: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateSchedule")),
+        |item| decode_software_set_update_schedule(item),
+      ),
+      maintenance_window: Option.map(
+        without_null(wire_key(value, "maintenanceWindow")),
+        |item| decode_maintenance_window(item),
+      ),
+      software_set_update_mode: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateMode")),
+        |item| decode_software_set_update_mode(item),
+      ),
+      desired_software_set_id: Option.map(
+        without_null(wire_key(value, "desiredSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_id: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_desktop_type(value: Dynamic.Dynamic) -> Types.DesktopType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "workspaces"     -> Types.DesktopType.Workspaces
+      "appstream"      -> Types.DesktopType.Appstream
+      "workspaces-web" -> Types.DesktopType.WorkspacesWeb
+      raw              -> Types.DesktopType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set_update_schedule(value: Dynamic.Dynamic) -> Types.SoftwareSetUpdateSchedule
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "USE_MAINTENANCE_WINDOW" -> Types.SoftwareSetUpdateSchedule.UseMaintenanceWindow
+      "APPLY_IMMEDIATELY"      -> Types.SoftwareSetUpdateSchedule.ApplyImmediately
+      raw                      -> Types.SoftwareSetUpdateSchedule.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_maintenance_window(value: Dynamic.Dynamic) -> Types.MaintenanceWindow fails InvalidWire {
+  {
+    Types.MaintenanceWindow(
+      type_value: decode_maintenance_window_type(
+        Option.or_fail(without_null(wire_key(value, "type")), InvalidWire),
+      ),
+      start_time_hour: Option.map(
+        without_null(wire_key(value, "startTimeHour")),
+        |item| Types.Hour(value: Dynamic.int(item)),
+      ),
+      start_time_minute: Option.map(
+        without_null(wire_key(value, "startTimeMinute")),
+        |item| Types.Minute(value: Dynamic.int(item)),
+      ),
+      end_time_hour: Option.map(
+        without_null(wire_key(value, "endTimeHour")),
+        |item| Types.Hour(value: Dynamic.int(item)),
+      ),
+      end_time_minute: Option.map(
+        without_null(wire_key(value, "endTimeMinute")),
+        |item| Types.Minute(value: Dynamic.int(item)),
+      ),
+      days_of_the_week: Option.map(
+        without_null(wire_key(value, "daysOfTheWeek")),
+        |item| List.map(wire_items(item), |x| decode_day_of_week(x)),
+      ),
+      apply_time_of: Option.map(
+        without_null(wire_key(value, "applyTimeOf")),
+        |item| decode_apply_time_of(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_maintenance_window_type(value: Dynamic.Dynamic) -> Types.MaintenanceWindowType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SYSTEM" -> Types.MaintenanceWindowType.System
+      "CUSTOM" -> Types.MaintenanceWindowType.Custom
+      raw      -> Types.MaintenanceWindowType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_day_of_week(value: Dynamic.Dynamic) -> Types.DayOfWeek fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "MONDAY"    -> Types.DayOfWeek.Monday
+      "TUESDAY"   -> Types.DayOfWeek.Tuesday
+      "WEDNESDAY" -> Types.DayOfWeek.Wednesday
+      "THURSDAY"  -> Types.DayOfWeek.Thursday
+      "FRIDAY"    -> Types.DayOfWeek.Friday
+      "SATURDAY"  -> Types.DayOfWeek.Saturday
+      "SUNDAY"    -> Types.DayOfWeek.Sunday
+      raw         -> Types.DayOfWeek.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_apply_time_of(value: Dynamic.Dynamic) -> Types.ApplyTimeOf fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "UTC"    -> Types.ApplyTimeOf.Utc
+      "DEVICE" -> Types.ApplyTimeOf.ApplyTimeOfDevice
+      raw      -> Types.ApplyTimeOf.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set_update_mode(value: Dynamic.Dynamic) -> Types.SoftwareSetUpdateMode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "USE_LATEST"  -> Types.SoftwareSetUpdateMode.UseLatest
+      "USE_DESIRED" -> Types.SoftwareSetUpdateMode.UseDesired
+      raw           -> Types.SoftwareSetUpdateMode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Types.ResourceId(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Types.ResourceType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Types.ResourceId(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Types.ResourceType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Types.ResourceId(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Types.ResourceType(value: Dynamic.string(item)),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "serviceCode")),
+        |item| Types.ServiceCode(value: Dynamic.string(item)),
+      ),
+      quota_code: Option.map(
+        without_null(wire_key(value, "quotaCode")),
+        |item| Types.QuotaCode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      reason: Option.map(
+        without_null(wire_key(value, "reason")),
+        |item| decode_validation_exception_reason(item),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "unknownOperation"      -> Types.ValidationExceptionReason.UnknownOperation
+      "cannotParse"           -> Types.ValidationExceptionReason.CannotParse
+      "fieldValidationFailed" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "other"                 -> Types.ValidationExceptionReason.Other
+      raw                     -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Types.FieldName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      message: Types.ExceptionMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_device_response(value: Dynamic.Dynamic) -> Types.GetDeviceResponse fails InvalidWire {
+  {
+    Types.GetDeviceResponse(
+      device: Option.map(without_null(wire_key(value, "device")), |item| decode_device(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_device(value: Dynamic.Dynamic) -> Types.Device fails InvalidWire {
+  {
+    Types.Device(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.DeviceId(value: Dynamic.string(item)),
+      ),
+      serial_number: Option.map(
+        without_null(wire_key(value, "serialNumber")),
+        |item| Dynamic.string(item),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.DeviceName(value: Dynamic.string(item)),
+      ),
+      model: Option.map(without_null(wire_key(value, "model")), |item| Dynamic.string(item)),
+      environment_id: Option.map(
+        without_null(wire_key(value, "environmentId")),
+        |item| Types.EnvironmentId(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_device_status(item),
+      ),
+      current_software_set_id: Option.map(
+        without_null(wire_key(value, "currentSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      current_software_set_version: Option.map(
+        without_null(wire_key(value, "currentSoftwareSetVersion")),
+        |item| Dynamic.string(item),
+      ),
+      desired_software_set_id: Option.map(
+        without_null(wire_key(value, "desiredSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_id: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_version: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetVersion")),
+        |item| Dynamic.string(item),
+      ),
+      software_set_update_schedule: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateSchedule")),
+        |item| decode_software_set_update_schedule(item),
+      ),
+      software_set_compliance_status: Option.map(
+        without_null(wire_key(value, "softwareSetComplianceStatus")),
+        |item| decode_device_software_set_compliance_status(item),
+      ),
+      software_set_update_status: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateStatus")),
+        |item| decode_software_set_update_status(item),
+      ),
+      last_connected_at: Option.map(
+        without_null(wire_key(value, "lastConnectedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_posture_at: Option.map(
+        without_null(wire_key(value, "lastPostureAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      kms_key_arn: Option.map(
+        without_null(wire_key(value, "kmsKeyArn")),
+        |item| Types.KmsKeyArn(value: Dynamic.string(item)),
+      ),
+      last_user_id: Option.map(
+        without_null(wire_key(value, "lastUserId")),
+        |item| Types.UserId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_device_status(value: Dynamic.Dynamic) -> Types.DeviceStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "REGISTERED"    -> Types.DeviceStatus.Registered
+      "DEREGISTERING" -> Types.DeviceStatus.Deregistering
+      "DEREGISTERED"  -> Types.DeviceStatus.Deregistered
+      "ARCHIVED"      -> Types.DeviceStatus.Archived
+      raw             -> Types.DeviceStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_device_software_set_compliance_status(
+  value: Dynamic.Dynamic,
+) -> Types.DeviceSoftwareSetComplianceStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NONE"          -> Types.DeviceSoftwareSetComplianceStatus.NoneValue
+      "COMPLIANT"     -> Types.DeviceSoftwareSetComplianceStatus.Compliant
+      "NOT_COMPLIANT" -> Types.DeviceSoftwareSetComplianceStatus.NotCompliant
+      raw             -> Types.DeviceSoftwareSetComplianceStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set_update_status(value: Dynamic.Dynamic) -> Types.SoftwareSetUpdateStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AVAILABLE"   -> Types.SoftwareSetUpdateStatus.Available
+      "IN_PROGRESS" -> Types.SoftwareSetUpdateStatus.InProgress
+      "UP_TO_DATE"  -> Types.SoftwareSetUpdateStatus.UpToDate
+      raw           -> Types.SoftwareSetUpdateStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_environment_response(value: Dynamic.Dynamic) -> Types.GetEnvironmentResponse
+  fails InvalidWire {
+  {
+    Types.GetEnvironmentResponse(
+      environment: Option.map(
+        without_null(wire_key(value, "environment")),
+        |item| decode_environment(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_environment(value: Dynamic.Dynamic) -> Types.Environment fails InvalidWire {
+  {
+    Types.Environment(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.EnvironmentId(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.EnvironmentName(value: Dynamic.string(item)),
+      ),
+      desktop_arn: Option.map(
+        without_null(wire_key(value, "desktopArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      desktop_endpoint: Option.map(
+        without_null(wire_key(value, "desktopEndpoint")),
+        |item| Types.DesktopEndpoint(value: Dynamic.string(item)),
+      ),
+      desktop_type: Option.map(
+        without_null(wire_key(value, "desktopType")),
+        |item| decode_desktop_type(item),
+      ),
+      activation_code: Option.map(
+        without_null(wire_key(value, "activationCode")),
+        |item| Types.ActivationCode(value: Dynamic.string(item)),
+      ),
+      registered_devices_count: Option.map(
+        without_null(wire_key(value, "registeredDevicesCount")),
+        |item| Dynamic.int(item),
+      ),
+      software_set_update_schedule: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateSchedule")),
+        |item| decode_software_set_update_schedule(item),
+      ),
+      maintenance_window: Option.map(
+        without_null(wire_key(value, "maintenanceWindow")),
+        |item| decode_maintenance_window(item),
+      ),
+      software_set_update_mode: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateMode")),
+        |item| decode_software_set_update_mode(item),
+      ),
+      desired_software_set_id: Option.map(
+        without_null(wire_key(value, "desiredSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_id: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_version: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetVersion")),
+        |item| Dynamic.string(item),
+      ),
+      software_set_compliance_status: Option.map(
+        without_null(wire_key(value, "softwareSetComplianceStatus")),
+        |item| decode_environment_software_set_compliance_status(item),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      kms_key_arn: Option.map(
+        without_null(wire_key(value, "kmsKeyArn")),
+        |item| Types.KmsKeyArn(value: Dynamic.string(item)),
+      ),
+      device_creation_tags: Option.map(
+        without_null(wire_key(value, "deviceCreationTags")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.DeviceCreationTagValue(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_environment_software_set_compliance_status(
+  value: Dynamic.Dynamic,
+) -> Types.EnvironmentSoftwareSetComplianceStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NO_REGISTERED_DEVICES" -> Types.EnvironmentSoftwareSetComplianceStatus.NoRegisteredDevices
+      "COMPLIANT"             -> Types.EnvironmentSoftwareSetComplianceStatus.Compliant
+      "NOT_COMPLIANT"         -> Types.EnvironmentSoftwareSetComplianceStatus.NotCompliant
+      raw                     -> Types.EnvironmentSoftwareSetComplianceStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_software_set_response(value: Dynamic.Dynamic) -> Types.GetSoftwareSetResponse
+  fails InvalidWire {
+  {
+    Types.GetSoftwareSetResponse(
+      software_set: Option.map(
+        without_null(wire_key(value, "softwareSet")),
+        |item| decode_software_set(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set(value: Dynamic.Dynamic) -> Types.SoftwareSet fails InvalidWire {
+  {
+    Types.SoftwareSet(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      version: Option.map(without_null(wire_key(value, "version")), |item| Dynamic.string(item)),
+      released_at: Option.map(
+        without_null(wire_key(value, "releasedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      supported_until: Option.map(
+        without_null(wire_key(value, "supportedUntil")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      validation_status: Option.map(
+        without_null(wire_key(value, "validationStatus")),
+        |item| decode_software_set_validation_status(item),
+      ),
+      software: Option.map(
+        without_null(wire_key(value, "software")),
+        |item| List.map(wire_items(item), |x| decode_software(x)),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set_validation_status(
+  value: Dynamic.Dynamic,
+) -> Types.SoftwareSetValidationStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "VALIDATED"     -> Types.SoftwareSetValidationStatus.Validated
+      "NOT_VALIDATED" -> Types.SoftwareSetValidationStatus.NotValidated
+      raw             -> Types.SoftwareSetValidationStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software(value: Dynamic.Dynamic) -> Types.Software fails InvalidWire {
+  {
+    Types.Software(
+      name: Option.map(without_null(wire_key(value, "name")), |item| Dynamic.string(item)),
+      version: Option.map(without_null(wire_key(value, "version")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_devices_response(value: Dynamic.Dynamic) -> Types.ListDevicesResponse
+  fails InvalidWire {
+  {
+    Types.ListDevicesResponse(
+      devices: Option.map(
+        without_null(wire_key(value, "devices")),
+        |item| List.map(wire_items(item), |x| decode_device_summary(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_device_summary(value: Dynamic.Dynamic) -> Types.DeviceSummary fails InvalidWire {
+  {
+    Types.DeviceSummary(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.DeviceId(value: Dynamic.string(item)),
+      ),
+      serial_number: Option.map(
+        without_null(wire_key(value, "serialNumber")),
+        |item| Dynamic.string(item),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.DeviceName(value: Dynamic.string(item)),
+      ),
+      model: Option.map(without_null(wire_key(value, "model")), |item| Dynamic.string(item)),
+      environment_id: Option.map(
+        without_null(wire_key(value, "environmentId")),
+        |item| Types.EnvironmentId(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "status")),
+        |item| decode_device_status(item),
+      ),
+      current_software_set_id: Option.map(
+        without_null(wire_key(value, "currentSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      desired_software_set_id: Option.map(
+        without_null(wire_key(value, "desiredSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      pending_software_set_id: Option.map(
+        without_null(wire_key(value, "pendingSoftwareSetId")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      software_set_update_schedule: Option.map(
+        without_null(wire_key(value, "softwareSetUpdateSchedule")),
+        |item| decode_software_set_update_schedule(item),
+      ),
+      last_connected_at: Option.map(
+        without_null(wire_key(value, "lastConnectedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_posture_at: Option.map(
+        without_null(wire_key(value, "lastPostureAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      last_user_id: Option.map(
+        without_null(wire_key(value, "lastUserId")),
+        |item| Types.UserId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_environments_response(value: Dynamic.Dynamic) -> Types.ListEnvironmentsResponse
+  fails InvalidWire {
+  {
+    Types.ListEnvironmentsResponse(
+      environments: Option.map(
+        without_null(wire_key(value, "environments")),
+        |item| List.map(wire_items(item), |x| decode_environment_summary(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_software_sets_response(value: Dynamic.Dynamic) -> Types.ListSoftwareSetsResponse
+  fails InvalidWire {
+  {
+    Types.ListSoftwareSetsResponse(
+      software_sets: Option.map(
+        without_null(wire_key(value, "softwareSets")),
+        |item| List.map(wire_items(item), |x| decode_software_set_summary(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_software_set_summary(value: Dynamic.Dynamic) -> Types.SoftwareSetSummary
+  fails InvalidWire {
+  {
+    Types.SoftwareSetSummary(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.SoftwareSetId(value: Dynamic.string(item)),
+      ),
+      version: Option.map(without_null(wire_key(value, "version")), |item| Dynamic.string(item)),
+      released_at: Option.map(
+        without_null(wire_key(value, "releasedAt")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      supported_until: Option.map(
+        without_null(wire_key(value, "supportedUntil")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      validation_status: Option.map(
+        without_null(wire_key(value, "validationStatus")),
+        |item| decode_software_set_validation_status(item),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_device_response(value: Dynamic.Dynamic) -> Types.UpdateDeviceResponse
+  fails InvalidWire {
+  {
+    Types.UpdateDeviceResponse(
+      device: Option.map(
+        without_null(wire_key(value, "device")),
+        |item| decode_device_summary(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_environment_response(value: Dynamic.Dynamic) -> Types.UpdateEnvironmentResponse
+  fails InvalidWire {
+  {
+    Types.UpdateEnvironmentResponse(
+      environment: Option.map(
+        without_null(wire_key(value, "environment")),
+        |item| decode_environment_summary(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_environment(endpoint: String, input: Types.CreateEnvironmentRequest) {
+  url = wire_url(endpoint, "/environments", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.desired_software_set_id,
+              |item| ("desiredSoftwareSetId", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.desktop_arn, |item| ("desktopArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.desktop_endpoint,
+              |item| ("desktopEndpoint", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.device_creation_tags,
+              |item| (
+                "deviceCreationTags",
+                Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(input.kms_key_arn, |item| ("kmsKeyArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.maintenance_window,
+              |item| ("maintenanceWindow", encode_maintenance_window(item)),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(
+              input.software_set_update_mode,
+              |item| ("softwareSetUpdateMode", encode_software_set_update_mode(item)),
+            ),
+            Option.map(
+              input.software_set_update_schedule,
+              |item| ("softwareSetUpdateSchedule", encode_software_set_update_schedule(item)),
+            ),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_device(endpoint: String, input: Types.DeleteDeviceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/devices/#{label0}",
+    "",
+    [
+      (
+        "clientToken",
+        Option.or(
+          Option.map(Option.map(input.client_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_environment(endpoint: String, input: Types.DeleteEnvironmentRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/environments/#{label0}",
+    "",
+    [
+      (
+        "clientToken",
+        Option.or(
+          Option.map(Option.map(input.client_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_deregister_device(endpoint: String, input: Types.DeregisterDeviceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/deregister-device/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.target_device_status,
+              |item| ("targetDeviceStatus", encode_target_device_status(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_device(endpoint: String, input: Types.GetDeviceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/devices/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_environment(endpoint: String, input: Types.GetEnvironmentRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/environments/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_software_set(endpoint: String, input: Types.GetSoftwareSetRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/softwaresets/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_devices(endpoint: String, input: Types.ListDevicesRequest) {
+  url = wire_url(
+    endpoint,
+    "/devices",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_environments(endpoint: String, input: Types.ListEnvironmentsRequest) {
+  url = wire_url(
+    endpoint,
+    "/environments",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_software_sets(endpoint: String, input: Types.ListSoftwareSetsRequest) {
+  url = wire_url(
+    endpoint,
+    "/softwaresets",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(input.tag_keys, |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_device(endpoint: String, input: Types.UpdateDeviceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/devices/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.desired_software_set_id,
+              |item| ("desiredSoftwareSetId", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(
+              input.software_set_update_schedule,
+              |item| ("softwareSetUpdateSchedule", encode_software_set_update_schedule(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_environment(endpoint: String, input: Types.UpdateEnvironmentRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/environments/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.desired_software_set_id,
+              |item| ("desiredSoftwareSetId", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.desktop_arn, |item| ("desktopArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.desktop_endpoint,
+              |item| ("desktopEndpoint", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.device_creation_tags,
+              |item| (
+                "deviceCreationTags",
+                Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(
+              input.maintenance_window,
+              |item| ("maintenanceWindow", encode_maintenance_window(item)),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(
+              input.software_set_update_mode,
+              |item| ("softwareSetUpdateMode", encode_software_set_update_mode(item)),
+            ),
+            Option.map(
+              input.software_set_update_schedule,
+              |item| ("softwareSetUpdateSchedule", encode_software_set_update_schedule(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_software_set(endpoint: String, input: Types.UpdateSoftwareSetRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.id, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/softwaresets/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.validation_status,
+              |item| ("validationStatus", encode_software_set_validation_status(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type ThinClientClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> ThinClientClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  ThinClientClientConfig(region:, credentials:)
+}
+
+pub handler ThinClientClient(config: ThinClientClientConfig): ThinClient {
+  init(config: ThinClientClientConfig) { Self(config: config) }
+
+  suspend fn create_environment(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "CreateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_environment(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateEnvironment",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateEnvironment", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateEnvironment", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_environment_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateEnvironment",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateEnvironment",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_device(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "DeleteDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_device(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteDevice",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteDevice", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteDevice", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteDeviceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteDevice",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_environment(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "DeleteEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_environment(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteEnvironment",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteEnvironment", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteEnvironment", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteEnvironmentResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteEnvironment",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn deregister_device(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeregisterDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "DeregisterDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_deregister_device(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeregisterDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeregisterDevice",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeregisterDevice", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeregisterDevice", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeregisterDeviceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeregisterDevice",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_device(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "GetDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_device(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetDevice",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetDevice", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetDevice", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_device_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetDevice",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetDevice",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_environment(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "GetEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_environment(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetEnvironment",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetEnvironment", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetEnvironment", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_environment_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetEnvironment",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetEnvironment",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_software_set(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "GetSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_software_set(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSoftwareSet",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetSoftwareSet", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSoftwareSet", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_software_set_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetSoftwareSet",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSoftwareSet",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_devices(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListDevices", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "ListDevices", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_devices(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListDevices", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListDevices",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListDevices", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListDevices", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_devices_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListDevices",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDevices",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListDevices",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListDevices",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDevices",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListDevices",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_environments(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListEnvironments", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "ListEnvironments", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_environments(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListEnvironments", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListEnvironments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListEnvironments", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListEnvironments", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_environments_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListEnvironments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListEnvironments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListEnvironments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListEnvironments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListEnvironments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListEnvironments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_software_sets(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListSoftwareSets", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "ListSoftwareSets", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_software_sets(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListSoftwareSets", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSoftwareSets",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListSoftwareSets", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListSoftwareSets", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_software_sets_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListSoftwareSets",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSoftwareSets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSoftwareSets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSoftwareSets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSoftwareSets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSoftwareSets",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_device(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "UpdateDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_device(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateDevice", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateDevice",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateDevice", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateDevice", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_device_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateDevice",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateDevice",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateDevice",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_environment(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "UpdateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_environment(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateEnvironment", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateEnvironment",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateEnvironment", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateEnvironment", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_environment_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateEnvironment",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateEnvironment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateEnvironment",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_software_set(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      endpoint = prefix_endpoint(endpoint, "api.") escape {
+        _ -> fail ClientError(operation: "UpdateSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_software_set(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateSoftwareSet", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateSoftwareSet",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateSoftwareSet", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateSoftwareSet", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UpdateSoftwareSetResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Option.map(
+                without_null(wire_key(doc, "message")),
+                |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Types.QuotaCode(value: Dynamic.string(item)),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Types.RetryAfterSeconds(value: Dynamic.int(item)),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Types.ServiceCode(value: Dynamic.string(item)),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateSoftwareSet",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateSoftwareSet",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

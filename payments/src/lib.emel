@@ -1,0 +1,1861 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSPayments {
+  suspend fn batch_get_financial_record(
+    input: Types.BatchGetFinancialRecordRequest,
+  ) -> Types.BatchGetFinancialRecordResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_account_balance(
+    input: Types.GetAccountBalanceRequest,
+  ) -> Types.GetAccountBalanceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_financial_record(
+    input: Types.GetFinancialRecordRequest,
+  ) -> Types.GetFinancialRecordResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_payment_instrument(
+    input: Types.GetPaymentInstrumentRequest,
+  ) -> Types.GetPaymentInstrumentResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_financial_records(
+    input: Types.ListFinancialRecordsRequest,
+  ) -> Types.ListFinancialRecordsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_payment_instruments(
+    input: Types.ListPaymentInstrumentsRequest,
+  ) -> Types.ListPaymentInstrumentsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://payments-fips.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://payments.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "payments",
+    region,
+    parameters,
+  )
+}
+
+fn encode_batch_get_financial_record_request(
+  value: Types.BatchGetFinancialRecordRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.keys,
+            |item| ("keys", Dynamic.Items(List.map(item, |x| encode_financial_record_key(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_financial_record_key(value: Types.FinancialRecordKey) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.FinancialRecordKey.Identifier(item) -> Dynamic.object(
+      [("identifier", Dynamic.Text(item.value))],
+    )
+    Types.FinancialRecordKey.InvoiceIdentifier(item) -> Dynamic.object(
+      [("invoiceIdentifier", Dynamic.Text(item.value))],
+    )
+    Types.FinancialRecordKey.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_get_account_balance_request(value: Types.GetAccountBalanceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.balance_type, |item| ("balanceType", encode_balance_type(item))),
+        Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_balance_type(value: Types.BalanceType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.BalanceType.InvoicesDue            -> Dynamic.Text("INVOICES_DUE")
+    Types.BalanceType.InvoicesPastDue        -> Dynamic.Text("INVOICES_PAST_DUE")
+    Types.BalanceType.OutstandingCreditMemos -> Dynamic.Text("OUTSTANDING_CREDIT_MEMOS")
+    Types.BalanceType.Unknown(raw)           -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_financial_record_request(value: Types.GetFinancialRecordRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.identifier, |item| ("identifier", Dynamic.Text(item.value))),
+        Option.map(
+          value.invoice_identifier,
+          |item| ("invoiceIdentifier", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_payment_instrument_request(
+  value: Types.GetPaymentInstrumentRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.identifier, |item| ("identifier", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_financial_records_request(
+  value: Types.ListFinancialRecordsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.types,
+            |item| ("types", Dynamic.Items(List.map(item, |x| encode_financial_record_type(x)))),
+          ),
+          Option.map(
+            value.settlement_statuses,
+            |item| (
+              "settlementStatuses",
+              Dynamic.Items(List.map(item, |x| encode_settlement_status(x))),
+            ),
+          ),
+          Option.map(
+            value.issued_after,
+            |item| (
+              "issuedAfter",
+              Dynamic.Number(Number.parse(Scalar.format_timestamp(item, Scalar.EpochSeconds))),
+            ),
+          ),
+          Option.map(
+            value.issued_before,
+            |item| (
+              "issuedBefore",
+              Dynamic.Number(Number.parse(Scalar.format_timestamp(item, Scalar.EpochSeconds))),
+            ),
+          ),
+          Option.map(value.sort_by, |item| ("sortBy", encode_financial_record_sort_field(item))),
+          Option.map(value.sort_order, |item| ("sortOrder", encode_sort_order(item))),
+          Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.max_results,
+            |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_financial_record_type(value: Types.FinancialRecordType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.FinancialRecordType.Invoice      -> Dynamic.Text("INVOICE")
+    Types.FinancialRecordType.CreditMemo   -> Dynamic.Text("CREDIT_MEMO")
+    Types.FinancialRecordType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_settlement_status(value: Types.SettlementStatus) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SettlementStatus.Open         -> Dynamic.Text("OPEN")
+    Types.SettlementStatus.Closed       -> Dynamic.Text("CLOSED")
+    Types.SettlementStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_financial_record_sort_field(value: Types.FinancialRecordSortField) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.FinancialRecordSortField.IssuedAt     -> Dynamic.Text("ISSUED_AT")
+    Types.FinancialRecordSortField.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_sort_order(value: Types.SortOrder) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SortOrder.Ascending    -> Dynamic.Text("ASCENDING")
+    Types.SortOrder.Descending   -> Dynamic.Text("DESCENDING")
+    Types.SortOrder.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_list_payment_instruments_request(
+  value: Types.ListPaymentInstrumentsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_batch_get_financial_record_response(
+  value: Dynamic.Dynamic,
+) -> Types.BatchGetFinancialRecordResponse fails InvalidWire {
+  {
+    Types.BatchGetFinancialRecordResponse(
+      financial_records: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "financialRecords")), InvalidWire)),
+        |x| decode_financial_record(x),
+      ),
+      errors: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "errors")), InvalidWire)),
+        |x| decode_financial_record_error(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record(value: Dynamic.Dynamic) -> Types.FinancialRecord fails InvalidWire {
+  {
+    Types.FinancialRecord(
+      id: Types.FinancialRecordId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      type_value: decode_financial_record_type(
+        Option.or_fail(without_null(wire_key(value, "type")), InvalidWire),
+      ),
+      business_unit: decode_business_unit(
+        Option.or_fail(without_null(wire_key(value, "businessUnit")), InvalidWire),
+      ),
+      amount: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "amount")), InvalidWire),
+      ),
+      balances: decode_balances(
+        Option.or_fail(without_null(wire_key(value, "balances")), InvalidWire),
+      ),
+      settlement_status: decode_settlement_status(
+        Option.or_fail(without_null(wire_key(value, "settlementStatus")), InvalidWire),
+      ),
+      status: decode_financial_record_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      issued_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "issuedAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      closed_at: Option.map(
+        without_null(wire_key(value, "closedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      details: decode_financial_record_details(
+        Option.or_fail(without_null(wire_key(value, "details")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_type(value: Dynamic.Dynamic) -> Types.FinancialRecordType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INVOICE"     -> Types.FinancialRecordType.Invoice
+      "CREDIT_MEMO" -> Types.FinancialRecordType.CreditMemo
+      raw           -> Types.FinancialRecordType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_business_unit(value: Dynamic.Dynamic) -> Types.BusinessUnit fails InvalidWire {
+  {
+    Types.BusinessUnit(
+      merchant_of_record: Types.MerchantOfRecord(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "merchantOfRecord")), InvalidWire),
+        ),
+      ),
+      line_of_business: Option.map(
+        without_null(wire_key(value, "lineOfBusiness")),
+        |item| decode_line_of_business(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_line_of_business(value: Dynamic.Dynamic) -> Types.LineOfBusiness fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AWS_CLOUD_SERVICES"              -> Types.LineOfBusiness.AwsCloudServices
+      "PROSERVE_MARKETING_AND_TRAINING" -> Types.LineOfBusiness.ProserveMarketingAndTraining
+      "AWS_MARKETPLACE"                 -> Types.LineOfBusiness.AwsMarketplace
+      raw                               -> Types.LineOfBusiness.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_currency_amount(value: Dynamic.Dynamic) -> Types.CurrencyAmount fails InvalidWire {
+  {
+    Types.CurrencyAmount(
+      value: Types.DecimalString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+      ),
+      currency: Types.CurrencyCode(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "currency")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_balances(value: Dynamic.Dynamic) -> Types.Balances fails InvalidWire {
+  {
+    Types.Balances(
+      outstanding: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "outstanding")), InvalidWire),
+      ),
+      processing: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "processing")), InvalidWire),
+      ),
+      settled: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "settled")), InvalidWire),
+      ),
+      canceled: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "canceled")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_settlement_status(value: Dynamic.Dynamic) -> Types.SettlementStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "OPEN"   -> Types.SettlementStatus.Open
+      "CLOSED" -> Types.SettlementStatus.Closed
+      raw      -> Types.SettlementStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_status(value: Dynamic.Dynamic) -> Types.FinancialRecordStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "OUTSTANDING" -> Types.FinancialRecordStatus.Outstanding
+      "PROCESSING"  -> Types.FinancialRecordStatus.Processing
+      "SETTLED"     -> Types.FinancialRecordStatus.Settled
+      "CANCELED"    -> Types.FinancialRecordStatus.Canceled
+      raw           -> Types.FinancialRecordStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_details(value: Dynamic.Dynamic) -> Types.FinancialRecordDetails
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("invoiceDetails", item) -> Types.FinancialRecordDetails.FinancialRecordDetailsInvoiceDetails(
+        decode_invoice_details(item),
+      )
+      (
+        "creditMemoDetails",
+        item,
+      ) -> Types.FinancialRecordDetails.FinancialRecordDetailsCreditMemoDetails(
+        decode_credit_memo_details(item),
+      )
+      (tag, item) -> Types.FinancialRecordDetails.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invoice_details(value: Dynamic.Dynamic) -> Types.InvoiceDetails fails InvalidWire {
+  {
+    Types.InvoiceDetails(
+      invoice_id: Types.InvoiceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "invoiceId")), InvalidWire),
+        ),
+      ),
+      due_status: Option.map(
+        without_null(wire_key(value, "dueStatus")),
+        |item| decode_due_status(item),
+      ),
+      billing_period: decode_billing_period(
+        Option.or_fail(without_null(wire_key(value, "billingPeriod")), InvalidWire),
+      ),
+      due_date: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "dueDate")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      payment_terms: Option.map(
+        without_null(wire_key(value, "paymentTerms")),
+        |item| Types.PaymentTerms(value: Dynamic.string(item)),
+      ),
+      invoice_frequency: decode_invoice_frequency(
+        Option.or_fail(without_null(wire_key(value, "invoiceFrequency")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_due_status(value: Dynamic.Dynamic) -> Types.DueStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DUE"      -> Types.DueStatus.Due
+      "PAST_DUE" -> Types.DueStatus.PastDue
+      raw        -> Types.DueStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_billing_period(value: Dynamic.Dynamic) -> Types.BillingPeriod fails InvalidWire {
+  {
+    Types.BillingPeriod(
+      start_date: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "startDate")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      end_date: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "endDate")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invoice_frequency(value: Dynamic.Dynamic) -> Types.InvoiceFrequency fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ONE_TIME"  -> Types.InvoiceFrequency.OneTime
+      "RECURRING" -> Types.InvoiceFrequency.Recurring
+      raw         -> Types.InvoiceFrequency.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_credit_memo_details(value: Dynamic.Dynamic) -> Types.CreditMemoDetails fails InvalidWire {
+  {
+    Types.CreditMemoDetails(
+      invoice_id: Types.InvoiceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "invoiceId")), InvalidWire),
+        ),
+      ),
+      billing_period: decode_billing_period(
+        Option.or_fail(without_null(wire_key(value, "billingPeriod")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_error(value: Dynamic.Dynamic) -> Types.FinancialRecordError
+  fails InvalidWire {
+  {
+    Types.FinancialRecordError(
+      key: decode_financial_record_key(
+        Option.or_fail(without_null(wire_key(value, "key")), InvalidWire),
+      ),
+      code: decode_batch_error_code(
+        Option.or_fail(without_null(wire_key(value, "code")), InvalidWire),
+      ),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_key(value: Dynamic.Dynamic) -> Types.FinancialRecordKey
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("identifier", item) -> Types.FinancialRecordKey.Identifier(
+        Types.FinancialRecordIdentifier(value: Dynamic.string(item)),
+      )
+      ("invoiceIdentifier", item) -> Types.FinancialRecordKey.InvoiceIdentifier(
+        Types.InvoiceId(value: Dynamic.string(item)),
+      )
+      (tag, item) -> Types.FinancialRecordKey.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_error_code(value: Dynamic.Dynamic) -> Types.BatchErrorCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NOT_FOUND"      -> Types.BatchErrorCode.NotFound
+      "INTERNAL_ERROR" -> Types.BatchErrorCode.InternalError
+      raw              -> Types.BatchErrorCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: Option.map(
+        without_null(wire_key(value, "reason")),
+        |item| decode_access_denied_exception_reason(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception_reason(
+  value: Dynamic.Dynamic,
+) -> Types.AccessDeniedExceptionReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NOT_AUTHORIZED"        -> Types.AccessDeniedExceptionReason.NotAuthorized
+      "INVALID_ACCOUNT_STATE" -> Types.AccessDeniedExceptionReason.InvalidAccountState
+      "OTHER"                 -> Types.AccessDeniedExceptionReason.Other
+      raw                     -> Types.AccessDeniedExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      retry_after_seconds: Option.map(
+        without_null(wire_key(value, "retryAfterSeconds")),
+        |item| Dynamic.int(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      retry_after_seconds: Option.map(
+        without_null(wire_key(value, "retryAfterSeconds")),
+        |item| Dynamic.int(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CANNOT_PARSE"             -> Types.ValidationExceptionReason.CannotParse
+      "FIELD_VALIDATION_FAILED"  -> Types.ValidationExceptionReason.FieldValidationFailed
+      "INVALID_PAGINATION_TOKEN" -> Types.ValidationExceptionReason.InvalidPaginationToken
+      "UNSUPPORTED_ACTION"       -> Types.ValidationExceptionReason.UnsupportedAction
+      "OTHER"                    -> Types.ValidationExceptionReason.Other
+      raw                        -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Types.ValidationExceptionFieldName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_account_balance_response(value: Dynamic.Dynamic) -> Types.GetAccountBalanceResponse
+  fails InvalidWire {
+  {
+    Types.GetAccountBalanceResponse(
+      account_balances: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "accountBalances")), InvalidWire)),
+        |x| decode_account_balance(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_account_balance(value: Dynamic.Dynamic) -> Types.AccountBalance fails InvalidWire {
+  {
+    Types.AccountBalance(
+      amount: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "amount")), InvalidWire),
+      ),
+      merchant_of_record: Types.MerchantOfRecord(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "merchantOfRecord")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_financial_record_response(value: Dynamic.Dynamic) -> Types.GetFinancialRecordResponse
+  fails InvalidWire {
+  {
+    Types.GetFinancialRecordResponse(
+      financial_record: decode_financial_record(
+        Option.or_fail(without_null(wire_key(value, "financialRecord")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Dynamic.string(item),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_payment_instrument_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetPaymentInstrumentResponse fails InvalidWire {
+  {
+    Types.GetPaymentInstrumentResponse(
+      payment_instrument: decode_payment_instrument(
+        Option.or_fail(without_null(wire_key(value, "paymentInstrument")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_payment_instrument(value: Dynamic.Dynamic) -> Types.PaymentInstrument fails InvalidWire {
+  {
+    Types.PaymentInstrument(
+      arn: Types.PaymentInstrumentArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      payment_method: decode_payment_method(
+        Option.or_fail(without_null(wire_key(value, "paymentMethod")), InvalidWire),
+      ),
+      status: decode_payment_instrument_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      details: Option.map(
+        without_null(wire_key(value, "details")),
+        |item| decode_payment_instrument_details(item),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_payment_method(value: Dynamic.Dynamic) -> Types.PaymentMethod fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CARD"                 -> Types.PaymentMethod.PaymentMethodCard
+      "US_ACH_BANK_ACCOUNT"  -> Types.PaymentMethod.PaymentMethodUsAchBankAccount
+      "SEPA_BANK_ACCOUNT"    -> Types.PaymentMethod.PaymentMethodSepaBankAccount
+      "UK_BACS_BANK_ACCOUNT" -> Types.PaymentMethod.PaymentMethodUkBacsBankAccount
+      "IN_NET_BANKING"       -> Types.PaymentMethod.PaymentMethodInNetBanking
+      "CN_BANK_REDIRECT"     -> Types.PaymentMethod.PaymentMethodCnBankRedirect
+      "UPI"                  -> Types.PaymentMethod.PaymentMethodUpi
+      "PIX"                  -> Types.PaymentMethod.Pix
+      "PAY_BY_INVOICE"       -> Types.PaymentMethod.PayByInvoice
+      raw                    -> Types.PaymentMethod.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_payment_instrument_status(value: Dynamic.Dynamic) -> Types.PaymentInstrumentStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ACTIVE"            -> Types.PaymentInstrumentStatus.Active
+      "PENDING_SETUP"     -> Types.PaymentInstrumentStatus.PendingSetup
+      "SETUP_IN_PROGRESS" -> Types.PaymentInstrumentStatus.SetupInProgress
+      "INVALID"           -> Types.PaymentInstrumentStatus.Invalid
+      raw                 -> Types.PaymentInstrumentStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_payment_instrument_details(value: Dynamic.Dynamic) -> Types.PaymentInstrumentDetails
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("card", item) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsCard(
+        decode_card(item),
+      )
+      (
+        "usAchBankAccount",
+        item,
+      ) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsUsAchBankAccount(
+        decode_us_ach_bank_account(item),
+      )
+      (
+        "sepaBankAccount",
+        item,
+      ) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsSepaBankAccount(
+        decode_sepa_bank_account(item),
+      )
+      (
+        "ukBacsBankAccount",
+        item,
+      ) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsUkBacsBankAccount(
+        decode_uk_bacs_bank_account(item),
+      )
+      ("inNetBanking", item) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsInNetBanking(
+        decode_in_net_banking(item),
+      )
+      (
+        "cnBankRedirect",
+        item,
+      ) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsCnBankRedirect(
+        decode_cn_bank_redirect(item),
+      )
+      ("upi", item) -> Types.PaymentInstrumentDetails.PaymentInstrumentDetailsUpi(decode_upi(item))
+      (tag, item)   -> Types.PaymentInstrumentDetails.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_card(value: Dynamic.Dynamic) -> Types.Card fails InvalidWire {
+  {
+    Types.Card(
+      brand: Option.map(without_null(wire_key(value, "brand")), |item| decode_card_brand(item)),
+      last4: Types.Last4(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "last4")), InvalidWire)),
+      ),
+      expiration_month: Option.map(
+        without_null(wire_key(value, "expirationMonth")),
+        |item| Types.ExpirationMonth(value: Dynamic.int(item)),
+      ),
+      expiration_year: Option.map(
+        without_null(wire_key(value, "expirationYear")),
+        |item| Types.ExpirationYear(value: Dynamic.int(item)),
+      ),
+      card_type: Option.map(
+        without_null(wire_key(value, "cardType")),
+        |item| decode_card_type(item),
+      ),
+      issuing_bank: Option.map(
+        without_null(wire_key(value, "issuingBank")),
+        |item| Types.BankName(value: Dynamic.string(item)),
+      ),
+      issuer_country: Option.map(
+        without_null(wire_key(value, "issuerCountry")),
+        |item| Types.CountryCode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_card_brand(value: Dynamic.Dynamic) -> Types.CardBrand fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "VISA"           -> Types.CardBrand.Visa
+      "MASTERCARD"     -> Types.CardBrand.Mastercard
+      "AMEX"           -> Types.CardBrand.Amex
+      "DISCOVER"       -> Types.CardBrand.Discover
+      "JCB"            -> Types.CardBrand.Jcb
+      "RUPAY"          -> Types.CardBrand.Rupay
+      "CHINA_UNIONPAY" -> Types.CardBrand.ChinaUnionpay
+      raw              -> Types.CardBrand.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_card_type(value: Dynamic.Dynamic) -> Types.CardType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CREDIT" -> Types.CardType.Credit
+      "DEBIT"  -> Types.CardType.Debit
+      raw      -> Types.CardType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_us_ach_bank_account(value: Dynamic.Dynamic) -> Types.UsAchBankAccount fails InvalidWire {
+  {
+    Types.UsAchBankAccount(
+      account_number_tail: Option.map(
+        without_null(wire_key(value, "accountNumberTail")),
+        |item| Types.BankAccountNumberTail(value: Dynamic.string(item)),
+      ),
+      account_holder_name: Option.map(
+        without_null(wire_key(value, "accountHolderName")),
+        |item| Types.AccountHolderName(value: Dynamic.string(item)),
+      ),
+      bank_name: Option.map(
+        without_null(wire_key(value, "bankName")),
+        |item| Types.BankName(value: Dynamic.string(item)),
+      ),
+      account_type: Option.map(
+        without_null(wire_key(value, "accountType")),
+        |item| decode_bank_account_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bank_account_type(value: Dynamic.Dynamic) -> Types.BankAccountType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CHECKING" -> Types.BankAccountType.Checking
+      "SAVINGS"  -> Types.BankAccountType.Savings
+      raw        -> Types.BankAccountType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sepa_bank_account(value: Dynamic.Dynamic) -> Types.SepaBankAccount fails InvalidWire {
+  {
+    Types.SepaBankAccount(
+      account_number_tail: Option.map(
+        without_null(wire_key(value, "accountNumberTail")),
+        |item| Types.BankAccountNumberTail(value: Dynamic.string(item)),
+      ),
+      account_holder_name: Option.map(
+        without_null(wire_key(value, "accountHolderName")),
+        |item| Types.AccountHolderName(value: Dynamic.string(item)),
+      ),
+      bank_name: Option.map(
+        without_null(wire_key(value, "bankName")),
+        |item| Types.BankName(value: Dynamic.string(item)),
+      ),
+      account_type: Option.map(
+        without_null(wire_key(value, "accountType")),
+        |item| decode_bank_account_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_uk_bacs_bank_account(value: Dynamic.Dynamic) -> Types.UkBacsBankAccount
+  fails InvalidWire {
+  {
+    Types.UkBacsBankAccount(
+      account_number_tail: Option.map(
+        without_null(wire_key(value, "accountNumberTail")),
+        |item| Types.BankAccountNumberTail(value: Dynamic.string(item)),
+      ),
+      account_holder_name: Option.map(
+        without_null(wire_key(value, "accountHolderName")),
+        |item| Types.AccountHolderName(value: Dynamic.string(item)),
+      ),
+      bank_name: Option.map(
+        without_null(wire_key(value, "bankName")),
+        |item| Types.BankName(value: Dynamic.string(item)),
+      ),
+      account_type: Option.map(
+        without_null(wire_key(value, "accountType")),
+        |item| decode_bank_account_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_in_net_banking(value: Dynamic.Dynamic) -> Types.InNetBanking fails InvalidWire {
+  {
+    Types.InNetBanking(
+      bank_code: Types.BankCode(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "bankCode")), InvalidWire),
+        ),
+      ),
+      bank_name: Option.map(
+        without_null(wire_key(value, "bankName")),
+        |item| Types.BankName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cn_bank_redirect(value: Dynamic.Dynamic) -> Types.CnBankRedirect fails InvalidWire {
+  {
+    Types.CnBankRedirect(
+      bank_code: Option.map(
+        without_null(wire_key(value, "bankCode")),
+        |item| Types.BankCode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upi(value: Dynamic.Dynamic) -> Types.Upi fails InvalidWire {
+  {
+    Types.Upi(
+      app_name: Option.map(
+        without_null(wire_key(value, "appName")),
+        |item| Types.DisplayLabel(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_financial_records_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListFinancialRecordsResponse fails InvalidWire {
+  {
+    Types.ListFinancialRecordsResponse(
+      financial_record_summaries: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "financialRecordSummaries")), InvalidWire),
+        ),
+        |x| decode_financial_record_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_financial_record_summary(value: Dynamic.Dynamic) -> Types.FinancialRecordSummary
+  fails InvalidWire {
+  {
+    Types.FinancialRecordSummary(
+      id: Types.FinancialRecordId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      type_value: decode_financial_record_type(
+        Option.or_fail(without_null(wire_key(value, "type")), InvalidWire),
+      ),
+      business_unit: decode_business_unit(
+        Option.or_fail(without_null(wire_key(value, "businessUnit")), InvalidWire),
+      ),
+      amount: decode_currency_amount(
+        Option.or_fail(without_null(wire_key(value, "amount")), InvalidWire),
+      ),
+      balances: decode_balances(
+        Option.or_fail(without_null(wire_key(value, "balances")), InvalidWire),
+      ),
+      settlement_status: decode_settlement_status(
+        Option.or_fail(without_null(wire_key(value, "settlementStatus")), InvalidWire),
+      ),
+      status: decode_financial_record_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      issued_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "issuedAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      closed_at: Option.map(
+        without_null(wire_key(value, "closedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_payment_instruments_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListPaymentInstrumentsResponse fails InvalidWire {
+  {
+    Types.ListPaymentInstrumentsResponse(
+      payment_instrument_summaries: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "paymentInstrumentSummaries")), InvalidWire),
+        ),
+        |x| decode_payment_instrument_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_payment_instrument_summary(value: Dynamic.Dynamic) -> Types.PaymentInstrumentSummary
+  fails InvalidWire {
+  {
+    Types.PaymentInstrumentSummary(
+      id: Types.PaymentInstrumentId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      arn: Types.PaymentInstrumentArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      payment_method: decode_payment_method(
+        Option.or_fail(without_null(wire_key(value, "paymentMethod")), InvalidWire),
+      ),
+      status: decode_payment_instrument_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_batch_get_financial_record(
+  endpoint: String,
+  input: Types.BatchGetFinancialRecordRequest,
+) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "BatchGetFinancialRecord", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_batch_get_financial_record_request(input)),
+  )
+}
+
+fn request_get_account_balance(endpoint: String, input: Types.GetAccountBalanceRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "GetAccountBalance", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_account_balance_request(input)),
+  )
+}
+
+fn request_get_financial_record(endpoint: String, input: Types.GetFinancialRecordRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "GetFinancialRecord", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_financial_record_request(input)),
+  )
+}
+
+fn request_get_payment_instrument(endpoint: String, input: Types.GetPaymentInstrumentRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "GetPaymentInstrument", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_payment_instrument_request(input)),
+  )
+}
+
+fn request_list_financial_records(endpoint: String, input: Types.ListFinancialRecordsRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "ListFinancialRecords", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_financial_records_request(input)),
+  )
+}
+
+fn request_list_payment_instruments(endpoint: String, input: Types.ListPaymentInstrumentsRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSPayments", "ListPaymentInstruments", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_payment_instruments_request(input)),
+  )
+}
+
+pub opaque type AWSPaymentsClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSPaymentsClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSPaymentsClientConfig(region:, credentials:)
+}
+
+pub handler AWSPaymentsClient(config: AWSPaymentsClientConfig): AWSPayments {
+  init(config: AWSPaymentsClientConfig) { Self(config: config) }
+
+  suspend fn batch_get_financial_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchGetFinancialRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_get_financial_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchGetFinancialRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchGetFinancialRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "BatchGetFinancialRecord", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "BatchGetFinancialRecord",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_get_financial_record_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "BatchGetFinancialRecord",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchGetFinancialRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_account_balance(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAccountBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_account_balance(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAccountBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAccountBalance",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAccountBalance", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAccountBalance", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_account_balance_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetAccountBalance",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAccountBalance",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_financial_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetFinancialRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_financial_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetFinancialRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetFinancialRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetFinancialRecord", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetFinancialRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_financial_record_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetFinancialRecord",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFinancialRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetFinancialRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_payment_instrument(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetPaymentInstrument", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_payment_instrument(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetPaymentInstrument", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetPaymentInstrument",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetPaymentInstrument", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetPaymentInstrument", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_payment_instrument_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetPaymentInstrument",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPaymentInstrument",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPaymentInstrument",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPaymentInstrument",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPaymentInstrument",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPaymentInstrument",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetPaymentInstrument",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_financial_records(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListFinancialRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_financial_records(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListFinancialRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListFinancialRecords",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListFinancialRecords", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListFinancialRecords", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_financial_records_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListFinancialRecords",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFinancialRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFinancialRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFinancialRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFinancialRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListFinancialRecords",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_payment_instruments(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListPaymentInstruments", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_payment_instruments(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListPaymentInstruments", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListPaymentInstruments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListPaymentInstruments", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListPaymentInstruments", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_payment_instruments_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListPaymentInstruments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPaymentInstruments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPaymentInstruments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPaymentInstruments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPaymentInstruments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListPaymentInstruments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

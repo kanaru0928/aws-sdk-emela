@@ -1,0 +1,4224 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect ControlPlane {
+  suspend fn create_profile(input: Types.CreateProfileInput) -> Types.CreateProfileOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn create_profile_entry(
+    input: Types.CreateProfileEntryInput,
+  ) -> Types.CreateProfileEntryOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_profile(input: Types.DeleteProfileInput) -> ()
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_profile_entry(input: Types.DeleteProfileEntryInput) -> ()
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_extension(input: Types.GetExtensionInput) -> Types.GetExtensionOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_profile(input: Types.GetProfileInput) -> Types.GetProfileOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_profile_entry(input: Types.GetProfileEntryInput) -> Types.GetProfileEntryOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_extension_versions(
+    input: Types.ListExtensionVersionsInput,
+  ) -> Types.ListExtensionVersionsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_extensions(input: Types.ListExtensionsInput) -> Types.ListExtensionsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_profile_entries(
+    input: Types.ListProfileEntriesInput,
+  ) -> Types.ListProfileEntriesOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_profiles(input: Types.ListProfilesInput) -> Types.ListProfilesOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceInput,
+  ) -> Types.ListTagsForResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceInput) -> Types.TagResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceInput) -> Types.UntagResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_profile(input: Types.UpdateProfileInput) -> Types.UpdateProfileOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_profile_entry(
+    input: Types.UpdateProfileEntryInput,
+  ) -> Types.UpdateProfileEntryOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://cloudextensions-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudextensions.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "cloudextensions",
+    region,
+    parameters,
+  )
+}
+
+fn encode_extension_defaults(value: Types.ExtensionDefaults) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.execution_role, |item| ("executionRole", Dynamic.Text(item.value))),
+          Option.map(
+            value.interface_defaults,
+            |item| ("interfaceDefaults", encode_interface_defaults(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_interface_defaults(value: Types.InterfaceDefaults) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Option.map(value.http, |item| ("http", encode_http_interface_defaults(item)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_http_interface_defaults(value: Types.HttpInterfaceDefaults) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Option.map(value.authentication, |item| ("authentication", encode_authentication(item)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_authentication(value: Types.Authentication) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.Authentication.NoneValue(item)    -> Dynamic.object([("none", Dynamic.Bool(item))])
+      Types.Authentication.AuthenticationRuntimeCredentials(item) -> Dynamic.object(
+        [("runtimeCredentials", encode_runtime_credentials(item))],
+      )
+      Types.Authentication.AuthenticationExtensionKey(item) -> Dynamic.object(
+        [("extensionKey", encode_extension_key(item))],
+      )
+      Types.Authentication.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_runtime_credentials(value: Types.RuntimeCredentials) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_extension_key(value: Types.ExtensionKey) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.access_key_id, |item| ("accessKeyId", Dynamic.Text(item.value))),
+          Option.map(value.secret_key, |item| ("secretKey", encode_secret_key(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_secret_key(value: Types.SecretKey) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SecretKey.Literal(item)      -> Dynamic.object([("literal", Dynamic.Text(item.value))])
+    Types.SecretKey.Reference(item)    -> Dynamic.object([("reference", Dynamic.Text(item.value))])
+    Types.SecretKey.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_interface_options(value: Types.InterfaceOptions) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.InterfaceOptions.Http(item) -> Dynamic.object(
+        [("http", encode_http_interface_options(item))],
+      )
+      Types.InterfaceOptions.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_http_interface_options(value: Types.HttpInterfaceOptions) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.authentication, |item| ("authentication", encode_authentication(item))),
+          Option.map(value.base_path, |item| ("basePath", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_version_policy(value: Types.VersionPolicy) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.update_strategy, |item| ("updateStrategy", encode_update_strategy(item))),
+        Option.map(value.version_selector, |item| ("versionSelector", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_strategy(value: Types.UpdateStrategy) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.UpdateStrategy.Automatic    -> Dynamic.Text("AUTOMATIC")
+    Types.UpdateStrategy.Manual       -> Dynamic.Text("MANUAL")
+    Types.UpdateStrategy.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_profile_output(value: Dynamic.Dynamic) -> Types.CreateProfileOutput
+  fails InvalidWire {
+  {
+    Types.CreateProfileOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      entry_count: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "entryCount")), InvalidWire),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      extension_defaults: Option.map(
+        without_null(wire_key(value, "extensionDefaults")),
+        |item| decode_extension_defaults(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extension_defaults(value: Dynamic.Dynamic) -> Types.ExtensionDefaults fails InvalidWire {
+  {
+    Types.ExtensionDefaults(
+      execution_role: Option.map(
+        without_null(wire_key(value, "executionRole")),
+        |item| Types.ClearableRoleArn(value: Dynamic.string(item)),
+      ),
+      interface_defaults: Option.map(
+        without_null(wire_key(value, "interfaceDefaults")),
+        |item| decode_interface_defaults(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_interface_defaults(value: Dynamic.Dynamic) -> Types.InterfaceDefaults fails InvalidWire {
+  {
+    Types.InterfaceDefaults(
+      http: Option.map(
+        without_null(wire_key(value, "http")),
+        |item| decode_http_interface_defaults(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_http_interface_defaults(value: Dynamic.Dynamic) -> Types.HttpInterfaceDefaults
+  fails InvalidWire {
+  {
+    Types.HttpInterfaceDefaults(
+      authentication: Option.map(
+        without_null(wire_key(value, "authentication")),
+        |item| decode_authentication(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_authentication(value: Dynamic.Dynamic) -> Types.Authentication fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("none", item) -> Types.Authentication.NoneValue(Dynamic.bool(item))
+      ("runtimeCredentials", item) -> Types.Authentication.AuthenticationRuntimeCredentials(
+        decode_runtime_credentials(item),
+      )
+      ("extensionKey", item) -> Types.Authentication.AuthenticationExtensionKey(
+        decode_extension_key(item),
+      )
+      (tag, item)    -> Types.Authentication.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_runtime_credentials(value: Dynamic.Dynamic) -> Types.RuntimeCredentials
+  fails InvalidWire {
+  Types.RuntimeCredentials()
+}
+
+fn decode_extension_key(value: Dynamic.Dynamic) -> Types.ExtensionKey fails InvalidWire {
+  {
+    Types.ExtensionKey(
+      access_key_id: Option.map(
+        without_null(wire_key(value, "accessKeyId")),
+        |item| Types.KeyId(value: Dynamic.string(item)),
+      ),
+      secret_key: Option.map(
+        without_null(wire_key(value, "secretKey")),
+        |item| decode_secret_key(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_secret_key(value: Dynamic.Dynamic) -> Types.SecretKey fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("literal", item) -> Types.SecretKey.Literal(Types.SecretLiteral(value: Dynamic.string(item)))
+      ("reference", item) -> Types.SecretKey.Reference(
+        Types.SecretReference(value: Dynamic.string(item)),
+      )
+      (tag, item)       -> Types.SecretKey.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      conflict: Option.map(without_null(wire_key(value, "conflict")), |item| decode_conflict(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict(value: Dynamic.Dynamic) -> Types.Conflict fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("duplicateValue", item) -> Types.Conflict.DuplicateValue(
+        decode_duplicate_value_conflict(item),
+      )
+      ("resourceState", item) -> Types.Conflict.ResourceState(decode_resource_state_conflict(item))
+      ("dependencyState", item) -> Types.Conflict.DependencyState(
+        decode_dependency_state_conflict(item),
+      )
+      (tag, item)             -> Types.Conflict.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_duplicate_value_conflict(value: Dynamic.Dynamic) -> Types.DuplicateValueConflict
+  fails InvalidWire {
+  {
+    Types.DuplicateValueConflict(
+      field: Dynamic.string(Option.or_fail(without_null(wire_key(value, "field")), InvalidWire)),
+      value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+      conflicts_with: Option.map(
+        without_null(wire_key(value, "conflictsWith")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_state_conflict(value: Dynamic.Dynamic) -> Types.ResourceStateConflict
+  fails InvalidWire {
+  {
+    Types.ResourceStateConflict(
+      state: Option.map(without_null(wire_key(value, "state")), |item| Dynamic.string(item)),
+      problem: Option.map(without_null(wire_key(value, "problem")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dependency_state_conflict(value: Dynamic.Dynamic) -> Types.DependencyStateConflict
+  fails InvalidWire {
+  {
+    Types.DependencyStateConflict(
+      dependency: Option.map(
+        without_null(wire_key(value, "dependency")),
+        |item| Dynamic.string(item),
+      ),
+      identifier: Option.map(
+        without_null(wire_key(value, "identifier")),
+        |item| Dynamic.string(item),
+      ),
+      state: Option.map(without_null(wire_key(value, "state")), |item| Dynamic.string(item)),
+      problem: Option.map(without_null(wire_key(value, "problem")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Dynamic.string(item),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "resourceId")),
+        |item| Dynamic.string(item),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "serviceCode")),
+        |item| Dynamic.string(item),
+      ),
+      quota_code: Option.map(
+        without_null(wire_key(value, "quotaCode")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      errors: Option.map(
+        without_null(wire_key(value, "errors")),
+        |item| List.map(wire_items(item), |x| decode_validation_error(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FIELD_VALIDATION_FAILED" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "UNKNOWN_OPERATION"       -> Types.ValidationExceptionReason.UnknownOperation
+      "CANNOT_PARSE"            -> Types.ValidationExceptionReason.CannotParse
+      raw                       -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_error(value: Dynamic.Dynamic) -> Types.ValidationError fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("fieldConstraint", item) -> Types.ValidationError.ValidationErrorFieldConstraint(
+        decode_field_constraint(item),
+      )
+      ("semanticError", item) -> Types.ValidationError.ValidationErrorSemanticError(
+        decode_semantic_error(item),
+      )
+      (tag, item) -> Types.ValidationError.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_field_constraint(value: Dynamic.Dynamic) -> Types.FieldConstraint fails InvalidWire {
+  {
+    Types.FieldConstraint(
+      field: Option.map(without_null(wire_key(value, "field")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+      constraint: Option.map(
+        without_null(wire_key(value, "constraint")),
+        |item| Dynamic.string(item),
+      ),
+      constraint_values_from: Option.map(
+        without_null(wire_key(value, "constraintValuesFrom")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_semantic_error(value: Dynamic.Dynamic) -> Types.SemanticError fails InvalidWire {
+  {
+    Types.SemanticError(
+      problem: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "problem")), InvalidWire),
+      ),
+      item: Option.map(without_null(wire_key(value, "item")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_profile_entry_output(value: Dynamic.Dynamic) -> Types.CreateProfileEntryOutput
+  fails InvalidWire {
+  {
+    Types.CreateProfileEntryOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileEntryArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      profile_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileId")), InvalidWire),
+        ),
+      ),
+      profile_name: Types.Name(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileName")), InvalidWire),
+        ),
+      ),
+      extension_id: Types.ExtensionId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionId")), InvalidWire),
+        ),
+      ),
+      extension_display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionDisplayName")), InvalidWire),
+        ),
+      ),
+      version_policy: Option.map(
+        without_null(wire_key(value, "versionPolicy")),
+        |item| decode_version_policy(item),
+      ),
+      resolved_version: Option.map(
+        without_null(wire_key(value, "resolvedVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      latest_version: Option.map(
+        without_null(wire_key(value, "latestVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      execution_role: Option.map(
+        without_null(wire_key(value, "executionRole")),
+        |item| Types.RoleArn(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      effective_settings: Option.map(
+        wire_key(value, "effectiveSettings"),
+        |item| Types.Settings(value: item),
+      ),
+      approved_capabilities: Option.map(
+        without_null(wire_key(value, "approvedCapabilities")),
+        |item| Map.map_values(wire_fields(item), |x| decode_capability_definition(x)),
+      ),
+      inherited: Option.map(
+        without_null(wire_key(value, "inherited")),
+        |item| decode_extension_defaults(item),
+      ),
+      interfaces: Option.map(
+        without_null(wire_key(value, "interfaces")),
+        |item| Map.map_values(wire_fields(item), |x| decode_interface_options(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_version_policy(value: Dynamic.Dynamic) -> Types.VersionPolicy fails InvalidWire {
+  {
+    Types.VersionPolicy(
+      update_strategy: Option.map(
+        without_null(wire_key(value, "updateStrategy")),
+        |item| decode_update_strategy(item),
+      ),
+      version_selector: Option.map(
+        without_null(wire_key(value, "versionSelector")),
+        |item| Types.SemanticVersionSelector(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_strategy(value: Dynamic.Dynamic) -> Types.UpdateStrategy fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AUTOMATIC" -> Types.UpdateStrategy.Automatic
+      "MANUAL"    -> Types.UpdateStrategy.Manual
+      raw         -> Types.UpdateStrategy.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_capability_definition(value: Dynamic.Dynamic) -> Types.CapabilityDefinition
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("filesystem", item) -> Types.CapabilityDefinition.Filesystem(
+        decode_file_system_capability(item),
+      )
+      ("aws", item)  -> Types.CapabilityDefinition.Aws(decode_aws_service_capability(item))
+      ("exec", item) -> Types.CapabilityDefinition.Exec(decode_exec_capability(item))
+      (tag, item)    -> Types.CapabilityDefinition.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_file_system_capability(value: Dynamic.Dynamic) -> Types.FileSystemCapability
+  fails InvalidWire {
+  {
+    Types.FileSystemCapability(
+      directory: Option.map(
+        without_null(wire_key(value, "directory")),
+        |item| Types.String0255(value: Dynamic.string(item)),
+      ),
+      paths: Option.map(
+        without_null(wire_key(value, "paths")),
+        |item| List.map(wire_items(item), |x| Types.String1255(value: Dynamic.string(x))),
+      ),
+      access_mode: decode_access_mode_type(
+        Option.or_fail(without_null(wire_key(value, "accessMode")), InvalidWire),
+      ),
+      create_mode: Option.map(
+        without_null(wire_key(value, "createMode")),
+        |item| decode_create_mode_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_mode_type(value: Dynamic.Dynamic) -> Types.AccessModeType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "READ_ONLY"  -> Types.AccessModeType.ReadOnly
+      "READ_WRITE" -> Types.AccessModeType.ReadWrite
+      raw          -> Types.AccessModeType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_mode_type(value: Dynamic.Dynamic) -> Types.CreateModeType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PRIVATE" -> Types.CreateModeType.Private
+      "PUBLIC"  -> Types.CreateModeType.Public
+      raw       -> Types.CreateModeType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_aws_service_capability(value: Dynamic.Dynamic) -> Types.AwsServiceCapability
+  fails InvalidWire {
+  {
+    Types.AwsServiceCapability(
+      services: Map.map_values(
+        wire_fields(Option.or_fail(without_null(wire_key(value, "services")), InvalidWire)),
+        |x| List.map(wire_items(x), |x| Types.String1128(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_exec_capability(value: Dynamic.Dynamic) -> Types.ExecCapability fails InvalidWire {
+  {
+    Types.ExecCapability(
+      command: Types.String1512(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "command")), InvalidWire),
+        ),
+      ),
+      args: Option.map(
+        without_null(wire_key(value, "args")),
+        |item| List.map(wire_items(item), |x| Types.String1128(value: Dynamic.string(x))),
+      ),
+      timeout_in_seconds: Option.map(
+        without_null(wire_key(value, "timeoutInSeconds")),
+        |item| Types.Integer110(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_interface_options(value: Dynamic.Dynamic) -> Types.InterfaceOptions fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("http", item) -> Types.InterfaceOptions.Http(decode_http_interface_options(item))
+      (tag, item)    -> Types.InterfaceOptions.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_http_interface_options(value: Dynamic.Dynamic) -> Types.HttpInterfaceOptions
+  fails InvalidWire {
+  {
+    Types.HttpInterfaceOptions(
+      authentication: Option.map(
+        without_null(wire_key(value, "authentication")),
+        |item| decode_authentication(item),
+      ),
+      base_path: Option.map(
+        without_null(wire_key(value, "basePath")),
+        |item| Types.BasePath(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "resourceType")),
+        |item| Dynamic.string(item),
+      ),
+      identifier: Option.map(
+        without_null(wire_key(value, "identifier")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_extension_output(value: Dynamic.Dynamic) -> Types.GetExtensionOutput
+  fails InvalidWire {
+  {
+    Types.GetExtensionOutput(
+      id: Types.ExtensionId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "displayName")), InvalidWire),
+        ),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      version: Types.SemanticVersion(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "version")), InvalidWire),
+        ),
+      ),
+      overview: Option.map(
+        without_null(wire_key(value, "overview")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      documentation_link: Option.map(
+        without_null(wire_key(value, "documentationLink")),
+        |item| Types.Url(value: Dynamic.string(item)),
+      ),
+      release_notes: Option.map(
+        without_null(wire_key(value, "releaseNotes")),
+        |item| Types.String12512(value: Dynamic.string(item)),
+      ),
+      released_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "releasedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description2048(value: Dynamic.string(item)),
+      ),
+      configuration: Option.map(
+        without_null(wire_key(value, "configuration")),
+        |item| decode_extension_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extension_configuration(value: Dynamic.Dynamic) -> Types.ExtensionConfiguration
+  fails InvalidWire {
+  {
+    Types.ExtensionConfiguration(
+      settings: Option.map(
+        without_null(wire_key(value, "settings")),
+        |item| List.map(wire_items(item), |x| decode_setting(x)),
+      ),
+      capabilities: Option.map(
+        without_null(wire_key(value, "capabilities")),
+        |item| List.map(wire_items(item), |x| decode_capability_value(x)),
+      ),
+      interfaces: Option.map(
+        without_null(wire_key(value, "interfaces")),
+        |item| List.map(wire_items(item), |x| decode_interface(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_setting(value: Dynamic.Dynamic) -> Types.Setting fails InvalidWire {
+  {
+    Types.Setting(
+      id: Types.ConfigurationId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "displayName")), InvalidWire),
+        ),
+      ),
+      description: Types.Description256(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "description")), InvalidWire),
+        ),
+      ),
+      required: Option.map(without_null(wire_key(value, "required")), |item| Dynamic.bool(item)),
+      active_when: Option.map(
+        without_null(wire_key(value, "activeWhen")),
+        |item| Types.String1256(value: Dynamic.string(item)),
+      ),
+      definition: decode_setting_definition(
+        Option.or_fail(without_null(wire_key(value, "definition")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_setting_definition(value: Dynamic.Dynamic) -> Types.SettingDefinition fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("string", item)  -> Types.SettingDefinition.String(decode_string_setting(item))
+      ("integer", item) -> Types.SettingDefinition.Integer(decode_integer_setting(item))
+      ("float", item)   -> Types.SettingDefinition.Float(decode_float_setting(item))
+      ("boolean", item) -> Types.SettingDefinition.Boolean(decode_boolean_setting(item))
+      ("array", item)   -> Types.SettingDefinition.Array(decode_array_setting(item))
+      ("group", item)   -> Types.SettingDefinition.Group(decode_group_setting(item))
+      (tag, item)       -> Types.SettingDefinition.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_string_setting(value: Dynamic.Dynamic) -> Types.StringSetting fails InvalidWire {
+  {
+    Types.StringSetting(
+      default: Option.map(
+        without_null(wire_key(value, "default")),
+        |item| Types.String1256(value: Dynamic.string(item)),
+      ),
+      format: Option.map(without_null(wire_key(value, "format")), |item| decode_format_type(item)),
+      pattern: Option.map(
+        without_null(wire_key(value, "pattern")),
+        |item| Types.String1256(value: Dynamic.string(item)),
+      ),
+      enum_value: Option.map(
+        without_null(wire_key(value, "enum")),
+        |item| List.map(wire_items(item), |x| Types.String116(value: Dynamic.string(x))),
+      ),
+      min_length: Option.map(
+        without_null(wire_key(value, "minLength")),
+        |item| Types.NonNegativeInteger(value: Dynamic.int(item)),
+      ),
+      max_length: Option.map(
+        without_null(wire_key(value, "maxLength")),
+        |item| Types.NonNegativeInteger(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_format_type(value: Dynamic.Dynamic) -> Types.FormatType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "arn"      -> Types.FormatType.FormatTypeArn
+      "filepath" -> Types.FormatType.Filepath
+      raw        -> Types.FormatType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_integer_setting(value: Dynamic.Dynamic) -> Types.IntegerSetting fails InvalidWire {
+  {
+    Types.IntegerSetting(
+      default: Option.map(without_null(wire_key(value, "default")), |item| Dynamic.int64(item)),
+      min: Option.map(without_null(wire_key(value, "min")), |item| Dynamic.int64(item)),
+      max: Option.map(without_null(wire_key(value, "max")), |item| Dynamic.int64(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_float_setting(value: Dynamic.Dynamic) -> Types.FloatSetting fails InvalidWire {
+  {
+    Types.FloatSetting(
+      default: Option.map(
+        without_null(wire_key(value, "default")),
+        |item| Scalar.decode_float(item),
+      ),
+      min: Option.map(without_null(wire_key(value, "min")), |item| Scalar.decode_float(item)),
+      max: Option.map(without_null(wire_key(value, "max")), |item| Scalar.decode_float(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_boolean_setting(value: Dynamic.Dynamic) -> Types.BooleanSetting fails InvalidWire {
+  {
+    Types.BooleanSetting(
+      default: Option.map(without_null(wire_key(value, "default")), |item| Dynamic.bool(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_array_setting(value: Dynamic.Dynamic) -> Types.ArraySetting fails InvalidWire {
+  {
+    Types.ArraySetting(
+      min_length: Option.map(
+        without_null(wire_key(value, "minLength")),
+        |item| Types.NonNegativeInteger(value: Dynamic.int(item)),
+      ),
+      max_length: Option.map(
+        without_null(wire_key(value, "maxLength")),
+        |item| Types.NonNegativeInteger(value: Dynamic.int(item)),
+      ),
+      item_definition: decode_setting_definition(
+        Option.or_fail(without_null(wire_key(value, "itemDefinition")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_group_setting(value: Dynamic.Dynamic) -> Types.GroupSetting fails InvalidWire {
+  {
+    Types.GroupSetting(
+      settings: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "settings")), InvalidWire)),
+        |x| decode_setting(x),
+      ),
+      capabilities: Option.map(
+        without_null(wire_key(value, "capabilities")),
+        |item| List.map(wire_items(item), |x| decode_capability_value(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_capability_value(value: Dynamic.Dynamic) -> Types.CapabilityValue fails InvalidWire {
+  {
+    Types.CapabilityValue(
+      id: Types.ConfigurationId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      purpose: Types.Description256(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "purpose")), InvalidWire),
+        ),
+      ),
+      required: Option.map(without_null(wire_key(value, "required")), |item| Dynamic.bool(item)),
+      definition: decode_capability_definition(
+        Option.or_fail(without_null(wire_key(value, "definition")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_interface(value: Dynamic.Dynamic) -> Types.Interface fails InvalidWire {
+  {
+    Types.Interface(
+      id: Types.InterfaceId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_profile_output(value: Dynamic.Dynamic) -> Types.GetProfileOutput fails InvalidWire {
+  {
+    Types.GetProfileOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      entry_count: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "entryCount")), InvalidWire),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      extension_defaults: Option.map(
+        without_null(wire_key(value, "extensionDefaults")),
+        |item| decode_extension_defaults(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_profile_entry_output(value: Dynamic.Dynamic) -> Types.GetProfileEntryOutput
+  fails InvalidWire {
+  {
+    Types.GetProfileEntryOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileEntryArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      profile_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileId")), InvalidWire),
+        ),
+      ),
+      profile_name: Types.Name(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileName")), InvalidWire),
+        ),
+      ),
+      extension_id: Types.ExtensionId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionId")), InvalidWire),
+        ),
+      ),
+      extension_display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionDisplayName")), InvalidWire),
+        ),
+      ),
+      version_policy: Option.map(
+        without_null(wire_key(value, "versionPolicy")),
+        |item| decode_version_policy(item),
+      ),
+      resolved_version: Option.map(
+        without_null(wire_key(value, "resolvedVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      latest_version: Option.map(
+        without_null(wire_key(value, "latestVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      execution_role: Option.map(
+        without_null(wire_key(value, "executionRole")),
+        |item| Types.RoleArn(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      effective_settings: Option.map(
+        wire_key(value, "effectiveSettings"),
+        |item| Types.Settings(value: item),
+      ),
+      approved_capabilities: Option.map(
+        without_null(wire_key(value, "approvedCapabilities")),
+        |item| Map.map_values(wire_fields(item), |x| decode_capability_definition(x)),
+      ),
+      inherited: Option.map(
+        without_null(wire_key(value, "inherited")),
+        |item| decode_extension_defaults(item),
+      ),
+      interfaces: Option.map(
+        without_null(wire_key(value, "interfaces")),
+        |item| Map.map_values(wire_fields(item), |x| decode_interface_options(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_extension_versions_output(
+  value: Dynamic.Dynamic,
+) -> Types.ListExtensionVersionsOutput fails InvalidWire {
+  {
+    Types.ListExtensionVersionsOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "items")), InvalidWire)),
+        |x| decode_extension_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extension_summary(value: Dynamic.Dynamic) -> Types.ExtensionSummary fails InvalidWire {
+  {
+    Types.ExtensionSummary(
+      id: Types.ExtensionId(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "displayName")), InvalidWire),
+        ),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      version: Types.SemanticVersion(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "version")), InvalidWire),
+        ),
+      ),
+      overview: Option.map(
+        without_null(wire_key(value, "overview")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      documentation_link: Option.map(
+        without_null(wire_key(value, "documentationLink")),
+        |item| Types.Url(value: Dynamic.string(item)),
+      ),
+      release_notes: Option.map(
+        without_null(wire_key(value, "releaseNotes")),
+        |item| Types.String12512(value: Dynamic.string(item)),
+      ),
+      released_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "releasedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_extensions_output(value: Dynamic.Dynamic) -> Types.ListExtensionsOutput
+  fails InvalidWire {
+  {
+    Types.ListExtensionsOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "items")), InvalidWire)),
+        |x| decode_extension_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_profile_entries_output(value: Dynamic.Dynamic) -> Types.ListProfileEntriesOutput
+  fails InvalidWire {
+  {
+    Types.ListProfileEntriesOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "items")), InvalidWire)),
+        |x| decode_profile_entry_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_profile_entry_summary(value: Dynamic.Dynamic) -> Types.ProfileEntrySummary
+  fails InvalidWire {
+  {
+    Types.ProfileEntrySummary(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileEntryArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      profile_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileId")), InvalidWire),
+        ),
+      ),
+      profile_name: Types.Name(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileName")), InvalidWire),
+        ),
+      ),
+      extension_id: Types.ExtensionId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionId")), InvalidWire),
+        ),
+      ),
+      extension_display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionDisplayName")), InvalidWire),
+        ),
+      ),
+      version_policy: Option.map(
+        without_null(wire_key(value, "versionPolicy")),
+        |item| decode_version_policy(item),
+      ),
+      resolved_version: Option.map(
+        without_null(wire_key(value, "resolvedVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      latest_version: Option.map(
+        without_null(wire_key(value, "latestVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_profiles_output(value: Dynamic.Dynamic) -> Types.ListProfilesOutput
+  fails InvalidWire {
+  {
+    Types.ListProfilesOutput(
+      items: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "items")), InvalidWire)),
+        |x| decode_profile_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_profile_summary(value: Dynamic.Dynamic) -> Types.ProfileSummary fails InvalidWire {
+  {
+    Types.ProfileSummary(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      entry_count: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "entryCount")), InvalidWire),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_output(value: Dynamic.Dynamic) -> Types.ListTagsForResourceOutput
+  fails InvalidWire {
+  {
+    Types.ListTagsForResourceOutput(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_profile_output(value: Dynamic.Dynamic) -> Types.UpdateProfileOutput
+  fails InvalidWire {
+  {
+    Types.UpdateProfileOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      entry_count: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "entryCount")), InvalidWire),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      extension_defaults: Option.map(
+        without_null(wire_key(value, "extensionDefaults")),
+        |item| decode_extension_defaults(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_profile_entry_output(value: Dynamic.Dynamic) -> Types.UpdateProfileEntryOutput
+  fails InvalidWire {
+  {
+    Types.UpdateProfileEntryOutput(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.ProfileEntryArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      profile_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileId")), InvalidWire),
+        ),
+      ),
+      profile_name: Types.Name(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "profileName")), InvalidWire),
+        ),
+      ),
+      extension_id: Types.ExtensionId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionId")), InvalidWire),
+        ),
+      ),
+      extension_display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "extensionDisplayName")), InvalidWire),
+        ),
+      ),
+      version_policy: Option.map(
+        without_null(wire_key(value, "versionPolicy")),
+        |item| decode_version_policy(item),
+      ),
+      resolved_version: Option.map(
+        without_null(wire_key(value, "resolvedVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      latest_version: Option.map(
+        without_null(wire_key(value, "latestVersion")),
+        |item| Types.SemanticVersion(value: Dynamic.string(item)),
+      ),
+      created_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      updated_at: Types.IsoTimestamp(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+      execution_role: Option.map(
+        without_null(wire_key(value, "executionRole")),
+        |item| Types.RoleArn(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description256(value: Dynamic.string(item)),
+      ),
+      effective_settings: Option.map(
+        wire_key(value, "effectiveSettings"),
+        |item| Types.Settings(value: item),
+      ),
+      approved_capabilities: Option.map(
+        without_null(wire_key(value, "approvedCapabilities")),
+        |item| Map.map_values(wire_fields(item), |x| decode_capability_definition(x)),
+      ),
+      inherited: Option.map(
+        without_null(wire_key(value, "inherited")),
+        |item| decode_extension_defaults(item),
+      ),
+      interfaces: Option.map(
+        without_null(wire_key(value, "interfaces")),
+        |item| Map.map_values(wire_fields(item), |x| decode_interface_options(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_profile(endpoint: String, input: Types.CreateProfileInput) {
+  url = wire_url(endpoint, "/profiles", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.description, |item| ("description", Dynamic.Text(item.value))),
+            Option.map(
+              input.extension_defaults,
+              |item| ("extensionDefaults", encode_extension_defaults(item)),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_create_profile_entry(endpoint: String, input: Types.CreateProfileEntryInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.profile_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label0}/entries", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.approve,
+              |item| ("approve", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.description, |item| ("description", Dynamic.Text(item.value))),
+            Option.map(input.execution_role, |item| ("executionRole", Dynamic.Text(item.value))),
+            Option.map(
+              input.extension_identifier,
+              |item| ("extensionIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.interfaces,
+              |item| (
+                "interfaces",
+                Dynamic.Fields(Map.map_values(item, |x| encode_interface_options(x))),
+              ),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(input.settings, |item| ("settings", item.value)),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.version_policy, |item| ("versionPolicy", encode_version_policy(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_profile(endpoint: String, input: Types.DeleteProfileInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_profile_entry(endpoint: String, input: Types.DeleteProfileEntryInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.profile_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label1}/entries/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_extension(endpoint: String, input: Types.GetExtensionInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/extensions/#{label0}",
+    "",
+    [
+      (
+        "version",
+        Option.or(
+          Option.map(
+            Option.map(input.extension_version, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_profile(endpoint: String, input: Types.GetProfileInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_profile_entry(endpoint: String, input: Types.GetProfileEntryInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.profile_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label1}/entries/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_extension_versions(endpoint: String, input: Types.ListExtensionVersionsInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/extensions/#{label0}/versions",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "versionSelector",
+        Option.or(
+          Option.map(
+            Option.map(input.version_selector, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_extensions(endpoint: String, input: Types.ListExtensionsInput) {
+  url = wire_url(
+    endpoint,
+    "/extensions",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_profile_entries(endpoint: String, input: Types.ListProfileEntriesInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.profile_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/profiles/#{label0}/entries",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_profiles(endpoint: String, input: Types.ListProfilesInput) {
+  url = wire_url(
+    endpoint,
+    "/profiles",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "name",
+        Option.or(
+          Option.map(Option.map(input.name, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.tag_keys,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_profile(endpoint: String, input: Types.UpdateProfileInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.description, |item| ("description", Dynamic.Text(item.value))),
+            Option.map(
+              input.extension_defaults,
+              |item| ("extensionDefaults", encode_extension_defaults(item)),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_profile_entry(endpoint: String, input: Types.UpdateProfileEntryInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.identifier, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.profile_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/profiles/#{label1}/entries/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.approve,
+              |item| ("approve", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.description, |item| ("description", Dynamic.Text(item.value))),
+            Option.map(input.execution_role, |item| ("executionRole", Dynamic.Text(item.value))),
+            Option.map(
+              input.interfaces,
+              |item| (
+                "interfaces",
+                Dynamic.Fields(Map.map_values(item, |x| encode_interface_options(x))),
+              ),
+            ),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(input.settings, |item| ("settings", item.value)),
+            Option.map(input.version_policy, |item| ("versionPolicy", encode_version_policy(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type ControlPlaneClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> ControlPlaneClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  ControlPlaneClientConfig(region:, credentials:)
+}
+
+pub handler ControlPlaneClient(config: ControlPlaneClientConfig): ControlPlane {
+  init(config: ControlPlaneClientConfig) { Self(config: config) }
+
+  suspend fn create_profile(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_profile(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateProfile",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreateProfile", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateProfile", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_profile_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateProfile",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateProfile",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_profile_entry(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_profile_entry(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateProfileEntry",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateProfileEntry", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateProfileEntry", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_profile_entry_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateProfileEntry",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateProfileEntry",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_profile(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_profile(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteProfile",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteProfile", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteProfile", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteProfile",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_profile_entry(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_profile_entry(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteProfileEntry",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteProfileEntry", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteProfileEntry", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteProfileEntry",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_extension(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetExtension", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_extension(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetExtension", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetExtension",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetExtension", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetExtension", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_extension_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetExtension",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExtension",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetExtension",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetExtension",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetExtension",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExtension",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetExtension",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_profile(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_profile(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetProfile",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetProfile", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetProfile", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_profile_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetProfile",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetProfile",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_profile_entry(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_profile_entry(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetProfileEntry",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetProfileEntry", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetProfileEntry", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_profile_entry_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetProfileEntry",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetProfileEntry",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_extension_versions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListExtensionVersions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_extension_versions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListExtensionVersions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListExtensionVersions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListExtensionVersions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListExtensionVersions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_extension_versions_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListExtensionVersions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExtensionVersions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListExtensionVersions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListExtensionVersions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListExtensionVersions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExtensionVersions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListExtensionVersions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_extensions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListExtensions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_extensions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListExtensions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListExtensions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListExtensions", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListExtensions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_extensions_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListExtensions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExtensions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListExtensions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListExtensions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExtensions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListExtensions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_profile_entries(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListProfileEntries", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_profile_entries(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListProfileEntries", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListProfileEntries",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListProfileEntries", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListProfileEntries", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_profile_entries_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListProfileEntries",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListProfileEntries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListProfileEntries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListProfileEntries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListProfileEntries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListProfileEntries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListProfileEntries",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_profiles(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListProfiles", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_profiles(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListProfiles", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListProfiles",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListProfiles", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListProfiles", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_profiles_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListProfiles",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListProfiles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListProfiles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListProfiles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListProfiles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListProfiles",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_profile(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_profile(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateProfile", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateProfile",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateProfile", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateProfile", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_profile_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateProfile",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateProfile",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_profile_entry(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_profile_entry(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateProfileEntry", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateProfileEntry",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateProfileEntry", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateProfileEntry", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_profile_entry_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateProfileEntry",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateProfileEntry",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateProfileEntry",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,3787 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect PlacesService {
+  suspend fn autocomplete(input: Types.AutocompleteRequest) -> Types.AutocompleteResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn geocode(input: Types.GeocodeRequest) -> Types.GeocodeResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_place(input: Types.GetPlaceRequest) -> Types.GetPlaceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn reverse_geocode(input: Types.ReverseGeocodeRequest) -> Types.ReverseGeocodeResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn search_nearby(input: Types.SearchNearbyRequest) -> Types.SearchNearbyResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn search_text(input: Types.SearchTextRequest) -> Types.SearchTextResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn suggest(input: Types.SuggestRequest) -> Types.SuggestResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://places.geo.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://places.geo-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://places.geo-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://places.geo.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://places.geo.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://places.geo-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://places.geo-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://places.geo.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-places-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-places-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-places.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-places.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "geo-places",
+    region,
+    parameters,
+  )
+}
+
+fn encode_autocomplete_additional_feature(
+  value: Types.AutocompleteAdditionalFeature,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AutocompleteAdditionalFeature.Core         -> Dynamic.Text("Core")
+    Types.AutocompleteAdditionalFeature.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_autocomplete_filter(value: Types.AutocompleteFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.bounding_box,
+            |item| ("BoundingBox", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+          ),
+          Option.map(value.circle, |item| ("Circle", encode_filter_circle(item))),
+          Option.map(
+            value.include_countries,
+            |item| ("IncludeCountries", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(
+            value.include_place_types,
+            |item| (
+              "IncludePlaceTypes",
+              Dynamic.Items(List.map(item, |x| encode_autocomplete_filter_place_type(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_filter_circle(value: Types.FilterCircle) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Center", Dynamic.Items(List.map(value.center, |x| Scalar.encode_float(x))))),
+        Some(("Radius", Dynamic.Number(Number.from_int64(value.radius.value)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_autocomplete_filter_place_type(
+  value: Types.AutocompleteFilterPlaceType,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AutocompleteFilterPlaceType.Locality            -> Dynamic.Text("Locality")
+    Types.AutocompleteFilterPlaceType.PostalCode          -> Dynamic.Text("PostalCode")
+    Types.AutocompleteFilterPlaceType.Street              -> Dynamic.Text("Street")
+    Types.AutocompleteFilterPlaceType.AutocompleteFilterPlaceTypeIntersection -> Dynamic.Text(
+      "Intersection",
+    )
+    Types.AutocompleteFilterPlaceType.PointAddress        -> Dynamic.Text("PointAddress")
+    Types.AutocompleteFilterPlaceType.InterpolatedAddress -> Dynamic.Text("InterpolatedAddress")
+    Types.AutocompleteFilterPlaceType.AutocompleteFilterPlaceTypeCountry -> Dynamic.Text("Country")
+    Types.AutocompleteFilterPlaceType.AutocompleteFilterPlaceTypeRegion -> Dynamic.Text("Region")
+    Types.AutocompleteFilterPlaceType.Unknown(raw)        -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_autocomplete_intended_use(value: Types.AutocompleteIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.AutocompleteIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.AutocompleteIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_postal_code_mode(value: Types.PostalCodeMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PostalCodeMode.MergeAllSpannedLocalities  -> Dynamic.Text("MergeAllSpannedLocalities")
+    Types.PostalCodeMode.EnumerateSpannedLocalities -> Dynamic.Text("EnumerateSpannedLocalities")
+    Types.PostalCodeMode.EnumerateSpannedDistricts  -> Dynamic.Text("EnumerateSpannedDistricts")
+    Types.PostalCodeMode.Unknown(raw)               -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_geocode_additional_feature(value: Types.GeocodeAdditionalFeature) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GeocodeAdditionalFeature.GeocodeAdditionalFeatureTimeZone -> Dynamic.Text("TimeZone")
+    Types.GeocodeAdditionalFeature.Access             -> Dynamic.Text("Access")
+    Types.GeocodeAdditionalFeature.SecondaryAddresses -> Dynamic.Text("SecondaryAddresses")
+    Types.GeocodeAdditionalFeature.Intersections      -> Dynamic.Text("Intersections")
+    Types.GeocodeAdditionalFeature.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_geocode_address_names_mode(value: Types.GeocodeAddressNamesMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GeocodeAddressNamesMode.Matched        -> Dynamic.Text("Matched")
+    Types.GeocodeAddressNamesMode.Administrative -> Dynamic.Text("Administrative")
+    Types.GeocodeAddressNamesMode.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_address_translation_component(value: Types.AddressTranslationComponent) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.AddressTranslationComponent.District                          -> Dynamic.Text("District")
+    Types.AddressTranslationComponent.Locality                          -> Dynamic.Text("Locality")
+    Types.AddressTranslationComponent.AddressTranslationComponentRegion -> Dynamic.Text("Region")
+    Types.AddressTranslationComponent.AddressTranslationComponentSubRegion -> Dynamic.Text(
+      "SubRegion",
+    )
+    Types.AddressTranslationComponent.Unknown(raw)                      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_geocode_filter(value: Types.GeocodeFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.include_countries,
+          |item| ("IncludeCountries", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.include_place_types,
+          |item| (
+            "IncludePlaceTypes",
+            Dynamic.Items(List.map(item, |x| encode_geocode_filter_place_type(x))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_geocode_filter_place_type(value: Types.GeocodeFilterPlaceType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GeocodeFilterPlaceType.Locality                     -> Dynamic.Text("Locality")
+    Types.GeocodeFilterPlaceType.PostalCode                   -> Dynamic.Text("PostalCode")
+    Types.GeocodeFilterPlaceType.GeocodeFilterPlaceTypeIntersection -> Dynamic.Text("Intersection")
+    Types.GeocodeFilterPlaceType.Street                       -> Dynamic.Text("Street")
+    Types.GeocodeFilterPlaceType.PointAddress                 -> Dynamic.Text("PointAddress")
+    Types.GeocodeFilterPlaceType.InterpolatedAddress          -> Dynamic.Text("InterpolatedAddress")
+    Types.GeocodeFilterPlaceType.SecondaryAddress             -> Dynamic.Text("SecondaryAddress")
+    Types.GeocodeFilterPlaceType.PointOfInterest              -> Dynamic.Text("PointOfInterest")
+    Types.GeocodeFilterPlaceType.GeocodeFilterPlaceTypeCountry -> Dynamic.Text("Country")
+    Types.GeocodeFilterPlaceType.GeocodeFilterPlaceTypeRegion -> Dynamic.Text("Region")
+    Types.GeocodeFilterPlaceType.Unknown(raw)                 -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_geocode_intended_use(value: Types.GeocodeIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GeocodeIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.GeocodeIntendedUse.Storage      -> Dynamic.Text("Storage")
+    Types.GeocodeIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_geocode_query_components(value: Types.GeocodeQueryComponents) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.country, |item| ("Country", Dynamic.Text(item.value))),
+        Option.map(value.region, |item| ("Region", Dynamic.Text(item.value))),
+        Option.map(value.sub_region, |item| ("SubRegion", Dynamic.Text(item.value))),
+        Option.map(value.locality, |item| ("Locality", Dynamic.Text(item.value))),
+        Option.map(value.district, |item| ("District", Dynamic.Text(item.value))),
+        Option.map(value.street, |item| ("Street", Dynamic.Text(item.value))),
+        Option.map(value.address_number, |item| ("AddressNumber", Dynamic.Text(item.value))),
+        Option.map(value.postal_code, |item| ("PostalCode", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_place_additional_feature(value: Types.GetPlaceAdditionalFeature) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GetPlaceAdditionalFeature.GetPlaceAdditionalFeatureTimeZone -> Dynamic.Text("TimeZone")
+    Types.GetPlaceAdditionalFeature.Phonemes           -> Dynamic.Text("Phonemes")
+    Types.GetPlaceAdditionalFeature.Access             -> Dynamic.Text("Access")
+    Types.GetPlaceAdditionalFeature.Contact            -> Dynamic.Text("Contact")
+    Types.GetPlaceAdditionalFeature.SecondaryAddresses -> Dynamic.Text("SecondaryAddresses")
+    Types.GetPlaceAdditionalFeature.CrossReferences    -> Dynamic.Text("CrossReferences")
+    Types.GetPlaceAdditionalFeature.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_place_address_names_mode(value: Types.GetPlaceAddressNamesMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GetPlaceAddressNamesMode.Administrative -> Dynamic.Text("Administrative")
+    Types.GetPlaceAddressNamesMode.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_place_intended_use(value: Types.GetPlaceIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GetPlaceIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.GetPlaceIntendedUse.Storage      -> Dynamic.Text("Storage")
+    Types.GetPlaceIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_reverse_geocode_additional_feature(
+  value: Types.ReverseGeocodeAdditionalFeature,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ReverseGeocodeAdditionalFeature.ReverseGeocodeAdditionalFeatureTimeZone -> Dynamic.Text(
+      "TimeZone",
+    )
+    Types.ReverseGeocodeAdditionalFeature.Access        -> Dynamic.Text("Access")
+    Types.ReverseGeocodeAdditionalFeature.Intersections -> Dynamic.Text("Intersections")
+    Types.ReverseGeocodeAdditionalFeature.Unknown(raw)  -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_reverse_geocode_address_names_mode(
+  value: Types.ReverseGeocodeAddressNamesMode,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ReverseGeocodeAddressNamesMode.Administrative -> Dynamic.Text("Administrative")
+    Types.ReverseGeocodeAddressNamesMode.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_reverse_geocode_filter(value: Types.ReverseGeocodeFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.include_place_types,
+          |item| (
+            "IncludePlaceTypes",
+            Dynamic.Items(List.map(item, |x| encode_reverse_geocode_filter_place_type(x))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_reverse_geocode_filter_place_type(
+  value: Types.ReverseGeocodeFilterPlaceType,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ReverseGeocodeFilterPlaceType.Locality            -> Dynamic.Text("Locality")
+    Types.ReverseGeocodeFilterPlaceType.ReverseGeocodeFilterPlaceTypeIntersection -> Dynamic.Text(
+      "Intersection",
+    )
+    Types.ReverseGeocodeFilterPlaceType.Street              -> Dynamic.Text("Street")
+    Types.ReverseGeocodeFilterPlaceType.PointAddress        -> Dynamic.Text("PointAddress")
+    Types.ReverseGeocodeFilterPlaceType.InterpolatedAddress -> Dynamic.Text("InterpolatedAddress")
+    Types.ReverseGeocodeFilterPlaceType.SecondaryAddress    -> Dynamic.Text("SecondaryAddress")
+    Types.ReverseGeocodeFilterPlaceType.PointOfInterest     -> Dynamic.Text("PointOfInterest")
+    Types.ReverseGeocodeFilterPlaceType.Unknown(raw)        -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_reverse_geocode_intended_use(value: Types.ReverseGeocodeIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ReverseGeocodeIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.ReverseGeocodeIntendedUse.Storage      -> Dynamic.Text("Storage")
+    Types.ReverseGeocodeIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_search_nearby_additional_feature(
+  value: Types.SearchNearbyAdditionalFeature,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SearchNearbyAdditionalFeature.SearchNearbyAdditionalFeatureTimeZone -> Dynamic.Text(
+      "TimeZone",
+    )
+    Types.SearchNearbyAdditionalFeature.Phonemes        -> Dynamic.Text("Phonemes")
+    Types.SearchNearbyAdditionalFeature.Access          -> Dynamic.Text("Access")
+    Types.SearchNearbyAdditionalFeature.Contact         -> Dynamic.Text("Contact")
+    Types.SearchNearbyAdditionalFeature.CrossReferences -> Dynamic.Text("CrossReferences")
+    Types.SearchNearbyAdditionalFeature.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_search_nearby_filter(value: Types.SearchNearbyFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.bounding_box,
+          |item| ("BoundingBox", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+        ),
+        Option.map(
+          value.include_countries,
+          |item| ("IncludeCountries", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.include_categories,
+          |item| ("IncludeCategories", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.exclude_categories,
+          |item| ("ExcludeCategories", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.include_business_chains,
+          |item| (
+            "IncludeBusinessChains",
+            Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+        Option.map(
+          value.exclude_business_chains,
+          |item| (
+            "ExcludeBusinessChains",
+            Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+        Option.map(
+          value.include_food_types,
+          |item| ("IncludeFoodTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.exclude_food_types,
+          |item| ("ExcludeFoodTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_search_nearby_intended_use(value: Types.SearchNearbyIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SearchNearbyIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.SearchNearbyIntendedUse.Storage      -> Dynamic.Text("Storage")
+    Types.SearchNearbyIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_search_text_additional_feature(
+  value: Types.SearchTextAdditionalFeature,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SearchTextAdditionalFeature.SearchTextAdditionalFeatureTimeZone -> Dynamic.Text(
+      "TimeZone",
+    )
+    Types.SearchTextAdditionalFeature.Phonemes        -> Dynamic.Text("Phonemes")
+    Types.SearchTextAdditionalFeature.Access          -> Dynamic.Text("Access")
+    Types.SearchTextAdditionalFeature.Contact         -> Dynamic.Text("Contact")
+    Types.SearchTextAdditionalFeature.CrossReferences -> Dynamic.Text("CrossReferences")
+    Types.SearchTextAdditionalFeature.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_search_text_filter(value: Types.SearchTextFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.bounding_box,
+            |item| ("BoundingBox", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+          ),
+          Option.map(value.circle, |item| ("Circle", encode_filter_circle(item))),
+          Option.map(
+            value.include_countries,
+            |item| ("IncludeCountries", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_search_text_intended_use(value: Types.SearchTextIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SearchTextIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.SearchTextIntendedUse.Storage      -> Dynamic.Text("Storage")
+    Types.SearchTextIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_search_text_travel_mode(value: Types.SearchTextTravelMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SearchTextTravelMode.Car          -> Dynamic.Text("Car")
+    Types.SearchTextTravelMode.Scooter      -> Dynamic.Text("Scooter")
+    Types.SearchTextTravelMode.Truck        -> Dynamic.Text("Truck")
+    Types.SearchTextTravelMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_suggest_additional_feature(value: Types.SuggestAdditionalFeature) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SuggestAdditionalFeature.Core            -> Dynamic.Text("Core")
+    Types.SuggestAdditionalFeature.SuggestAdditionalFeatureTimeZone -> Dynamic.Text("TimeZone")
+    Types.SuggestAdditionalFeature.Phonemes        -> Dynamic.Text("Phonemes")
+    Types.SuggestAdditionalFeature.Access          -> Dynamic.Text("Access")
+    Types.SuggestAdditionalFeature.CrossReferences -> Dynamic.Text("CrossReferences")
+    Types.SuggestAdditionalFeature.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_suggest_filter(value: Types.SuggestFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.bounding_box,
+            |item| ("BoundingBox", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+          ),
+          Option.map(value.circle, |item| ("Circle", encode_filter_circle(item))),
+          Option.map(
+            value.include_countries,
+            |item| ("IncludeCountries", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_suggest_intended_use(value: Types.SuggestIntendedUse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SuggestIntendedUse.SingleUse    -> Dynamic.Text("SingleUse")
+    Types.SuggestIntendedUse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_suggest_travel_mode(value: Types.SuggestTravelMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SuggestTravelMode.Car          -> Dynamic.Text("Car")
+    Types.SuggestTravelMode.Scooter      -> Dynamic.Text("Scooter")
+    Types.SuggestTravelMode.Truck        -> Dynamic.Text("Truck")
+    Types.SuggestTravelMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_autocomplete_result_item(value: Dynamic.Dynamic) -> Types.AutocompleteResultItem
+  fails InvalidWire {
+  {
+    Types.AutocompleteResultItem(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      language: Option.map(
+        without_null(wire_key(value, "Language")),
+        |item| Types.LanguageTag(value: Dynamic.string(item)),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      highlights: Option.map(
+        without_null(wire_key(value, "Highlights")),
+        |item| decode_autocomplete_highlights(item),
+      ),
+      estimated_point_address: Option.map(
+        without_null(wire_key(value, "EstimatedPointAddress")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_place_type(value: Dynamic.Dynamic) -> Types.PlaceType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Country"                  -> Types.PlaceType.PlaceTypeCountry
+      "Region"                   -> Types.PlaceType.PlaceTypeRegion
+      "SubRegion"                -> Types.PlaceType.PlaceTypeSubRegion
+      "Locality"                 -> Types.PlaceType.Locality
+      "District"                 -> Types.PlaceType.District
+      "SubDistrict"              -> Types.PlaceType.SubDistrict
+      "PostalCode"               -> Types.PlaceType.PostalCode
+      "Block"                    -> Types.PlaceType.Block
+      "SubBlock"                 -> Types.PlaceType.SubBlock
+      "Intersection"             -> Types.PlaceType.PlaceTypeIntersection
+      "Street"                   -> Types.PlaceType.Street
+      "PointOfInterest"          -> Types.PlaceType.PointOfInterest
+      "PointAddress"             -> Types.PlaceType.PointAddress
+      "InterpolatedAddress"      -> Types.PlaceType.InterpolatedAddress
+      "SecondaryAddress"         -> Types.PlaceType.SecondaryAddress
+      "InferredSecondaryAddress" -> Types.PlaceType.InferredSecondaryAddress
+      raw                        -> Types.PlaceType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_address(value: Dynamic.Dynamic) -> Types.Address fails InvalidWire {
+  {
+    Types.Address(
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      country: Option.map(without_null(wire_key(value, "Country")), |item| decode_country(item)),
+      region: Option.map(without_null(wire_key(value, "Region")), |item| decode_region(item)),
+      sub_region: Option.map(
+        without_null(wire_key(value, "SubRegion")),
+        |item| decode_sub_region(item),
+      ),
+      locality: Option.map(
+        without_null(wire_key(value, "Locality")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      district: Option.map(
+        without_null(wire_key(value, "District")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      sub_district: Option.map(
+        without_null(wire_key(value, "SubDistrict")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      postal_code: Option.map(
+        without_null(wire_key(value, "PostalCode")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      block: Option.map(
+        without_null(wire_key(value, "Block")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      sub_block: Option.map(
+        without_null(wire_key(value, "SubBlock")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      intersection: Option.map(
+        without_null(wire_key(value, "Intersection")),
+        |item| List.map(wire_items(item), |x| Types.IntersectionStreet(value: Dynamic.string(x))),
+      ),
+      street: Option.map(
+        without_null(wire_key(value, "Street")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      street_components: Option.map(
+        without_null(wire_key(value, "StreetComponents")),
+        |item| List.map(wire_items(item), |x| decode_street_components(x)),
+      ),
+      address_number: Option.map(
+        without_null(wire_key(value, "AddressNumber")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      building: Option.map(
+        without_null(wire_key(value, "Building")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      secondary_address_components: Option.map(
+        without_null(wire_key(value, "SecondaryAddressComponents")),
+        |item| List.map(wire_items(item), |x| decode_secondary_address_component(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_country(value: Dynamic.Dynamic) -> Types.Country fails InvalidWire {
+  {
+    Types.Country(
+      code2: Option.map(
+        without_null(wire_key(value, "Code2")),
+        |item| Types.CountryCode2(value: Dynamic.string(item)),
+      ),
+      code3: Option.map(
+        without_null(wire_key(value, "Code3")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_region(value: Dynamic.Dynamic) -> Types.Region fails InvalidWire {
+  {
+    Types.Region(
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sub_region(value: Dynamic.Dynamic) -> Types.SubRegion fails InvalidWire {
+  {
+    Types.SubRegion(
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_street_components(value: Dynamic.Dynamic) -> Types.StreetComponents fails InvalidWire {
+  {
+    Types.StreetComponents(
+      base_name: Option.map(
+        without_null(wire_key(value, "BaseName")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      type_placement: Option.map(
+        without_null(wire_key(value, "TypePlacement")),
+        |item| decode_type_placement(item),
+      ),
+      type_separator: Option.map(
+        without_null(wire_key(value, "TypeSeparator")),
+        |item| Types.TypeSeparator(value: Dynamic.string(item)),
+      ),
+      prefix: Option.map(
+        without_null(wire_key(value, "Prefix")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      suffix: Option.map(
+        without_null(wire_key(value, "Suffix")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      direction: Option.map(
+        without_null(wire_key(value, "Direction")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      language: Option.map(
+        without_null(wire_key(value, "Language")),
+        |item| Types.LanguageTag(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_type_placement(value: Dynamic.Dynamic) -> Types.TypePlacement fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "BeforeBaseName" -> Types.TypePlacement.BeforeBaseName
+      "AfterBaseName"  -> Types.TypePlacement.AfterBaseName
+      raw              -> Types.TypePlacement.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_secondary_address_component(value: Dynamic.Dynamic) -> Types.SecondaryAddressComponent
+  fails InvalidWire {
+  {
+    Types.SecondaryAddressComponent(
+      number: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Number")), InvalidWire)),
+      ),
+      designator: Option.map(
+        without_null(wire_key(value, "Designator")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_autocomplete_highlights(value: Dynamic.Dynamic) -> Types.AutocompleteHighlights
+  fails InvalidWire {
+  {
+    Types.AutocompleteHighlights(
+      title: Option.map(
+        without_null(wire_key(value, "Title")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      address: Option.map(
+        without_null(wire_key(value, "Address")),
+        |item| decode_autocomplete_address_highlights(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_highlight(value: Dynamic.Dynamic) -> Types.Highlight fails InvalidWire {
+  {
+    Types.Highlight(
+      start_index: Option.map(
+        without_null(wire_key(value, "StartIndex")),
+        |item| Dynamic.int(item),
+      ),
+      end_index: Option.map(without_null(wire_key(value, "EndIndex")), |item| Dynamic.int(item)),
+      value: Option.map(
+        without_null(wire_key(value, "Value")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_autocomplete_address_highlights(
+  value: Dynamic.Dynamic,
+) -> Types.AutocompleteAddressHighlights fails InvalidWire {
+  {
+    Types.AutocompleteAddressHighlights(
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      country: Option.map(
+        without_null(wire_key(value, "Country")),
+        |item| decode_country_highlights(item),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "Region")),
+        |item| decode_region_highlights(item),
+      ),
+      sub_region: Option.map(
+        without_null(wire_key(value, "SubRegion")),
+        |item| decode_sub_region_highlights(item),
+      ),
+      locality: Option.map(
+        without_null(wire_key(value, "Locality")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      district: Option.map(
+        without_null(wire_key(value, "District")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      sub_district: Option.map(
+        without_null(wire_key(value, "SubDistrict")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      street: Option.map(
+        without_null(wire_key(value, "Street")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      block: Option.map(
+        without_null(wire_key(value, "Block")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      sub_block: Option.map(
+        without_null(wire_key(value, "SubBlock")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      intersection: Option.map(
+        without_null(wire_key(value, "Intersection")),
+        |item| List.map(wire_items(item), |x| List.map(wire_items(x), |x| decode_highlight(x))),
+      ),
+      postal_code: Option.map(
+        without_null(wire_key(value, "PostalCode")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      address_number: Option.map(
+        without_null(wire_key(value, "AddressNumber")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      building: Option.map(
+        without_null(wire_key(value, "Building")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_country_highlights(value: Dynamic.Dynamic) -> Types.CountryHighlights fails InvalidWire {
+  {
+    Types.CountryHighlights(
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_region_highlights(value: Dynamic.Dynamic) -> Types.RegionHighlights fails InvalidWire {
+  {
+    Types.RegionHighlights(
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sub_region_highlights(value: Dynamic.Dynamic) -> Types.SubRegionHighlights
+  fails InvalidWire {
+  {
+    Types.SubRegionHighlights(
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      field_list: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "fieldList")), InvalidWire)),
+        |x| decode_validation_exception_field(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "UnknownOperation"      -> Types.ValidationExceptionReason.UnknownOperation
+      "Missing"               -> Types.ValidationExceptionReason.Missing
+      "CannotParse"           -> Types.ValidationExceptionReason.CannotParse
+      "FieldValidationFailed" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "Other"                 -> Types.ValidationExceptionReason.Other
+      "UnknownField"          -> Types.ValidationExceptionReason.UnknownField
+      raw                     -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_geocode_result_item(value: Dynamic.Dynamic) -> Types.GeocodeResultItem fails InvalidWire {
+  {
+    Types.GeocodeResultItem(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      address_number_corrected: Option.map(
+        without_null(wire_key(value, "AddressNumberCorrected")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      postal_code_details: Option.map(
+        without_null(wire_key(value, "PostalCodeDetails")),
+        |item| List.map(wire_items(item), |x| decode_postal_code_details(x)),
+      ),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+      food_types: Option.map(
+        without_null(wire_key(value, "FoodTypes")),
+        |item| List.map(wire_items(item), |x| decode_food_type(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+      time_zone: Option.map(
+        without_null(wire_key(value, "TimeZone")),
+        |item| decode_time_zone(item),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      match_scores: Option.map(
+        without_null(wire_key(value, "MatchScores")),
+        |item| decode_match_score_details(item),
+      ),
+      parsed_query: Option.map(
+        without_null(wire_key(value, "ParsedQuery")),
+        |item| decode_geocode_parsed_query(item),
+      ),
+      intersections: Option.map(
+        without_null(wire_key(value, "Intersections")),
+        |item| List.map(wire_items(item), |x| decode_intersection(x)),
+      ),
+      main_address: Option.map(
+        without_null(wire_key(value, "MainAddress")),
+        |item| decode_related_place(item),
+      ),
+      secondary_addresses: Option.map(
+        without_null(wire_key(value, "SecondaryAddresses")),
+        |item| List.map(wire_items(item), |x| decode_related_place(x)),
+      ),
+      translations: Option.map(
+        without_null(wire_key(value, "Translations")),
+        |item| decode_translation_details(item),
+      ),
+      estimated_point_address: Option.map(
+        without_null(wire_key(value, "EstimatedPointAddress")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_postal_code_details(value: Dynamic.Dynamic) -> Types.PostalCodeDetails fails InvalidWire {
+  {
+    Types.PostalCodeDetails(
+      postal_code: Option.map(
+        without_null(wire_key(value, "PostalCode")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      postal_authority: Option.map(
+        without_null(wire_key(value, "PostalAuthority")),
+        |item| decode_postal_authority(item),
+      ),
+      postal_code_type: Option.map(
+        without_null(wire_key(value, "PostalCodeType")),
+        |item| decode_postal_code_type(item),
+      ),
+      usps_zip: Option.map(without_null(wire_key(value, "UspsZip")), |item| decode_usps_zip(item)),
+      usps_zip_plus4: Option.map(
+        without_null(wire_key(value, "UspsZipPlus4")),
+        |item| decode_usps_zip_plus4(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_postal_authority(value: Dynamic.Dynamic) -> Types.PostalAuthority fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Usps" -> Types.PostalAuthority.Usps
+      raw    -> Types.PostalAuthority.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_postal_code_type(value: Dynamic.Dynamic) -> Types.PostalCodeType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "UspsZip"      -> Types.PostalCodeType.PostalCodeTypeUspsZip
+      "UspsZipPlus4" -> Types.PostalCodeType.PostalCodeTypeUspsZipPlus4
+      raw            -> Types.PostalCodeType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usps_zip(value: Dynamic.Dynamic) -> Types.UspsZip fails InvalidWire {
+  {
+    Types.UspsZip(
+      zip_classification_code: Option.map(
+        without_null(wire_key(value, "ZipClassificationCode")),
+        |item| decode_zip_classification_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_zip_classification_code(value: Dynamic.Dynamic) -> Types.ZipClassificationCode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Military"        -> Types.ZipClassificationCode.Military
+      "PostOfficeBoxes" -> Types.ZipClassificationCode.PostOfficeBoxes
+      "Unique"          -> Types.ZipClassificationCode.Unique
+      raw               -> Types.ZipClassificationCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usps_zip_plus4(value: Dynamic.Dynamic) -> Types.UspsZipPlus4 fails InvalidWire {
+  {
+    Types.UspsZipPlus4(
+      record_type_code: Option.map(
+        without_null(wire_key(value, "RecordTypeCode")),
+        |item| decode_record_type_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_record_type_code(value: Dynamic.Dynamic) -> Types.RecordTypeCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Firm"          -> Types.RecordTypeCode.Firm
+      "General"       -> Types.RecordTypeCode.General
+      "HighRise"      -> Types.RecordTypeCode.HighRise
+      "PostOfficeBox" -> Types.RecordTypeCode.PostOfficeBox
+      "Rural"         -> Types.RecordTypeCode.Rural
+      "Street"        -> Types.RecordTypeCode.Street
+      raw             -> Types.RecordTypeCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_category(value: Dynamic.Dynamic) -> Types.Category fails InvalidWire {
+  {
+    Types.Category(
+      id: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      name: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      localized_name: Option.map(
+        without_null(wire_key(value, "LocalizedName")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      primary: Option.map(
+        without_null(wire_key(value, "Primary")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_food_type(value: Dynamic.Dynamic) -> Types.FoodType fails InvalidWire {
+  {
+    Types.FoodType(
+      localized_name: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "LocalizedName")), InvalidWire),
+        ),
+      ),
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      primary: Option.map(
+        without_null(wire_key(value, "Primary")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_point(value: Dynamic.Dynamic) -> Types.AccessPoint fails InvalidWire {
+  {
+    Types.AccessPoint(
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| decode_access_point_type(item),
+      ),
+      primary: Option.map(
+        without_null(wire_key(value, "Primary")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_point_type(value: Dynamic.Dynamic) -> Types.AccessPointType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Delivery"  -> Types.AccessPointType.Delivery
+      "Emergency" -> Types.AccessPointType.Emergency
+      "Entrance"  -> Types.AccessPointType.Entrance
+      "Loading"   -> Types.AccessPointType.Loading
+      "Other"     -> Types.AccessPointType.Other
+      "Parking"   -> Types.AccessPointType.Parking
+      "Taxi"      -> Types.AccessPointType.Taxi
+      raw         -> Types.AccessPointType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_time_zone(value: Dynamic.Dynamic) -> Types.TimeZone fails InvalidWire {
+  {
+    Types.TimeZone(
+      name: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      offset: Option.map(
+        without_null(wire_key(value, "Offset")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      offset_seconds: Types.DurationSeconds(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "OffsetSeconds")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_match_score_details(value: Dynamic.Dynamic) -> Types.MatchScoreDetails fails InvalidWire {
+  {
+    Types.MatchScoreDetails(
+      overall: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Overall")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      components: Option.map(
+        without_null(wire_key(value, "Components")),
+        |item| decode_component_match_scores(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_component_match_scores(value: Dynamic.Dynamic) -> Types.ComponentMatchScores
+  fails InvalidWire {
+  {
+    Types.ComponentMatchScores(
+      title: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Title")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      address: Option.map(
+        without_null(wire_key(value, "Address")),
+        |item| decode_address_component_match_scores(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_address_component_match_scores(
+  value: Dynamic.Dynamic,
+) -> Types.AddressComponentMatchScores fails InvalidWire {
+  {
+    Types.AddressComponentMatchScores(
+      country: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Country")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      region: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Region")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sub_region: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "SubRegion")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      locality: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Locality")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      district: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "District")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sub_district: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "SubDistrict")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      postal_code: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "PostalCode")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      block: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Block")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sub_block: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "SubBlock")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      intersection: Option.map(
+        without_null(wire_key(value, "Intersection")),
+        |item| List.map(wire_items(item), |x| Types.MatchScore(value: Scalar.decode_float(x))),
+      ),
+      address_number: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "AddressNumber")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      building: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Building")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      secondary_address_components: Option.map(
+        without_null(wire_key(value, "SecondaryAddressComponents")),
+        |item| List.map(wire_items(item), |x| decode_secondary_address_component_match_score(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_secondary_address_component_match_score(
+  value: Dynamic.Dynamic,
+) -> Types.SecondaryAddressComponentMatchScore fails InvalidWire {
+  {
+    Types.SecondaryAddressComponentMatchScore(
+      number: Types.MatchScore(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Number")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_geocode_parsed_query(value: Dynamic.Dynamic) -> Types.GeocodeParsedQuery
+  fails InvalidWire {
+  {
+    Types.GeocodeParsedQuery(
+      title: Option.map(
+        without_null(wire_key(value, "Title")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      address: Option.map(
+        without_null(wire_key(value, "Address")),
+        |item| decode_geocode_parsed_query_address_components(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parsed_query_component(value: Dynamic.Dynamic) -> Types.ParsedQueryComponent
+  fails InvalidWire {
+  {
+    Types.ParsedQueryComponent(
+      start_index: Option.map(
+        without_null(wire_key(value, "StartIndex")),
+        |item| Dynamic.int(item),
+      ),
+      end_index: Option.map(without_null(wire_key(value, "EndIndex")), |item| Dynamic.int(item)),
+      value: Option.map(
+        without_null(wire_key(value, "Value")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      query_component: Option.map(
+        without_null(wire_key(value, "QueryComponent")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_geocode_parsed_query_address_components(
+  value: Dynamic.Dynamic,
+) -> Types.GeocodeParsedQueryAddressComponents fails InvalidWire {
+  {
+    Types.GeocodeParsedQueryAddressComponents(
+      country: Option.map(
+        without_null(wire_key(value, "Country")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "Region")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      sub_region: Option.map(
+        without_null(wire_key(value, "SubRegion")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      locality: Option.map(
+        without_null(wire_key(value, "Locality")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      district: Option.map(
+        without_null(wire_key(value, "District")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      sub_district: Option.map(
+        without_null(wire_key(value, "SubDistrict")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      postal_code: Option.map(
+        without_null(wire_key(value, "PostalCode")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      block: Option.map(
+        without_null(wire_key(value, "Block")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      sub_block: Option.map(
+        without_null(wire_key(value, "SubBlock")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      street: Option.map(
+        without_null(wire_key(value, "Street")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      address_number: Option.map(
+        without_null(wire_key(value, "AddressNumber")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      building: Option.map(
+        without_null(wire_key(value, "Building")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+      secondary_address_components: Option.map(
+        without_null(wire_key(value, "SecondaryAddressComponents")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_secondary_address_component(x)),
+      ),
+      other_components: Option.map(
+        without_null(wire_key(value, "OtherComponents")),
+        |item| List.map(wire_items(item), |x| decode_parsed_query_component(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parsed_query_secondary_address_component(
+  value: Dynamic.Dynamic,
+) -> Types.ParsedQuerySecondaryAddressComponent fails InvalidWire {
+  {
+    Types.ParsedQuerySecondaryAddressComponent(
+      start_index: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "StartIndex")), InvalidWire),
+      ),
+      end_index: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "EndIndex")), InvalidWire),
+      ),
+      value: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+      number: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Number")), InvalidWire)),
+      ),
+      designator: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Designator")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_intersection(value: Dynamic.Dynamic) -> Types.Intersection fails InvalidWire {
+  {
+    Types.Intersection(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Option.map(
+        without_null(wire_key(value, "Distance")),
+        |item| Types.DistanceMeters(value: Dynamic.int64(item)),
+      ),
+      route_distance: Option.map(
+        without_null(wire_key(value, "RouteDistance")),
+        |item| Types.DistanceMeters(value: Dynamic.int64(item)),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_related_place(value: Dynamic.Dynamic) -> Types.RelatedPlace fails InvalidWire {
+  {
+    Types.RelatedPlace(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_translation_details(value: Dynamic.Dynamic) -> Types.TranslationDetails
+  fails InvalidWire {
+  {
+    Types.TranslationDetails(
+      locality: Option.map(
+        without_null(wire_key(value, "Locality")),
+        |item| List.map(wire_items(item), |x| decode_admin_names(x)),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "Region")),
+        |item| List.map(wire_items(item), |x| decode_admin_names(x)),
+      ),
+      district: Option.map(
+        without_null(wire_key(value, "District")),
+        |item| List.map(wire_items(item), |x| decode_admin_names(x)),
+      ),
+      sub_region: Option.map(
+        without_null(wire_key(value, "SubRegion")),
+        |item| List.map(wire_items(item), |x| decode_admin_names(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_admin_names(value: Dynamic.Dynamic) -> Types.AdminNames fails InvalidWire {
+  {
+    Types.AdminNames(
+      names: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Names")), InvalidWire)),
+        |x| decode_translation_name(x),
+      ),
+      preference: Option.map(
+        without_null(wire_key(value, "Preference")),
+        |item| decode_admin_names_preference(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_translation_name(value: Dynamic.Dynamic) -> Types.TranslationName fails InvalidWire {
+  {
+    Types.TranslationName(
+      value: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+      language: Option.map(
+        without_null(wire_key(value, "Language")),
+        |item| Types.LanguageTag(value: Dynamic.string(item)),
+      ),
+      type_value: decode_translation_name_type(
+        Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire),
+      ),
+      primary: Option.map(
+        without_null(wire_key(value, "Primary")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      transliterated: Option.map(
+        without_null(wire_key(value, "Transliterated")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_translation_name_type(value: Dynamic.Dynamic) -> Types.TranslationNameType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Abbreviation" -> Types.TranslationNameType.Abbreviation
+      "AreaCode"     -> Types.TranslationNameType.AreaCode
+      "BaseName"     -> Types.TranslationNameType.BaseName
+      "Exonym"       -> Types.TranslationNameType.Exonym
+      "Shortened"    -> Types.TranslationNameType.Shortened
+      "Synonym"      -> Types.TranslationNameType.Synonym
+      raw            -> Types.TranslationNameType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_admin_names_preference(value: Dynamic.Dynamic) -> Types.AdminNamesPreference
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Alternative" -> Types.AdminNamesPreference.Alternative
+      "Primary"     -> Types.AdminNamesPreference.Primary
+      raw           -> Types.AdminNamesPreference.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_restriction(value: Dynamic.Dynamic) -> Types.AccessRestriction fails InvalidWire {
+  {
+    Types.AccessRestriction(
+      restricted: Option.map(
+        without_null(wire_key(value, "Restricted")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_business_chain(value: Dynamic.Dynamic) -> Types.BusinessChain fails InvalidWire {
+  {
+    Types.BusinessChain(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_contacts(value: Dynamic.Dynamic) -> Types.Contacts fails InvalidWire {
+  {
+    Types.Contacts(
+      phones: Option.map(
+        without_null(wire_key(value, "Phones")),
+        |item| List.map(wire_items(item), |x| decode_contact_details(x)),
+      ),
+      faxes: Option.map(
+        without_null(wire_key(value, "Faxes")),
+        |item| List.map(wire_items(item), |x| decode_contact_details(x)),
+      ),
+      websites: Option.map(
+        without_null(wire_key(value, "Websites")),
+        |item| List.map(wire_items(item), |x| decode_contact_details(x)),
+      ),
+      emails: Option.map(
+        without_null(wire_key(value, "Emails")),
+        |item| List.map(wire_items(item), |x| decode_contact_details(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_contact_details(value: Dynamic.Dynamic) -> Types.ContactDetails fails InvalidWire {
+  {
+    Types.ContactDetails(
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "Value")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_reference(value: Dynamic.Dynamic) -> Types.CrossReference fails InvalidWire {
+  {
+    Types.CrossReference(
+      source: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Source")), InvalidWire)),
+      ),
+      source_place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "SourcePlaceId")), InvalidWire),
+        ),
+      ),
+      source_categories: Option.map(
+        without_null(wire_key(value, "SourceCategories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_opening_hours(value: Dynamic.Dynamic) -> Types.OpeningHours fails InvalidWire {
+  {
+    Types.OpeningHours(
+      display: Option.map(
+        without_null(wire_key(value, "Display")),
+        |item| List.map(wire_items(item), |x| Types.OpeningHoursDisplay(value: Dynamic.string(x))),
+      ),
+      open_now: Option.map(
+        without_null(wire_key(value, "OpenNow")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      components: Option.map(
+        without_null(wire_key(value, "Components")),
+        |item| List.map(wire_items(item), |x| decode_opening_hours_components(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_opening_hours_components(value: Dynamic.Dynamic) -> Types.OpeningHoursComponents
+  fails InvalidWire {
+  {
+    Types.OpeningHoursComponents(
+      open_time: Option.map(
+        without_null(wire_key(value, "OpenTime")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      open_duration: Option.map(
+        without_null(wire_key(value, "OpenDuration")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      recurrence: Option.map(
+        without_null(wire_key(value, "Recurrence")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_phoneme_details(value: Dynamic.Dynamic) -> Types.PhonemeDetails fails InvalidWire {
+  {
+    Types.PhonemeDetails(
+      title: Option.map(
+        without_null(wire_key(value, "Title")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      address: Option.map(
+        without_null(wire_key(value, "Address")),
+        |item| decode_address_component_phonemes(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_phoneme_transcription(value: Dynamic.Dynamic) -> Types.PhonemeTranscription
+  fails InvalidWire {
+  {
+    Types.PhonemeTranscription(
+      value: Option.map(
+        without_null(wire_key(value, "Value")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      language: Option.map(
+        without_null(wire_key(value, "Language")),
+        |item| Types.LanguageTag(value: Dynamic.string(item)),
+      ),
+      preferred: Option.map(
+        without_null(wire_key(value, "Preferred")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_address_component_phonemes(value: Dynamic.Dynamic) -> Types.AddressComponentPhonemes
+  fails InvalidWire {
+  {
+    Types.AddressComponentPhonemes(
+      country: Option.map(
+        without_null(wire_key(value, "Country")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "Region")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      sub_region: Option.map(
+        without_null(wire_key(value, "SubRegion")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      locality: Option.map(
+        without_null(wire_key(value, "Locality")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      district: Option.map(
+        without_null(wire_key(value, "District")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      sub_district: Option.map(
+        without_null(wire_key(value, "SubDistrict")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      block: Option.map(
+        without_null(wire_key(value, "Block")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      sub_block: Option.map(
+        without_null(wire_key(value, "SubBlock")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+      street: Option.map(
+        without_null(wire_key(value, "Street")),
+        |item| List.map(wire_items(item), |x| decode_phoneme_transcription(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_place_attribute(value: Dynamic.Dynamic) -> Types.PlaceAttribute fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DriveThrough" -> Types.PlaceAttribute.DriveThrough
+      raw            -> Types.PlaceAttribute.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_reverse_geocode_result_item(value: Dynamic.Dynamic) -> Types.ReverseGeocodeResultItem
+  fails InvalidWire {
+  {
+    Types.ReverseGeocodeResultItem(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      address_number_corrected: Option.map(
+        without_null(wire_key(value, "AddressNumberCorrected")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      postal_code_details: Option.map(
+        without_null(wire_key(value, "PostalCodeDetails")),
+        |item| List.map(wire_items(item), |x| decode_postal_code_details(x)),
+      ),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+      food_types: Option.map(
+        without_null(wire_key(value, "FoodTypes")),
+        |item| List.map(wire_items(item), |x| decode_food_type(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+      time_zone: Option.map(
+        without_null(wire_key(value, "TimeZone")),
+        |item| decode_time_zone(item),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      intersections: Option.map(
+        without_null(wire_key(value, "Intersections")),
+        |item| List.map(wire_items(item), |x| decode_intersection(x)),
+      ),
+      main_address: Option.map(
+        without_null(wire_key(value, "MainAddress")),
+        |item| decode_related_place(item),
+      ),
+      estimated_point_address: Option.map(
+        without_null(wire_key(value, "EstimatedPointAddress")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_search_nearby_result_item(value: Dynamic.Dynamic) -> Types.SearchNearbyResultItem
+  fails InvalidWire {
+  {
+    Types.SearchNearbyResultItem(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      address_number_corrected: Option.map(
+        without_null(wire_key(value, "AddressNumberCorrected")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+      food_types: Option.map(
+        without_null(wire_key(value, "FoodTypes")),
+        |item| List.map(wire_items(item), |x| decode_food_type(x)),
+      ),
+      business_chains: Option.map(
+        without_null(wire_key(value, "BusinessChains")),
+        |item| List.map(wire_items(item), |x| decode_business_chain(x)),
+      ),
+      contacts: Option.map(without_null(wire_key(value, "Contacts")), |item| decode_contacts(item)),
+      opening_hours: Option.map(
+        without_null(wire_key(value, "OpeningHours")),
+        |item| List.map(wire_items(item), |x| decode_opening_hours(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+      access_restrictions: Option.map(
+        without_null(wire_key(value, "AccessRestrictions")),
+        |item| List.map(wire_items(item), |x| decode_access_restriction(x)),
+      ),
+      time_zone: Option.map(
+        without_null(wire_key(value, "TimeZone")),
+        |item| decode_time_zone(item),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      phonemes: Option.map(
+        without_null(wire_key(value, "Phonemes")),
+        |item| decode_phoneme_details(item),
+      ),
+      place_attributes: Option.map(
+        without_null(wire_key(value, "PlaceAttributes")),
+        |item| List.map(wire_items(item), |x| decode_place_attribute(x)),
+      ),
+      cross_references: Option.map(
+        without_null(wire_key(value, "CrossReferences")),
+        |item| List.map(wire_items(item), |x| decode_cross_reference(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_search_text_result_item(value: Dynamic.Dynamic) -> Types.SearchTextResultItem
+  fails InvalidWire {
+  {
+    Types.SearchTextResultItem(
+      place_id: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PlaceId")), InvalidWire),
+        ),
+      ),
+      place_type: decode_place_type(
+        Option.or_fail(without_null(wire_key(value, "PlaceType")), InvalidWire),
+      ),
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      address_number_corrected: Option.map(
+        without_null(wire_key(value, "AddressNumberCorrected")),
+        |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+      ),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+      food_types: Option.map(
+        without_null(wire_key(value, "FoodTypes")),
+        |item| List.map(wire_items(item), |x| decode_food_type(x)),
+      ),
+      business_chains: Option.map(
+        without_null(wire_key(value, "BusinessChains")),
+        |item| List.map(wire_items(item), |x| decode_business_chain(x)),
+      ),
+      contacts: Option.map(without_null(wire_key(value, "Contacts")), |item| decode_contacts(item)),
+      opening_hours: Option.map(
+        without_null(wire_key(value, "OpeningHours")),
+        |item| List.map(wire_items(item), |x| decode_opening_hours(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+      access_restrictions: Option.map(
+        without_null(wire_key(value, "AccessRestrictions")),
+        |item| List.map(wire_items(item), |x| decode_access_restriction(x)),
+      ),
+      time_zone: Option.map(
+        without_null(wire_key(value, "TimeZone")),
+        |item| decode_time_zone(item),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      phonemes: Option.map(
+        without_null(wire_key(value, "Phonemes")),
+        |item| decode_phoneme_details(item),
+      ),
+      place_attributes: Option.map(
+        without_null(wire_key(value, "PlaceAttributes")),
+        |item| List.map(wire_items(item), |x| decode_place_attribute(x)),
+      ),
+      cross_references: Option.map(
+        without_null(wire_key(value, "CrossReferences")),
+        |item| List.map(wire_items(item), |x| decode_cross_reference(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_refinement(value: Dynamic.Dynamic) -> Types.QueryRefinement fails InvalidWire {
+  {
+    Types.QueryRefinement(
+      refined_term: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "RefinedTerm")), InvalidWire),
+        ),
+      ),
+      original_term: Types.SensitiveString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "OriginalTerm")), InvalidWire),
+        ),
+      ),
+      start_index: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "StartIndex")), InvalidWire),
+      ),
+      end_index: Dynamic.int(
+        Option.or_fail(without_null(wire_key(value, "EndIndex")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_result_item(value: Dynamic.Dynamic) -> Types.SuggestResultItem fails InvalidWire {
+  {
+    Types.SuggestResultItem(
+      title: Types.SensitiveString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Title")), InvalidWire)),
+      ),
+      suggest_result_item_type: decode_suggest_result_item_type(
+        Option.or_fail(without_null(wire_key(value, "SuggestResultItemType")), InvalidWire),
+      ),
+      place: Option.map(
+        without_null(wire_key(value, "Place")),
+        |item| decode_suggest_place_result(item),
+      ),
+      query: Option.map(
+        without_null(wire_key(value, "Query")),
+        |item| decode_suggest_query_result(item),
+      ),
+      highlights: Option.map(
+        without_null(wire_key(value, "Highlights")),
+        |item| decode_suggest_highlights(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_result_item_type(value: Dynamic.Dynamic) -> Types.SuggestResultItemType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Place" -> Types.SuggestResultItemType.Place
+      "Query" -> Types.SuggestResultItemType.Query
+      raw     -> Types.SuggestResultItemType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_place_result(value: Dynamic.Dynamic) -> Types.SuggestPlaceResult
+  fails InvalidWire {
+  {
+    Types.SuggestPlaceResult(
+      place_id: Option.map(
+        without_null(wire_key(value, "PlaceId")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      place_type: Option.map(
+        without_null(wire_key(value, "PlaceType")),
+        |item| decode_place_type(item),
+      ),
+      address: Option.map(without_null(wire_key(value, "Address")), |item| decode_address(item)),
+      position: Option.map(
+        without_null(wire_key(value, "Position")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      distance: Types.DistanceMeters(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Distance")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      map_view: Option.map(
+        without_null(wire_key(value, "MapView")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| List.map(wire_items(item), |x| decode_category(x)),
+      ),
+      food_types: Option.map(
+        without_null(wire_key(value, "FoodTypes")),
+        |item| List.map(wire_items(item), |x| decode_food_type(x)),
+      ),
+      business_chains: Option.map(
+        without_null(wire_key(value, "BusinessChains")),
+        |item| List.map(wire_items(item), |x| decode_business_chain(x)),
+      ),
+      access_points: Option.map(
+        without_null(wire_key(value, "AccessPoints")),
+        |item| List.map(wire_items(item), |x| decode_access_point(x)),
+      ),
+      access_restrictions: Option.map(
+        without_null(wire_key(value, "AccessRestrictions")),
+        |item| List.map(wire_items(item), |x| decode_access_restriction(x)),
+      ),
+      time_zone: Option.map(
+        without_null(wire_key(value, "TimeZone")),
+        |item| decode_time_zone(item),
+      ),
+      political_view: Option.map(
+        without_null(wire_key(value, "PoliticalView")),
+        |item| Types.CountryCode3(value: Dynamic.string(item)),
+      ),
+      phonemes: Option.map(
+        without_null(wire_key(value, "Phonemes")),
+        |item| decode_phoneme_details(item),
+      ),
+      place_attributes: Option.map(
+        without_null(wire_key(value, "PlaceAttributes")),
+        |item| List.map(wire_items(item), |x| decode_place_attribute(x)),
+      ),
+      cross_references: Option.map(
+        without_null(wire_key(value, "CrossReferences")),
+        |item| List.map(wire_items(item), |x| decode_cross_reference(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_query_result(value: Dynamic.Dynamic) -> Types.SuggestQueryResult
+  fails InvalidWire {
+  {
+    Types.SuggestQueryResult(
+      query_id: Option.map(
+        without_null(wire_key(value, "QueryId")),
+        |item| Types.SensitiveString(value: Dynamic.string(item)),
+      ),
+      query_type: Option.map(
+        without_null(wire_key(value, "QueryType")),
+        |item| decode_query_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_type(value: Dynamic.Dynamic) -> Types.QueryType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Category"      -> Types.QueryType.QueryTypeCategory
+      "BusinessChain" -> Types.QueryType.QueryTypeBusinessChain
+      raw             -> Types.QueryType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_highlights(value: Dynamic.Dynamic) -> Types.SuggestHighlights fails InvalidWire {
+  {
+    Types.SuggestHighlights(
+      title: Option.map(
+        without_null(wire_key(value, "Title")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+      address: Option.map(
+        without_null(wire_key(value, "Address")),
+        |item| decode_suggest_address_highlights(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suggest_address_highlights(value: Dynamic.Dynamic) -> Types.SuggestAddressHighlights
+  fails InvalidWire {
+  {
+    Types.SuggestAddressHighlights(
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| List.map(wire_items(item), |x| decode_highlight(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_autocomplete(endpoint: String, input: Types.AutocompleteRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/autocomplete",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_autocomplete_additional_feature(x))),
+              ),
+            ),
+            Option.map(
+              input.bias_position,
+              |item| ("BiasPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_autocomplete_filter(item))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_autocomplete_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(
+              input.postal_code_mode,
+              |item| ("PostalCodeMode", encode_postal_code_mode(item)),
+            ),
+            Option.map(input.query_text, |item| ("QueryText", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_geocode(endpoint: String, input: Types.GeocodeRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/geocode",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_geocode_additional_feature(x))),
+              ),
+            ),
+            Option.map(
+              input.address_names_mode,
+              |item| ("AddressNamesMode", encode_geocode_address_names_mode(item)),
+            ),
+            Option.map(
+              input.address_translations,
+              |item| (
+                "AddressTranslations",
+                Dynamic.Items(List.map(item, |x| encode_address_translation_component(x))),
+              ),
+            ),
+            Option.map(
+              input.bias_position,
+              |item| ("BiasPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_geocode_filter(item))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_geocode_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(
+              input.postal_code_mode,
+              |item| ("PostalCodeMode", encode_postal_code_mode(item)),
+            ),
+            Option.map(
+              input.query_components,
+              |item| ("QueryComponents", encode_geocode_query_components(item)),
+            ),
+            Option.map(input.query_text, |item| ("QueryText", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_place(endpoint: String, input: Types.GetPlaceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.place_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v2/place/#{label0}",
+    "",
+    [
+      (
+        "additional-features",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.additional_features,
+              |item| Dynamic.Items(List.map(item, |x| encode_get_place_additional_feature(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "address-names-mode",
+        Option.or(
+          Option.map(
+            Option.map(input.address_names_mode, |item| encode_get_place_address_names_mode(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "intended-use",
+        Option.or(
+          Option.map(
+            Option.map(input.intended_use, |item| encode_get_place_intended_use(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "language",
+        Option.or(
+          Option.map(Option.map(input.language, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "political-view",
+        Option.or(
+          Option.map(
+            Option.map(input.political_view, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_reverse_geocode(endpoint: String, input: Types.ReverseGeocodeRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/reverse-geocode",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_reverse_geocode_additional_feature(x))),
+              ),
+            ),
+            Option.map(
+              input.address_names_mode,
+              |item| ("AddressNamesMode", encode_reverse_geocode_address_names_mode(item)),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_reverse_geocode_filter(item))),
+            Option.map(input.heading, |item| ("Heading", Scalar.encode_float(item.value))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_reverse_geocode_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(
+              input.query_position,
+              |item| ("QueryPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(
+              input.query_radius,
+              |item| ("QueryRadius", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_search_nearby(endpoint: String, input: Types.SearchNearbyRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/search-nearby",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_search_nearby_additional_feature(x))),
+              ),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_search_nearby_filter(item))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_search_nearby_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(
+              input.query_position,
+              |item| ("QueryPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(
+              input.query_radius,
+              |item| ("QueryRadius", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_search_text(endpoint: String, input: Types.SearchTextRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/search-text",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_search_text_additional_feature(x))),
+              ),
+            ),
+            Option.map(
+              input.bias_position,
+              |item| ("BiasPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_search_text_filter(item))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_search_text_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(input.query_id, |item| ("QueryId", Dynamic.Text(item.value))),
+            Option.map(input.query_text, |item| ("QueryText", Dynamic.Text(item.value))),
+            Option.map(
+              input.travel_mode,
+              |item| ("TravelMode", encode_search_text_travel_mode(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_suggest(endpoint: String, input: Types.SuggestRequest) {
+  url = wire_url(
+    endpoint,
+    "/v2/suggest",
+    "",
+    [
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.additional_features,
+              |item| (
+                "AdditionalFeatures",
+                Dynamic.Items(List.map(item, |x| encode_suggest_additional_feature(x))),
+              ),
+            ),
+            Option.map(
+              input.bias_position,
+              |item| ("BiasPosition", Dynamic.Items(List.map(item, |x| Scalar.encode_float(x)))),
+            ),
+            Option.map(input.filter, |item| ("Filter", encode_suggest_filter(item))),
+            Option.map(
+              input.intended_use,
+              |item| ("IntendedUse", encode_suggest_intended_use(item)),
+            ),
+            Option.map(input.language, |item| ("Language", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_query_refinements,
+              |item| ("MaxQueryRefinements", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.political_view, |item| ("PoliticalView", Dynamic.Text(item.value))),
+            Option.map(input.query_text, |item| ("QueryText", Dynamic.Text(item.value))),
+            Option.map(input.travel_mode, |item| ("TravelMode", encode_suggest_travel_mode(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type PlacesServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> PlacesServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  PlacesServiceClientConfig(region:, credentials:)
+}
+
+pub handler PlacesServiceClient(config: PlacesServiceClientConfig): PlacesService {
+  init(config: PlacesServiceClientConfig) { Self(config: config) }
+
+  suspend fn autocomplete(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Autocomplete", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_autocomplete(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Autocomplete", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Autocomplete",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Autocomplete", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Autocomplete", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.AutocompleteResponse(
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_autocomplete_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "Autocomplete",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Autocomplete",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Autocomplete",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Autocomplete",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Autocomplete",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Autocomplete",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn geocode(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Geocode", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_geocode(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Geocode", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Geocode",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Geocode", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Geocode", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.GeocodeResponse(
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_geocode_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "Geocode",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Geocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Geocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Geocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Geocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Geocode",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_place(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetPlace", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_place(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetPlace", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetPlace",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetPlace", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetPlace", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.GetPlaceResponse(
+          access_points: Option.map(
+            without_null(wire_key(doc, "AccessPoints")),
+            |item| List.map(wire_items(item), |x| decode_access_point(x)),
+          ),
+          access_restrictions: Option.map(
+            without_null(wire_key(doc, "AccessRestrictions")),
+            |item| List.map(wire_items(item), |x| decode_access_restriction(x)),
+          ),
+          address: Option.map(without_null(wire_key(doc, "Address")), |item| decode_address(item)),
+          address_number_corrected: Option.map(
+            without_null(wire_key(doc, "AddressNumberCorrected")),
+            |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+          ),
+          business_chains: Option.map(
+            without_null(wire_key(doc, "BusinessChains")),
+            |item| List.map(wire_items(item), |x| decode_business_chain(x)),
+          ),
+          categories: Option.map(
+            without_null(wire_key(doc, "Categories")),
+            |item| List.map(wire_items(item), |x| decode_category(x)),
+          ),
+          contacts: Option.map(
+            without_null(wire_key(doc, "Contacts")),
+            |item| decode_contacts(item),
+          ),
+          cross_references: Option.map(
+            without_null(wire_key(doc, "CrossReferences")),
+            |item| List.map(wire_items(item), |x| decode_cross_reference(x)),
+          ),
+          estimated_point_address: Option.map(
+            without_null(wire_key(doc, "EstimatedPointAddress")),
+            |item| Types.SensitiveBoolean(value: Dynamic.bool(item)),
+          ),
+          food_types: Option.map(
+            without_null(wire_key(doc, "FoodTypes")),
+            |item| List.map(wire_items(item), |x| decode_food_type(x)),
+          ),
+          main_address: Option.map(
+            without_null(wire_key(doc, "MainAddress")),
+            |item| decode_related_place(item),
+          ),
+          map_view: Option.map(
+            without_null(wire_key(doc, "MapView")),
+            |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+          ),
+          opening_hours: Option.map(
+            without_null(wire_key(doc, "OpeningHours")),
+            |item| List.map(wire_items(item), |x| decode_opening_hours(x)),
+          ),
+          phonemes: Option.map(
+            without_null(wire_key(doc, "Phonemes")),
+            |item| decode_phoneme_details(item),
+          ),
+          place_attributes: Option.map(
+            without_null(wire_key(doc, "PlaceAttributes")),
+            |item| List.map(wire_items(item), |x| decode_place_attribute(x)),
+          ),
+          place_id: Types.SensitiveString(
+            value: Dynamic.string(
+              Option.or_fail(without_null(wire_key(doc, "PlaceId")), InvalidWire),
+            ),
+          ),
+          place_type: decode_place_type(
+            Option.or_fail(without_null(wire_key(doc, "PlaceType")), InvalidWire),
+          ),
+          political_view: Option.map(
+            without_null(wire_key(doc, "PoliticalView")),
+            |item| Types.CountryCode3(value: Dynamic.string(item)),
+          ),
+          position: Option.map(
+            without_null(wire_key(doc, "Position")),
+            |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+          ),
+          postal_code_details: Option.map(
+            without_null(wire_key(doc, "PostalCodeDetails")),
+            |item| List.map(wire_items(item), |x| decode_postal_code_details(x)),
+          ),
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          secondary_addresses: Option.map(
+            without_null(wire_key(doc, "SecondaryAddresses")),
+            |item| List.map(wire_items(item), |x| decode_related_place(x)),
+          ),
+          time_zone: Option.map(
+            without_null(wire_key(doc, "TimeZone")),
+            |item| decode_time_zone(item),
+          ),
+          title: Types.SensitiveString(
+            value: Dynamic.string(
+              Option.or_fail(without_null(wire_key(doc, "Title")), InvalidWire),
+            ),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "GetPlace",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPlace",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPlace",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPlace",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPlace",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetPlace",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn reverse_geocode(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ReverseGeocode", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_reverse_geocode(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ReverseGeocode", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ReverseGeocode",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ReverseGeocode", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ReverseGeocode", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.ReverseGeocodeResponse(
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_reverse_geocode_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "ReverseGeocode",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReverseGeocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReverseGeocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReverseGeocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReverseGeocode",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ReverseGeocode",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn search_nearby(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SearchNearby", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_search_nearby(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SearchNearby", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SearchNearby",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SearchNearby", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SearchNearby", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.SearchNearbyResponse(
+          next_token: Option.map(
+            without_null(wire_key(doc, "NextToken")),
+            |item| Types.Token(value: Dynamic.string(item)),
+          ),
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_search_nearby_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "SearchNearby",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchNearby",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchNearby",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchNearby",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchNearby",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SearchNearby",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn search_text(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SearchText", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_search_text(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SearchText", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SearchText",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SearchText", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SearchText", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.SearchTextResponse(
+          next_token: Option.map(
+            without_null(wire_key(doc, "NextToken")),
+            |item| Types.Token(value: Dynamic.string(item)),
+          ),
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_search_text_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "SearchText",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchText",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchText",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchText",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchText",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SearchText",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn suggest(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_suggest(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Suggest", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = {
+        doc = RestJson1.parse_document(response.body)
+        Types.SuggestResponse(
+          pricing_bucket: Dynamic.string(
+            Option.or_fail(
+              without_null(
+                Option.map(
+                  header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                  |v| v,
+                ),
+              ),
+              InvalidWire,
+            ),
+          ),
+          query_refinements: Option.map(
+            without_null(wire_key(doc, "QueryRefinements")),
+            |item| List.map(wire_items(item), |x| decode_query_refinement(x)),
+          ),
+          result_items: Option.map(
+            without_null(wire_key(doc, "ResultItems")),
+            |item| List.map(wire_items(item), |x| decode_suggest_result_item(x)),
+          ),
+        )
+      } escape {
+        _ -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Suggest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Suggest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Suggest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Suggest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Suggest",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,723 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonSageMakerEdge {
+  suspend fn get_deployments(input: Types.GetDeploymentsRequest) -> Types.GetDeploymentsResult
+    fails Types.InternalServiceException | ClientError
+  suspend fn get_device_registration(
+    input: Types.GetDeviceRegistrationRequest,
+  ) -> Types.GetDeviceRegistrationResult
+    fails Types.InternalServiceException | ClientError
+  suspend fn send_heartbeat(input: Types.SendHeartbeatRequest) -> ()
+    fails Types.InternalServiceException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://edge.sagemaker-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://edge.sagemaker-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://edge.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://edge.sagemaker.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "sagemaker",
+    region,
+    parameters,
+  )
+}
+
+fn encode_edge_metric(value: Types.EdgeMetric) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.dimension, |item| ("Dimension", Dynamic.Text(item.value))),
+          Option.map(value.metric_name, |item| ("MetricName", Dynamic.Text(item.value))),
+          Option.map(value.value, |item| ("Value", Scalar.encode_float(item.value))),
+          Option.map(
+            value.timestamp,
+            |item| (
+              "Timestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_deployment_result(value: Types.DeploymentResult) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.deployment_name, |item| ("DeploymentName", Dynamic.Text(item.value))),
+          Option.map(
+            value.deployment_status,
+            |item| ("DeploymentStatus", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.deployment_status_message,
+            |item| ("DeploymentStatusMessage", Dynamic.Text(item)),
+          ),
+          Option.map(
+            value.deployment_start_time,
+            |item| (
+              "DeploymentStartTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.deployment_end_time,
+            |item| (
+              "DeploymentEndTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.deployment_models,
+            |item| (
+              "DeploymentModels",
+              Dynamic.Items(List.map(item, |x| encode_deployment_model(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_deployment_model(value: Types.DeploymentModel) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.model_handle, |item| ("ModelHandle", Dynamic.Text(item.value))),
+        Option.map(value.model_name, |item| ("ModelName", Dynamic.Text(item.value))),
+        Option.map(value.model_version, |item| ("ModelVersion", Dynamic.Text(item.value))),
+        Option.map(value.desired_state, |item| ("DesiredState", encode_model_state(item))),
+        Option.map(value.state, |item| ("State", encode_model_state(item))),
+        Option.map(value.status, |item| ("Status", encode_deployment_status(item))),
+        Option.map(value.status_reason, |item| ("StatusReason", Dynamic.Text(item))),
+        Option.map(
+          value.rollback_failure_reason,
+          |item| ("RollbackFailureReason", Dynamic.Text(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_model_state(value: Types.ModelState) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ModelState.Deploy       -> Dynamic.Text("DEPLOY")
+    Types.ModelState.Undeploy     -> Dynamic.Text("UNDEPLOY")
+    Types.ModelState.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_deployment_status(value: Types.DeploymentStatus) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DeploymentStatus.Success      -> Dynamic.Text("SUCCESS")
+    Types.DeploymentStatus.Fail         -> Dynamic.Text("FAIL")
+    Types.DeploymentStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_model(value: Types.Model) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.model_name, |item| ("ModelName", Dynamic.Text(item.value))),
+          Option.map(value.model_version, |item| ("ModelVersion", Dynamic.Text(item.value))),
+          Option.map(
+            value.latest_sample_time,
+            |item| (
+              "LatestSampleTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.latest_inference,
+            |item| (
+              "LatestInference",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.model_metrics,
+            |item| ("ModelMetrics", Dynamic.Items(List.map(item, |x| encode_edge_metric(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_deployments_result(value: Dynamic.Dynamic) -> Types.GetDeploymentsResult
+  fails InvalidWire {
+  {
+    Types.GetDeploymentsResult(
+      deployments: Option.map(
+        without_null(wire_key(value, "Deployments")),
+        |item| List.map(wire_items(item), |x| decode_edge_deployment(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_edge_deployment(value: Dynamic.Dynamic) -> Types.EdgeDeployment fails InvalidWire {
+  {
+    Types.EdgeDeployment(
+      deployment_name: Option.map(
+        without_null(wire_key(value, "DeploymentName")),
+        |item| Types.EntityName(value: Dynamic.string(item)),
+      ),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| decode_deployment_type(item),
+      ),
+      failure_handling_policy: Option.map(
+        without_null(wire_key(value, "FailureHandlingPolicy")),
+        |item| decode_failure_handling_policy(item),
+      ),
+      definitions: Option.map(
+        without_null(wire_key(value, "Definitions")),
+        |item| List.map(wire_items(item), |x| decode_definition(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_deployment_type(value: Dynamic.Dynamic) -> Types.DeploymentType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Model" -> Types.DeploymentType.DeploymentTypeModel
+      raw     -> Types.DeploymentType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_failure_handling_policy(value: Dynamic.Dynamic) -> Types.FailureHandlingPolicy
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ROLLBACK_ON_FAILURE" -> Types.FailureHandlingPolicy.RollbackOnFailure
+      "DO_NOTHING"          -> Types.FailureHandlingPolicy.DoNothing
+      raw                   -> Types.FailureHandlingPolicy.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_definition(value: Dynamic.Dynamic) -> Types.Definition fails InvalidWire {
+  {
+    Types.Definition(
+      model_handle: Option.map(
+        without_null(wire_key(value, "ModelHandle")),
+        |item| Types.EntityName(value: Dynamic.string(item)),
+      ),
+      s3url: Option.map(
+        without_null(wire_key(value, "S3Url")),
+        |item| Types.S3uri(value: Dynamic.string(item)),
+      ),
+      checksum: Option.map(without_null(wire_key(value, "Checksum")), |item| decode_checksum(item)),
+      state: Option.map(without_null(wire_key(value, "State")), |item| decode_model_state(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_checksum(value: Dynamic.Dynamic) -> Types.Checksum fails InvalidWire {
+  {
+    Types.Checksum(
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| decode_checksum_type(item),
+      ),
+      sum: Option.map(
+        without_null(wire_key(value, "Sum")),
+        |item| Types.ChecksumString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_checksum_type(value: Dynamic.Dynamic) -> Types.ChecksumType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SHA1" -> Types.ChecksumType.Sha1
+      raw    -> Types.ChecksumType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_model_state(value: Dynamic.Dynamic) -> Types.ModelState fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DEPLOY"   -> Types.ModelState.Deploy
+      "UNDEPLOY" -> Types.ModelState.Undeploy
+      raw        -> Types.ModelState.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_exception(value: Dynamic.Dynamic) -> Types.InternalServiceException
+  fails InvalidWire {
+  {
+    Types.InternalServiceException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_device_registration_result(
+  value: Dynamic.Dynamic,
+) -> Types.GetDeviceRegistrationResult fails InvalidWire {
+  {
+    Types.GetDeviceRegistrationResult(
+      device_registration: Option.map(
+        without_null(wire_key(value, "DeviceRegistration")),
+        |item| Types.DeviceRegistration(value: Dynamic.string(item)),
+      ),
+      cache_ttl: Option.map(
+        without_null(wire_key(value, "CacheTTL")),
+        |item| Types.CacheTtlSeconds(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_deployments(endpoint: String, input: Types.GetDeploymentsRequest) {
+  url = wire_url(endpoint, "/GetDeployments", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.device_fleet_name,
+              |item| ("DeviceFleetName", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.device_name, |item| ("DeviceName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_device_registration(endpoint: String, input: Types.GetDeviceRegistrationRequest) {
+  url = wire_url(endpoint, "/GetDeviceRegistration", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.device_fleet_name,
+              |item| ("DeviceFleetName", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.device_name, |item| ("DeviceName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_send_heartbeat(endpoint: String, input: Types.SendHeartbeatRequest) {
+  url = wire_url(endpoint, "/SendHeartbeat", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.agent_metrics,
+              |item| ("AgentMetrics", Dynamic.Items(List.map(item, |x| encode_edge_metric(x)))),
+            ),
+            Option.map(input.agent_version, |item| ("AgentVersion", Dynamic.Text(item.value))),
+            Option.map(
+              input.deployment_result,
+              |item| ("DeploymentResult", encode_deployment_result(item)),
+            ),
+            Option.map(
+              input.device_fleet_name,
+              |item| ("DeviceFleetName", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.device_name, |item| ("DeviceName", Dynamic.Text(item.value))),
+            Option.map(
+              input.models,
+              |item| ("Models", Dynamic.Items(List.map(item, |x| encode_model(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AmazonSageMakerEdgeClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonSageMakerEdgeClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonSageMakerEdgeClientConfig(region:, credentials:)
+}
+
+pub handler AmazonSageMakerEdgeClient(
+  config: AmazonSageMakerEdgeClientConfig,
+): AmazonSageMakerEdge {
+  init(config: AmazonSageMakerEdgeClientConfig) { Self(config: config) }
+
+  suspend fn get_deployments(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetDeployments", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_deployments(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetDeployments", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetDeployments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetDeployments", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetDeployments", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_deployments_result(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetDeployments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDeployments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetDeployments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_device_registration(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetDeviceRegistration", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_device_registration(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetDeviceRegistration", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetDeviceRegistration",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetDeviceRegistration", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetDeviceRegistration", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_device_registration_result(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetDeviceRegistration",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDeviceRegistration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetDeviceRegistration",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn send_heartbeat(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SendHeartbeat", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_send_heartbeat(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SendHeartbeat", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SendHeartbeat",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SendHeartbeat", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SendHeartbeat", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SendHeartbeat",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SendHeartbeat",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

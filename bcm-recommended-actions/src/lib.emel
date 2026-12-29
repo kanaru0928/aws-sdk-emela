@@ -1,0 +1,530 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSBillingAndCostManagementRecommendedActions {
+  suspend fn list_recommended_actions(
+    input: Types.ListRecommendedActionsRequest,
+  ) -> Types.ListRecommendedActionsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://bcm-recommended-actions-fips.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://bcm-recommended-actions.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "bcm-recommended-actions",
+    region,
+    parameters,
+  )
+}
+
+fn encode_list_recommended_actions_request(
+  value: Types.ListRecommendedActionsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.filter, |item| ("filter", encode_request_filter(item))),
+          Option.map(
+            value.max_results,
+            |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_request_filter(value: Types.RequestFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.actions,
+            |item| ("actions", Dynamic.Items(List.map(item, |x| encode_action_filter(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_action_filter(value: Types.ActionFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("key", encode_filter_name(value.key))),
+        Some(("matchOption", encode_match_option(value.match_option))),
+        Some(("values", Dynamic.Items(List.map(value.values, |x| Dynamic.Text(x.value))))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_filter_name(value: Types.FilterName) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.FilterName.Feature      -> Dynamic.Text("FEATURE")
+    Types.FilterName.Severity     -> Dynamic.Text("SEVERITY")
+    Types.FilterName.Type         -> Dynamic.Text("TYPE")
+    Types.FilterName.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_match_option(value: Types.MatchOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MatchOption.Equals       -> Dynamic.Text("EQUALS")
+    Types.MatchOption.NotEquals    -> Dynamic.Text("NOT_EQUALS")
+    Types.MatchOption.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_list_recommended_actions_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListRecommendedActionsResponse fails InvalidWire {
+  {
+    Types.ListRecommendedActionsResponse(
+      recommended_actions: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "recommendedActions")), InvalidWire),
+        ),
+        |x| decode_recommended_action(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_recommended_action(value: Dynamic.Dynamic) -> Types.RecommendedAction fails InvalidWire {
+  {
+    Types.RecommendedAction(
+      id: Option.map(without_null(wire_key(value, "id")), |item| Dynamic.string(item)),
+      type_value: Option.map(
+        without_null(wire_key(value, "type")),
+        |item| decode_action_type(item),
+      ),
+      account_id: Option.map(
+        without_null(wire_key(value, "accountId")),
+        |item| Types.AccountId(value: Dynamic.string(item)),
+      ),
+      severity: Option.map(without_null(wire_key(value, "severity")), |item| decode_severity(item)),
+      feature: Option.map(without_null(wire_key(value, "feature")), |item| decode_feature(item)),
+      context: Option.map(
+        without_null(wire_key(value, "context")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      next_steps: Option.map(
+        without_null(wire_key(value, "nextSteps")),
+        |item| List.map(wire_items(item), |x| Types.NextStep(value: Dynamic.string(x))),
+      ),
+      last_updated_time_stamp: Option.map(
+        without_null(wire_key(value, "lastUpdatedTimeStamp")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_action_type(value: Dynamic.Dynamic) -> Types.ActionType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ADD_ALTERNATE_BILLING_CONTACT"     -> Types.ActionType.AddAlternateBillingContact
+      "CREATE_ANOMALY_MONITOR"            -> Types.ActionType.CreateAnomalyMonitor
+      "CREATE_BUDGET"                     -> Types.ActionType.CreateBudget
+      "ENABLE_COST_OPTIMIZATION_HUB"      -> Types.ActionType.EnableCostOptimizationHub
+      "MIGRATE_TO_GRANULAR_PERMISSIONS"   -> Types.ActionType.MigrateToGranularPermissions
+      "PAYMENTS_DUE"                      -> Types.ActionType.PaymentsDue
+      "PAYMENTS_PAST_DUE"                 -> Types.ActionType.PaymentsPastDue
+      "REVIEW_ANOMALIES"                  -> Types.ActionType.ReviewAnomalies
+      "REVIEW_BUDGET_ALERTS"              -> Types.ActionType.ReviewBudgetAlerts
+      "REVIEW_BUDGETS_EXCEEDED"           -> Types.ActionType.ReviewBudgetsExceeded
+      "REVIEW_EXPIRING_RI"                -> Types.ActionType.ReviewExpiringRi
+      "REVIEW_EXPIRING_SP"                -> Types.ActionType.ReviewExpiringSp
+      "REVIEW_FREETIER_USAGE_ALERTS"      -> Types.ActionType.ReviewFreetierUsageAlerts
+      "REVIEW_FREETIER_CREDITS_REMAINING" -> Types.ActionType.ReviewFreetierCreditsRemaining
+      "REVIEW_FREETIER_DAYS_REMAINING"    -> Types.ActionType.ReviewFreetierDaysRemaining
+      "REVIEW_SAVINGS_OPPORTUNITY_RECOMMENDATIONS" -> Types.ActionType.ReviewSavingsOpportunityRecommendations
+      "UPDATE_EXPIRED_PAYMENT_METHOD"     -> Types.ActionType.UpdateExpiredPaymentMethod
+      "UPDATE_INVALID_PAYMENT_METHOD"     -> Types.ActionType.UpdateInvalidPaymentMethod
+      "UPDATE_TAX_EXEMPTION_CERTIFICATE"  -> Types.ActionType.UpdateTaxExemptionCertificate
+      "UPDATE_TAX_REGISTRATION_NUMBER"    -> Types.ActionType.UpdateTaxRegistrationNumber
+      raw                                 -> Types.ActionType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_severity(value: Dynamic.Dynamic) -> Types.Severity fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INFO"     -> Types.Severity.Info
+      "WARNING"  -> Types.Severity.Warning
+      "CRITICAL" -> Types.Severity.Critical
+      raw        -> Types.Severity.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_feature(value: Dynamic.Dynamic) -> Types.Feature fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ACCOUNT"                -> Types.Feature.Account
+      "BUDGETS"                -> Types.Feature.Budgets
+      "COST_ANOMALY_DETECTION" -> Types.Feature.CostAnomalyDetection
+      "COST_OPTIMIZATION_HUB"  -> Types.Feature.CostOptimizationHub
+      "FREE_TIER"              -> Types.Feature.FreeTier
+      "IAM"                    -> Types.Feature.Iam
+      "PAYMENTS"               -> Types.Feature.Payments
+      "RESERVATIONS"           -> Types.Feature.Reservations
+      "SAVINGS_PLANS"          -> Types.Feature.SavingsPlans
+      "TAX_SETTINGS"           -> Types.Feature.TaxSettings
+      raw                      -> Types.Feature.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "unknownOperation"      -> Types.ValidationExceptionReason.UnknownOperation
+      "cannotParse"           -> Types.ValidationExceptionReason.CannotParse
+      "fieldValidationFailed" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "other"                 -> Types.ValidationExceptionReason.Other
+      raw                     -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_list_recommended_actions(endpoint: String, input: Types.ListRecommendedActionsRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json10,
+    "AWSBillingAndCostManagementRecommendedActions",
+    "ListRecommendedActions",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_recommended_actions_request(input)),
+  )
+}
+
+pub opaque type AWSBillingAndCostManagementRecommendedActionsClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSBillingAndCostManagementRecommendedActionsClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSBillingAndCostManagementRecommendedActionsClientConfig(region:, credentials:)
+}
+
+pub handler AWSBillingAndCostManagementRecommendedActionsClient(
+  config: AWSBillingAndCostManagementRecommendedActionsClientConfig,
+): AWSBillingAndCostManagementRecommendedActions {
+  init(config: AWSBillingAndCostManagementRecommendedActionsClientConfig) { Self(config: config) }
+
+  suspend fn list_recommended_actions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListRecommendedActions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_recommended_actions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListRecommendedActions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListRecommendedActions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListRecommendedActions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListRecommendedActions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_recommended_actions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListRecommendedActions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecommendedActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecommendedActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecommendedActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecommendedActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRecommendedActions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

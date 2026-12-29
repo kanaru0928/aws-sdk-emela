@@ -1,0 +1,2645 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect TietonChainQueryService {
+  suspend fn batch_get_token_balance(
+    input: Types.BatchGetTokenBalanceInput,
+  ) -> Types.BatchGetTokenBalanceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_asset_contract(input: Types.GetAssetContractInput) -> Types.GetAssetContractOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_token_balance(input: Types.GetTokenBalanceInput) -> Types.GetTokenBalanceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_transaction(input: Types.GetTransactionInput) -> Types.GetTransactionOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_asset_contracts(
+    input: Types.ListAssetContractsInput,
+  ) -> Types.ListAssetContractsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_filtered_transaction_events(
+    input: Types.ListFilteredTransactionEventsInput,
+  ) -> Types.ListFilteredTransactionEventsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_token_balances(
+    input: Types.ListTokenBalancesInput,
+  ) -> Types.ListTokenBalancesOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_transaction_events(
+    input: Types.ListTransactionEventsInput,
+  ) -> Types.ListTransactionEventsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_transactions(input: Types.ListTransactionsInput) -> Types.ListTransactionsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://managedblockchain-query-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://managedblockchain-query-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://managedblockchain-query.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://managedblockchain-query.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "managedblockchain-query",
+    region,
+    parameters,
+  )
+}
+
+fn encode_batch_get_token_balance_input_item(
+  value: Types.BatchGetTokenBalanceInputItem,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("tokenIdentifier", encode_token_identifier(value.token_identifier))),
+          Some(("ownerIdentifier", encode_owner_identifier(value.owner_identifier))),
+          Option.map(
+            value.at_blockchain_instant,
+            |item| ("atBlockchainInstant", encode_blockchain_instant(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_token_identifier(value: Types.TokenIdentifier) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("network", Dynamic.Text(value.network.value))),
+        Option.map(value.contract_address, |item| ("contractAddress", Dynamic.Text(item.value))),
+        Option.map(value.token_id, |item| ("tokenId", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_owner_identifier(value: Types.OwnerIdentifier) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("address", Dynamic.Text(value.address.value)))], |pair| pair),
+  )
+}
+
+fn encode_blockchain_instant(value: Types.BlockchainInstant) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.time,
+            |item| (
+              "time",
+              Dynamic.Number(Number.parse(Scalar.format_timestamp(item, Scalar.EpochSeconds))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_contract_identifier(value: Types.ContractIdentifier) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("network", Dynamic.Text(value.network.value))),
+        Some(("contractAddress", Dynamic.Text(value.contract_address.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_contract_filter(value: Types.ContractFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("network", Dynamic.Text(value.network.value))),
+        Some(("tokenStandard", Dynamic.Text(value.token_standard.value))),
+        Some(("deployerAddress", Dynamic.Text(value.deployer_address.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_address_identifier_filter(value: Types.AddressIdentifierFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          (
+            "transactionEventToAddress",
+            Dynamic.Items(List.map(value.transaction_event_to_address, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_confirmation_status_filter(value: Types.ConfirmationStatusFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("include", Dynamic.Items(List.map(value.include, |x| Dynamic.Text(x.value)))))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_filtered_transaction_events_sort(
+  value: Types.ListFilteredTransactionEventsSort,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.sort_by, |item| ("sortBy", Dynamic.Text(item.value))),
+        Option.map(value.sort_order, |item| ("sortOrder", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_time_filter(value: Types.TimeFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.from, |item| ("from", encode_blockchain_instant(item))),
+          Option.map(value.to, |item| ("to", encode_blockchain_instant(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_vout_filter(value: Types.VoutFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("voutSpent", Dynamic.Bool(value.vout_spent)))], |pair| pair),
+  )
+}
+
+fn encode_owner_filter(value: Types.OwnerFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("address", Dynamic.Text(value.address.value)))], |pair| pair),
+  )
+}
+
+fn encode_token_filter(value: Types.TokenFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("network", Dynamic.Text(value.network.value))),
+        Option.map(value.contract_address, |item| ("contractAddress", Dynamic.Text(item.value))),
+        Option.map(value.token_id, |item| ("tokenId", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_transactions_sort(value: Types.ListTransactionsSort) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.sort_by, |item| ("sortBy", Dynamic.Text(item.value))),
+        Option.map(value.sort_order, |item| ("sortOrder", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_batch_get_token_balance_output(value: Dynamic.Dynamic) -> Types.BatchGetTokenBalanceOutput
+  fails InvalidWire {
+  {
+    Types.BatchGetTokenBalanceOutput(
+      token_balances: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "tokenBalances")), InvalidWire)),
+        |x| decode_batch_get_token_balance_output_item(x),
+      ),
+      errors: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "errors")), InvalidWire)),
+        |x| decode_batch_get_token_balance_error_item(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_get_token_balance_output_item(
+  value: Dynamic.Dynamic,
+) -> Types.BatchGetTokenBalanceOutputItem fails InvalidWire {
+  {
+    Types.BatchGetTokenBalanceOutputItem(
+      owner_identifier: Option.map(
+        without_null(wire_key(value, "ownerIdentifier")),
+        |item| decode_owner_identifier(item),
+      ),
+      token_identifier: Option.map(
+        without_null(wire_key(value, "tokenIdentifier")),
+        |item| decode_token_identifier(item),
+      ),
+      balance: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "balance")), InvalidWire),
+      ),
+      at_blockchain_instant: decode_blockchain_instant(
+        Option.or_fail(without_null(wire_key(value, "atBlockchainInstant")), InvalidWire),
+      ),
+      last_updated_time: Option.map(
+        without_null(wire_key(value, "lastUpdatedTime")),
+        |item| decode_blockchain_instant(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_owner_identifier(value: Dynamic.Dynamic) -> Types.OwnerIdentifier fails InvalidWire {
+  {
+    Types.OwnerIdentifier(
+      address: Types.ChainAddress(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "address")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_token_identifier(value: Dynamic.Dynamic) -> Types.TokenIdentifier fails InvalidWire {
+  {
+    Types.TokenIdentifier(
+      network: Types.QueryNetwork(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "network")), InvalidWire),
+        ),
+      ),
+      contract_address: Option.map(
+        without_null(wire_key(value, "contractAddress")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      token_id: Option.map(
+        without_null(wire_key(value, "tokenId")),
+        |item| Types.QueryTokenId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_blockchain_instant(value: Dynamic.Dynamic) -> Types.BlockchainInstant fails InvalidWire {
+  {
+    Types.BlockchainInstant(
+      time: Option.map(
+        without_null(wire_key(value, "time")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_get_token_balance_error_item(
+  value: Dynamic.Dynamic,
+) -> Types.BatchGetTokenBalanceErrorItem fails InvalidWire {
+  {
+    Types.BatchGetTokenBalanceErrorItem(
+      token_identifier: Option.map(
+        without_null(wire_key(value, "tokenIdentifier")),
+        |item| decode_token_identifier(item),
+      ),
+      owner_identifier: Option.map(
+        without_null(wire_key(value, "ownerIdentifier")),
+        |item| decode_owner_identifier(item),
+      ),
+      at_blockchain_instant: Option.map(
+        without_null(wire_key(value, "atBlockchainInstant")),
+        |item| decode_blockchain_instant(item),
+      ),
+      error_code: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "errorCode")), InvalidWire),
+      ),
+      error_message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "errorMessage")), InvalidWire),
+      ),
+      error_type: Types.ErrorType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "errorType")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Types.ExceptionMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Types.ExceptionMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+      resource_id: Types.ResourceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+        ),
+      ),
+      resource_type: Types.ResourceType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Types.ExceptionMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+      resource_id: Types.ResourceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+        ),
+      ),
+      resource_type: Types.ResourceType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+        ),
+      ),
+      service_code: Types.ServiceCode(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "serviceCode")), InvalidWire),
+        ),
+      ),
+      quota_code: Types.QuotaCode(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "quotaCode")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Types.ExceptionMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+      reason: Types.ValidationExceptionReason(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire)),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_asset_contract_output(value: Dynamic.Dynamic) -> Types.GetAssetContractOutput
+  fails InvalidWire {
+  {
+    Types.GetAssetContractOutput(
+      contract_identifier: decode_contract_identifier(
+        Option.or_fail(without_null(wire_key(value, "contractIdentifier")), InvalidWire),
+      ),
+      token_standard: Types.QueryTokenStandard(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "tokenStandard")), InvalidWire),
+        ),
+      ),
+      deployer_address: Types.ChainAddress(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "deployerAddress")), InvalidWire),
+        ),
+      ),
+      metadata: Option.map(
+        without_null(wire_key(value, "metadata")),
+        |item| decode_contract_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_contract_identifier(value: Dynamic.Dynamic) -> Types.ContractIdentifier
+  fails InvalidWire {
+  {
+    Types.ContractIdentifier(
+      network: Types.QueryNetwork(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "network")), InvalidWire),
+        ),
+      ),
+      contract_address: Types.ChainAddress(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "contractAddress")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_contract_metadata(value: Dynamic.Dynamic) -> Types.ContractMetadata fails InvalidWire {
+  {
+    Types.ContractMetadata(
+      name: Option.map(without_null(wire_key(value, "name")), |item| Dynamic.string(item)),
+      symbol: Option.map(without_null(wire_key(value, "symbol")), |item| Dynamic.string(item)),
+      decimals: Option.map(without_null(wire_key(value, "decimals")), |item| Dynamic.int(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_token_balance_output(value: Dynamic.Dynamic) -> Types.GetTokenBalanceOutput
+  fails InvalidWire {
+  {
+    Types.GetTokenBalanceOutput(
+      owner_identifier: Option.map(
+        without_null(wire_key(value, "ownerIdentifier")),
+        |item| decode_owner_identifier(item),
+      ),
+      token_identifier: Option.map(
+        without_null(wire_key(value, "tokenIdentifier")),
+        |item| decode_token_identifier(item),
+      ),
+      balance: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "balance")), InvalidWire),
+      ),
+      at_blockchain_instant: decode_blockchain_instant(
+        Option.or_fail(without_null(wire_key(value, "atBlockchainInstant")), InvalidWire),
+      ),
+      last_updated_time: Option.map(
+        without_null(wire_key(value, "lastUpdatedTime")),
+        |item| decode_blockchain_instant(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_transaction_output(value: Dynamic.Dynamic) -> Types.GetTransactionOutput
+  fails InvalidWire {
+  {
+    Types.GetTransactionOutput(
+      transaction: decode_transaction(
+        Option.or_fail(without_null(wire_key(value, "transaction")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_transaction(value: Dynamic.Dynamic) -> Types.Transaction fails InvalidWire {
+  {
+    Types.Transaction(
+      network: Types.QueryNetwork(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "network")), InvalidWire),
+        ),
+      ),
+      block_hash: Option.map(
+        without_null(wire_key(value, "blockHash")),
+        |item| Types.BlockHash(value: Dynamic.string(item)),
+      ),
+      transaction_hash: Types.QueryTransactionHash(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "transactionHash")), InvalidWire),
+        ),
+      ),
+      block_number: Option.map(
+        without_null(wire_key(value, "blockNumber")),
+        |item| Dynamic.string(item),
+      ),
+      transaction_timestamp: Scalar.parse_timestamp(
+        epoch_text(
+          Option.or_fail(without_null(wire_key(value, "transactionTimestamp")), InvalidWire),
+        ),
+        Scalar.EpochSeconds,
+      ),
+      transaction_index: Dynamic.int64(
+        Option.or_fail(without_null(wire_key(value, "transactionIndex")), InvalidWire),
+      ),
+      number_of_transactions: Dynamic.int64(
+        Option.or_fail(without_null(wire_key(value, "numberOfTransactions")), InvalidWire),
+      ),
+      to: Types.ChainAddress(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "to")), InvalidWire)),
+      ),
+      from: Option.map(
+        without_null(wire_key(value, "from")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      contract_address: Option.map(
+        without_null(wire_key(value, "contractAddress")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      gas_used: Option.map(without_null(wire_key(value, "gasUsed")), |item| Dynamic.string(item)),
+      cumulative_gas_used: Option.map(
+        without_null(wire_key(value, "cumulativeGasUsed")),
+        |item| Dynamic.string(item),
+      ),
+      effective_gas_price: Option.map(
+        without_null(wire_key(value, "effectiveGasPrice")),
+        |item| Dynamic.string(item),
+      ),
+      signature_v: Option.map(
+        without_null(wire_key(value, "signatureV")),
+        |item| Dynamic.int(item),
+      ),
+      signature_r: Option.map(
+        without_null(wire_key(value, "signatureR")),
+        |item| Dynamic.string(item),
+      ),
+      signature_s: Option.map(
+        without_null(wire_key(value, "signatureS")),
+        |item| Dynamic.string(item),
+      ),
+      transaction_fee: Option.map(
+        without_null(wire_key(value, "transactionFee")),
+        |item| Dynamic.string(item),
+      ),
+      transaction_id: Option.map(
+        without_null(wire_key(value, "transactionId")),
+        |item| Dynamic.string(item),
+      ),
+      confirmation_status: Option.map(
+        without_null(wire_key(value, "confirmationStatus")),
+        |item| Types.ConfirmationStatus(value: Dynamic.string(item)),
+      ),
+      execution_status: Option.map(
+        without_null(wire_key(value, "executionStatus")),
+        |item| Types.ExecutionStatus(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_asset_contracts_output(value: Dynamic.Dynamic) -> Types.ListAssetContractsOutput
+  fails InvalidWire {
+  {
+    Types.ListAssetContractsOutput(
+      contracts: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "contracts")), InvalidWire)),
+        |x| decode_asset_contract(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_asset_contract(value: Dynamic.Dynamic) -> Types.AssetContract fails InvalidWire {
+  {
+    Types.AssetContract(
+      contract_identifier: decode_contract_identifier(
+        Option.or_fail(without_null(wire_key(value, "contractIdentifier")), InvalidWire),
+      ),
+      token_standard: Types.QueryTokenStandard(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "tokenStandard")), InvalidWire),
+        ),
+      ),
+      deployer_address: Types.ChainAddress(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "deployerAddress")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_filtered_transaction_events_output(
+  value: Dynamic.Dynamic,
+) -> Types.ListFilteredTransactionEventsOutput fails InvalidWire {
+  {
+    Types.ListFilteredTransactionEventsOutput(
+      events: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "events")), InvalidWire)),
+        |x| decode_transaction_event(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_transaction_event(value: Dynamic.Dynamic) -> Types.TransactionEvent fails InvalidWire {
+  {
+    Types.TransactionEvent(
+      network: Types.QueryNetwork(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "network")), InvalidWire),
+        ),
+      ),
+      transaction_hash: Types.QueryTransactionHash(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "transactionHash")), InvalidWire),
+        ),
+      ),
+      event_type: Types.QueryTransactionEventType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "eventType")), InvalidWire),
+        ),
+      ),
+      from: Option.map(
+        without_null(wire_key(value, "from")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      to: Option.map(
+        without_null(wire_key(value, "to")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+      contract_address: Option.map(
+        without_null(wire_key(value, "contractAddress")),
+        |item| Types.ChainAddress(value: Dynamic.string(item)),
+      ),
+      token_id: Option.map(
+        without_null(wire_key(value, "tokenId")),
+        |item| Types.QueryTokenId(value: Dynamic.string(item)),
+      ),
+      transaction_id: Option.map(
+        without_null(wire_key(value, "transactionId")),
+        |item| Dynamic.string(item),
+      ),
+      vout_index: Option.map(without_null(wire_key(value, "voutIndex")), |item| Dynamic.int(item)),
+      vout_spent: Option.map(without_null(wire_key(value, "voutSpent")), |item| Dynamic.bool(item)),
+      spent_vout_transaction_id: Option.map(
+        without_null(wire_key(value, "spentVoutTransactionId")),
+        |item| Dynamic.string(item),
+      ),
+      spent_vout_transaction_hash: Option.map(
+        without_null(wire_key(value, "spentVoutTransactionHash")),
+        |item| Dynamic.string(item),
+      ),
+      spent_vout_index: Option.map(
+        without_null(wire_key(value, "spentVoutIndex")),
+        |item| Dynamic.int(item),
+      ),
+      blockchain_instant: Option.map(
+        without_null(wire_key(value, "blockchainInstant")),
+        |item| decode_blockchain_instant(item),
+      ),
+      confirmation_status: Option.map(
+        without_null(wire_key(value, "confirmationStatus")),
+        |item| Types.ConfirmationStatus(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_token_balances_output(value: Dynamic.Dynamic) -> Types.ListTokenBalancesOutput
+  fails InvalidWire {
+  {
+    Types.ListTokenBalancesOutput(
+      token_balances: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "tokenBalances")), InvalidWire)),
+        |x| decode_token_balance(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_token_balance(value: Dynamic.Dynamic) -> Types.TokenBalance fails InvalidWire {
+  {
+    Types.TokenBalance(
+      owner_identifier: Option.map(
+        without_null(wire_key(value, "ownerIdentifier")),
+        |item| decode_owner_identifier(item),
+      ),
+      token_identifier: Option.map(
+        without_null(wire_key(value, "tokenIdentifier")),
+        |item| decode_token_identifier(item),
+      ),
+      balance: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "balance")), InvalidWire),
+      ),
+      at_blockchain_instant: decode_blockchain_instant(
+        Option.or_fail(without_null(wire_key(value, "atBlockchainInstant")), InvalidWire),
+      ),
+      last_updated_time: Option.map(
+        without_null(wire_key(value, "lastUpdatedTime")),
+        |item| decode_blockchain_instant(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_transaction_events_output(
+  value: Dynamic.Dynamic,
+) -> Types.ListTransactionEventsOutput fails InvalidWire {
+  {
+    Types.ListTransactionEventsOutput(
+      events: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "events")), InvalidWire)),
+        |x| decode_transaction_event(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_transactions_output(value: Dynamic.Dynamic) -> Types.ListTransactionsOutput
+  fails InvalidWire {
+  {
+    Types.ListTransactionsOutput(
+      transactions: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "transactions")), InvalidWire)),
+        |x| decode_transaction_output_item(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_transaction_output_item(value: Dynamic.Dynamic) -> Types.TransactionOutputItem
+  fails InvalidWire {
+  {
+    Types.TransactionOutputItem(
+      transaction_hash: Types.QueryTransactionHash(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "transactionHash")), InvalidWire),
+        ),
+      ),
+      transaction_id: Option.map(
+        without_null(wire_key(value, "transactionId")),
+        |item| Types.QueryTransactionId(value: Dynamic.string(item)),
+      ),
+      network: Types.QueryNetwork(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "network")), InvalidWire),
+        ),
+      ),
+      transaction_timestamp: Scalar.parse_timestamp(
+        epoch_text(
+          Option.or_fail(without_null(wire_key(value, "transactionTimestamp")), InvalidWire),
+        ),
+        Scalar.EpochSeconds,
+      ),
+      confirmation_status: Option.map(
+        without_null(wire_key(value, "confirmationStatus")),
+        |item| Types.ConfirmationStatus(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_batch_get_token_balance(endpoint: String, input: Types.BatchGetTokenBalanceInput) {
+  url = wire_url(endpoint, "/batch-get-token-balance", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.get_token_balance_inputs,
+              |item| (
+                "getTokenBalanceInputs",
+                Dynamic.Items(List.map(item, |x| encode_batch_get_token_balance_input_item(x))),
+              ),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_asset_contract(endpoint: String, input: Types.GetAssetContractInput) {
+  url = wire_url(endpoint, "/get-asset-contract", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.contract_identifier,
+              |item| ("contractIdentifier", encode_contract_identifier(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_token_balance(endpoint: String, input: Types.GetTokenBalanceInput) {
+  url = wire_url(endpoint, "/get-token-balance", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.at_blockchain_instant,
+              |item| ("atBlockchainInstant", encode_blockchain_instant(item)),
+            ),
+            Option.map(
+              input.owner_identifier,
+              |item| ("ownerIdentifier", encode_owner_identifier(item)),
+            ),
+            Option.map(
+              input.token_identifier,
+              |item| ("tokenIdentifier", encode_token_identifier(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_transaction(endpoint: String, input: Types.GetTransactionInput) {
+  url = wire_url(endpoint, "/get-transaction", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.network, |item| ("network", Dynamic.Text(item.value))),
+            Option.map(
+              input.transaction_hash,
+              |item| ("transactionHash", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.transaction_id, |item| ("transactionId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_asset_contracts(endpoint: String, input: Types.ListAssetContractsInput) {
+  url = wire_url(endpoint, "/list-asset-contracts", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.contract_filter,
+              |item| ("contractFilter", encode_contract_filter(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_filtered_transaction_events(
+  endpoint: String,
+  input: Types.ListFilteredTransactionEventsInput,
+) {
+  url = wire_url(endpoint, "/list-filtered-transaction-events", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.address_identifier_filter,
+              |item| ("addressIdentifierFilter", encode_address_identifier_filter(item)),
+            ),
+            Option.map(
+              input.confirmation_status_filter,
+              |item| ("confirmationStatusFilter", encode_confirmation_status_filter(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.network, |item| ("network", Dynamic.Text(item))),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.sort,
+              |item| ("sort", encode_list_filtered_transaction_events_sort(item)),
+            ),
+            Option.map(input.time_filter, |item| ("timeFilter", encode_time_filter(item))),
+            Option.map(input.vout_filter, |item| ("voutFilter", encode_vout_filter(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_token_balances(endpoint: String, input: Types.ListTokenBalancesInput) {
+  url = wire_url(endpoint, "/list-token-balances", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(input.owner_filter, |item| ("ownerFilter", encode_owner_filter(item))),
+            Option.map(input.token_filter, |item| ("tokenFilter", encode_token_filter(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_transaction_events(endpoint: String, input: Types.ListTransactionEventsInput) {
+  url = wire_url(endpoint, "/list-transaction-events", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.network, |item| ("network", Dynamic.Text(item.value))),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.transaction_hash,
+              |item| ("transactionHash", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.transaction_id, |item| ("transactionId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_transactions(endpoint: String, input: Types.ListTransactionsInput) {
+  url = wire_url(endpoint, "/list-transactions", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.address, |item| ("address", Dynamic.Text(item.value))),
+            Option.map(
+              input.confirmation_status_filter,
+              |item| ("confirmationStatusFilter", encode_confirmation_status_filter(item)),
+            ),
+            Option.map(
+              input.from_blockchain_instant,
+              |item| ("fromBlockchainInstant", encode_blockchain_instant(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+            ),
+            Option.map(input.network, |item| ("network", Dynamic.Text(item.value))),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(input.sort, |item| ("sort", encode_list_transactions_sort(item))),
+            Option.map(
+              input.to_blockchain_instant,
+              |item| ("toBlockchainInstant", encode_blockchain_instant(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type TietonChainQueryServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> TietonChainQueryServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  TietonChainQueryServiceClientConfig(region:, credentials:)
+}
+
+pub handler TietonChainQueryServiceClient(
+  config: TietonChainQueryServiceClientConfig,
+): TietonChainQueryService {
+  init(config: TietonChainQueryServiceClientConfig) { Self(config: config) }
+
+  suspend fn batch_get_token_balance(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchGetTokenBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_get_token_balance(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchGetTokenBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchGetTokenBalance",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "BatchGetTokenBalance", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "BatchGetTokenBalance", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_get_token_balance_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "BatchGetTokenBalance",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchGetTokenBalance",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_asset_contract(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAssetContract", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_asset_contract(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAssetContract", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAssetContract",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAssetContract", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAssetContract", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_asset_contract_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetAssetContract",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAssetContract",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAssetContract",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_token_balance(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTokenBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_token_balance(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTokenBalance", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTokenBalance",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetTokenBalance", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTokenBalance", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_token_balance_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTokenBalance",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTokenBalance",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTokenBalance",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_transaction(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTransaction", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_transaction(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTransaction", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTransaction",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTransaction", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTransaction", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_transaction_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTransaction",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTransaction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTransaction",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_asset_contracts(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListAssetContracts", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_asset_contracts(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListAssetContracts", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListAssetContracts",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListAssetContracts", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListAssetContracts", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_asset_contracts_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListAssetContracts",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListAssetContracts",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAssetContracts",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListAssetContracts",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListAssetContracts",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListAssetContracts",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListAssetContracts",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_filtered_transaction_events(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_list_filtered_transaction_events(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ListFilteredTransactionEvents",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_filtered_transaction_events_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFilteredTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListFilteredTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListFilteredTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListFilteredTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFilteredTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListFilteredTransactionEvents",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_token_balances(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTokenBalances", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_token_balances(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTokenBalances", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTokenBalances",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTokenBalances", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTokenBalances", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_token_balances_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListTokenBalances",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTokenBalances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTokenBalances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTokenBalances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTokenBalances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTokenBalances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTokenBalances",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_transaction_events(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTransactionEvents", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_transaction_events(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTransactionEvents", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTransactionEvents",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTransactionEvents", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTransactionEvents", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_transaction_events_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTransactionEvents",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactionEvents",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTransactionEvents",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_transactions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTransactions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_transactions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTransactions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTransactions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTransactions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTransactions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_transactions_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListTransactions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTransactions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Types.ExceptionMessage(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+                ),
+              ),
+              quota_code: Types.QuotaCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "quotaCode")), InvalidWire),
+                ),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Types.ServiceCode(
+                value: Dynamic.string(
+                  Option.or_fail(without_null(wire_key(doc, "serviceCode")), InvalidWire),
+                ),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTransactions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTransactions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTransactions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

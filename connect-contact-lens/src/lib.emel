@@ -1,0 +1,829 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonConnectContactLens {
+  suspend fn list_realtime_contact_analysis_segments(
+    input: Types.ListRealtimeContactAnalysisSegmentsRequest,
+  ) -> Types.ListRealtimeContactAnalysisSegmentsResponse
+    fails Types.AccessDeniedException | Types.InternalServiceException | Types.InvalidRequestException | Types.ResourceNotFoundException | Types.ThrottlingException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://contact-lens-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://contact-lens-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://contact-lens.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://contact-lens.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "connect",
+    region,
+    parameters,
+  )
+}
+
+fn encode_real_time_contact_analysis_segments_filter(
+  value: Types.RealTimeContactAnalysisSegmentsFilter,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.categories_attribute_filter,
+            |item| ("CategoriesAttributeFilter", encode_categories_attribute_filter(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_categories_attribute_filter(value: Types.CategoriesAttributeFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.or_conditions,
+            |item| (
+              "OrConditions",
+              Dynamic.Items(List.map(item, |x| encode_categories_attribute_and_condition(x))),
+            ),
+          ),
+          Option.map(
+            value.and_condition,
+            |item| ("AndCondition", encode_categories_attribute_and_condition(item)),
+          ),
+          Option.map(value.tag_condition, |item| ("TagCondition", encode_tag_condition(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_categories_attribute_and_condition(
+  value: Types.CategoriesAttributeAndCondition,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.tag_conditions,
+            |item| ("TagConditions", Dynamic.Items(List.map(item, |x| encode_tag_condition(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag_condition(value: Types.TagCondition) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.tag_key, |item| ("TagKey", Dynamic.Text(item.value))),
+        Option.map(value.tag_value, |item| ("TagValue", Dynamic.Text(item.value))),
+        Option.map(
+          value.comparison_type,
+          |item| ("ComparisonType", encode_tag_comparison_type(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag_comparison_type(value: Types.TagComparisonType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TagComparisonType.Equals       -> Dynamic.Text("EQUALS")
+    Types.TagComparisonType.NotEquals    -> Dynamic.Text("NOT_EQUALS")
+    Types.TagComparisonType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_list_realtime_contact_analysis_segments_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListRealtimeContactAnalysisSegmentsResponse fails InvalidWire {
+  {
+    Types.ListRealtimeContactAnalysisSegmentsResponse(
+      segments: Option.map(
+        without_null(wire_key(value, "Segments")),
+        |item| List.map(wire_items(item), |x| decode_realtime_contact_analysis_segment(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_realtime_contact_analysis_segment(
+  value: Dynamic.Dynamic,
+) -> Types.RealtimeContactAnalysisSegment fails InvalidWire {
+  {
+    Types.RealtimeContactAnalysisSegment(
+      transcript: Option.map(
+        without_null(wire_key(value, "Transcript")),
+        |item| decode_transcript(item),
+      ),
+      categories: Option.map(
+        without_null(wire_key(value, "Categories")),
+        |item| decode_categories(item),
+      ),
+      post_contact_summary: Option.map(
+        without_null(wire_key(value, "PostContactSummary")),
+        |item| decode_post_contact_summary(item),
+      ),
+      extracted_information: Option.map(
+        without_null(wire_key(value, "ExtractedInformation")),
+        |item| decode_extracted_information(item),
+      ),
+      automated_interaction_summary: Option.map(
+        without_null(wire_key(value, "AutomatedInteractionSummary")),
+        |item| decode_automated_interaction_summary(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_transcript(value: Dynamic.Dynamic) -> Types.Transcript fails InvalidWire {
+  {
+    Types.Transcript(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.TranscriptId(value: Dynamic.string(item)),
+      ),
+      participant_id: Option.map(
+        without_null(wire_key(value, "ParticipantId")),
+        |item| Types.ParticipantId(value: Dynamic.string(item)),
+      ),
+      participant_role: Option.map(
+        without_null(wire_key(value, "ParticipantRole")),
+        |item| Types.ParticipantRole(value: Dynamic.string(item)),
+      ),
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| Types.TranscriptContent(value: Dynamic.string(item)),
+      ),
+      begin_offset_millis: Option.map(
+        without_null(wire_key(value, "BeginOffsetMillis")),
+        |item| Types.OffsetMillis(value: Dynamic.int(item)),
+      ),
+      end_offset_millis: Option.map(
+        without_null(wire_key(value, "EndOffsetMillis")),
+        |item| Types.OffsetMillis(value: Dynamic.int(item)),
+      ),
+      sentiment: Option.map(
+        without_null(wire_key(value, "Sentiment")),
+        |item| decode_sentiment_value(item),
+      ),
+      issues_detected: Option.map(
+        without_null(wire_key(value, "IssuesDetected")),
+        |item| List.map(wire_items(item), |x| decode_issue_detected(x)),
+      ),
+      language_code: Option.map(
+        without_null(wire_key(value, "LanguageCode")),
+        |item| Types.LanguageCode(value: Dynamic.string(item)),
+      ),
+      interaction_stage: Option.map(
+        without_null(wire_key(value, "InteractionStage")),
+        |item| decode_interaction_stage(item),
+      ),
+      input_type: Option.map(
+        without_null(wire_key(value, "InputType")),
+        |item| decode_input_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sentiment_value(value: Dynamic.Dynamic) -> Types.SentimentValue fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "POSITIVE" -> Types.SentimentValue.Positive
+      "NEUTRAL"  -> Types.SentimentValue.Neutral
+      "NEGATIVE" -> Types.SentimentValue.Negative
+      raw        -> Types.SentimentValue.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_issue_detected(value: Dynamic.Dynamic) -> Types.IssueDetected fails InvalidWire {
+  {
+    Types.IssueDetected(
+      character_offsets: Option.map(
+        without_null(wire_key(value, "CharacterOffsets")),
+        |item| decode_character_offsets(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_character_offsets(value: Dynamic.Dynamic) -> Types.CharacterOffsets fails InvalidWire {
+  {
+    Types.CharacterOffsets(
+      begin_offset_char: Option.map(
+        without_null(wire_key(value, "BeginOffsetChar")),
+        |item| Types.CharacterOffset(value: Dynamic.int(item)),
+      ),
+      end_offset_char: Option.map(
+        without_null(wire_key(value, "EndOffsetChar")),
+        |item| Types.CharacterOffset(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_interaction_stage(value: Dynamic.Dynamic) -> Types.InteractionStage fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AUTOMATED_INTERACTION" -> Types.InteractionStage.AutomatedInteraction
+      "AGENT_INTERACTION"     -> Types.InteractionStage.AgentInteraction
+      "AFTER_CONTACT_WORK"    -> Types.InteractionStage.AfterContactWork
+      raw                     -> Types.InteractionStage.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_input_type(value: Dynamic.Dynamic) -> Types.InputType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DTMF"  -> Types.InputType.Dtmf
+      "VOICE" -> Types.InputType.Voice
+      raw     -> Types.InputType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_categories(value: Dynamic.Dynamic) -> Types.Categories fails InvalidWire {
+  {
+    Types.Categories(
+      matched_categories: Option.map(
+        without_null(wire_key(value, "MatchedCategories")),
+        |item| List.map(wire_items(item), |x| Types.CategoryName(value: Dynamic.string(x))),
+      ),
+      matched_details: Option.map(
+        without_null(wire_key(value, "MatchedDetails")),
+        |item| Map.map_values(wire_fields(item), |x| decode_category_details(x)),
+      ),
+      interaction_stage: Option.map(
+        without_null(wire_key(value, "InteractionStage")),
+        |item| decode_interaction_stage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_category_details(value: Dynamic.Dynamic) -> Types.CategoryDetails fails InvalidWire {
+  {
+    Types.CategoryDetails(
+      points_of_interest: Option.map(
+        without_null(wire_key(value, "PointsOfInterest")),
+        |item| List.map(wire_items(item), |x| decode_point_of_interest(x)),
+      ),
+      rule_id: Option.map(
+        without_null(wire_key(value, "RuleId")),
+        |item| Types.RuleId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_point_of_interest(value: Dynamic.Dynamic) -> Types.PointOfInterest fails InvalidWire {
+  {
+    Types.PointOfInterest(
+      begin_offset_millis: Option.map(
+        without_null(wire_key(value, "BeginOffsetMillis")),
+        |item| Types.OffsetMillis(value: Dynamic.int(item)),
+      ),
+      end_offset_millis: Option.map(
+        without_null(wire_key(value, "EndOffsetMillis")),
+        |item| Types.OffsetMillis(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_post_contact_summary(value: Dynamic.Dynamic) -> Types.PostContactSummary
+  fails InvalidWire {
+  {
+    Types.PostContactSummary(
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| Types.PostContactSummaryContent(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_post_contact_summary_status(item),
+      ),
+      failure_code: Option.map(
+        without_null(wire_key(value, "FailureCode")),
+        |item| decode_post_contact_summary_failure_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_post_contact_summary_status(value: Dynamic.Dynamic) -> Types.PostContactSummaryStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FAILED"    -> Types.PostContactSummaryStatus.Failed
+      "COMPLETED" -> Types.PostContactSummaryStatus.Completed
+      raw         -> Types.PostContactSummaryStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_post_contact_summary_failure_code(
+  value: Dynamic.Dynamic,
+) -> Types.PostContactSummaryFailureCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "QUOTA_EXCEEDED"           -> Types.PostContactSummaryFailureCode.QuotaExceeded
+      "INSUFFICIENT_CONVERSATION_CONTENT" -> Types.PostContactSummaryFailureCode.InsufficientConversationContent
+      "FAILED_SAFETY_GUIDELINES" -> Types.PostContactSummaryFailureCode.FailedSafetyGuidelines
+      "INVALID_ANALYSIS_CONFIGURATION" -> Types.PostContactSummaryFailureCode.InvalidAnalysisConfiguration
+      "INTERNAL_ERROR"           -> Types.PostContactSummaryFailureCode.InternalError
+      "CRIS_ONLY_FEATURE"        -> Types.PostContactSummaryFailureCode.CrisOnlyFeature
+      raw                        -> Types.PostContactSummaryFailureCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extracted_information(value: Dynamic.Dynamic) -> Types.ExtractedInformation
+  fails InvalidWire {
+  {
+    Types.ExtractedInformation(
+      extraction_definition_id: Option.map(
+        without_null(wire_key(value, "ExtractionDefinitionId")),
+        |item| Types.ExtractionDefinitionId(value: Dynamic.string(item)),
+      ),
+      extraction_definition_name: Option.map(
+        without_null(wire_key(value, "ExtractionDefinitionName")),
+        |item| Types.ExtractionDefinitionName(value: Dynamic.string(item)),
+      ),
+      extraction_definition_display_label: Option.map(
+        without_null(wire_key(value, "ExtractionDefinitionDisplayLabel")),
+        |item| Types.ExtractionDefinitionDisplayLabel(value: Dynamic.string(item)),
+      ),
+      extracted_values: Option.map(
+        without_null(wire_key(value, "ExtractedValues")),
+        |item| List.map(wire_items(item), |x| decode_extracted_information_value(x)),
+      ),
+      failure_code: Option.map(
+        without_null(wire_key(value, "FailureCode")),
+        |item| decode_extracted_information_failure_code(item),
+      ),
+      interaction_stage: Option.map(
+        without_null(wire_key(value, "InteractionStage")),
+        |item| decode_interaction_stage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extracted_information_value(value: Dynamic.Dynamic) -> Types.ExtractedInformationValue
+  fails InvalidWire {
+  {
+    Types.ExtractedInformationValue(
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| Types.ExtractedInformationContent(value: Dynamic.string(item)),
+      ),
+      points_of_interest: Option.map(
+        without_null(wire_key(value, "PointsOfInterest")),
+        |item| List.map(wire_items(item), |x| decode_point_of_interest(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_extracted_information_failure_code(
+  value: Dynamic.Dynamic,
+) -> Types.ExtractedInformationFailureCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "QUOTA_EXCEEDED"           -> Types.ExtractedInformationFailureCode.QuotaExceeded
+      "INSUFFICIENT_CONVERSATION_CONTENT" -> Types.ExtractedInformationFailureCode.InsufficientConversationContent
+      "FAILED_SAFETY_GUIDELINES" -> Types.ExtractedInformationFailureCode.FailedSafetyGuidelines
+      "INTERNAL_ERROR"           -> Types.ExtractedInformationFailureCode.InternalError
+      "MAX_PACKAGE_FEATURE_ONLY" -> Types.ExtractedInformationFailureCode.MaxPackageFeatureOnly
+      raw                        -> Types.ExtractedInformationFailureCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_automated_interaction_summary(value: Dynamic.Dynamic) -> Types.AutomatedInteractionSummary
+  fails InvalidWire {
+  {
+    Types.AutomatedInteractionSummary(
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| Types.AutomatedInteractionSummaryContent(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_automated_interaction_summary_status(item),
+      ),
+      failure_code: Option.map(
+        without_null(wire_key(value, "FailureCode")),
+        |item| decode_automated_interaction_summary_failure_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_automated_interaction_summary_status(
+  value: Dynamic.Dynamic,
+) -> Types.AutomatedInteractionSummaryStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FAILED"    -> Types.AutomatedInteractionSummaryStatus.Failed
+      "COMPLETED" -> Types.AutomatedInteractionSummaryStatus.Completed
+      raw         -> Types.AutomatedInteractionSummaryStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_automated_interaction_summary_failure_code(
+  value: Dynamic.Dynamic,
+) -> Types.AutomatedInteractionSummaryFailureCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "QUOTA_EXCEEDED"    -> Types.AutomatedInteractionSummaryFailureCode.QuotaExceeded
+      "INSUFFICIENT_CONVERSATION_CONTENT" -> Types.AutomatedInteractionSummaryFailureCode.InsufficientConversationContent
+      "FAILED_SAFETY_GUIDELINES" -> Types.AutomatedInteractionSummaryFailureCode.FailedSafetyGuidelines
+      "INVALID_ANALYSIS_CONFIGURATION" -> Types.AutomatedInteractionSummaryFailureCode.InvalidAnalysisConfiguration
+      "INTERNAL_ERROR"    -> Types.AutomatedInteractionSummaryFailureCode.InternalError
+      "CRIS_ONLY_FEATURE" -> Types.AutomatedInteractionSummaryFailureCode.CrisOnlyFeature
+      raw                 -> Types.AutomatedInteractionSummaryFailureCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_exception(value: Dynamic.Dynamic) -> Types.InternalServiceException
+  fails InvalidWire {
+  {
+    Types.InternalServiceException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_list_realtime_contact_analysis_segments(
+  endpoint: String,
+  input: Types.ListRealtimeContactAnalysisSegmentsRequest,
+) {
+  url = wire_url(endpoint, "/realtime-contact-analysis/analysis-segments", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.contact_id, |item| ("ContactId", Dynamic.Text(item.value))),
+            Option.map(input.instance_id, |item| ("InstanceId", Dynamic.Text(item.value))),
+            Option.map(
+              input.list_filter,
+              |item| ("ListFilter", encode_real_time_contact_analysis_segments_filter(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AmazonConnectContactLensClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonConnectContactLensClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonConnectContactLensClientConfig(region:, credentials:)
+}
+
+pub handler AmazonConnectContactLensClient(
+  config: AmazonConnectContactLensClientConfig,
+): AmazonConnectContactLens {
+  init(config: AmazonConnectContactLensClientConfig) { Self(config: config) }
+
+  suspend fn list_realtime_contact_analysis_segments(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_list_realtime_contact_analysis_segments(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ListRealtimeContactAnalysisSegments",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_realtime_contact_analysis_segments_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRealtimeContactAnalysisSegments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListRealtimeContactAnalysisSegments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRealtimeContactAnalysisSegments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListRealtimeContactAnalysisSegments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRealtimeContactAnalysisSegments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRealtimeContactAnalysisSegments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

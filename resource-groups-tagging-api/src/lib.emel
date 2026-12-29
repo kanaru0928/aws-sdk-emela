@@ -1,0 +1,1745 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect ResourceGroupsTaggingApi20170126 {
+  suspend fn describe_report_creation(
+    input: Types.DescribeReportCreationInput,
+  ) -> Types.DescribeReportCreationOutput
+    fails Types.ConstraintViolationException | Types.InternalServiceException | Types.InvalidParameterException | Types.ThrottledException | ClientError
+  suspend fn get_compliance_summary(
+    input: Types.GetComplianceSummaryInput,
+  ) -> Types.GetComplianceSummaryOutput
+    fails Types.ConstraintViolationException | Types.InternalServiceException | Types.InvalidParameterException | Types.ThrottledException | ClientError
+  suspend fn get_resources(input: Types.GetResourcesInput) -> Types.GetResourcesOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.PaginationTokenExpiredException | Types.ThrottledException | ClientError
+  suspend fn get_tag_keys(input: Types.GetTagKeysInput) -> Types.GetTagKeysOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.PaginationTokenExpiredException | Types.ThrottledException | ClientError
+  suspend fn get_tag_values(input: Types.GetTagValuesInput) -> Types.GetTagValuesOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.PaginationTokenExpiredException | Types.ThrottledException | ClientError
+  suspend fn list_required_tags(input: Types.ListRequiredTagsInput) -> Types.ListRequiredTagsOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.PaginationTokenExpiredException | Types.ThrottledException | ClientError
+  suspend fn start_report_creation(
+    input: Types.StartReportCreationInput,
+  ) -> Types.StartReportCreationOutput
+    fails Types.ConcurrentModificationException | Types.ConstraintViolationException | Types.InternalServiceException | Types.InvalidParameterException | Types.ThrottledException | ClientError
+  suspend fn tag_resources(input: Types.TagResourcesInput) -> Types.TagResourcesOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.ThrottledException | ClientError
+  suspend fn untag_resources(input: Types.UntagResourcesInput) -> Types.UntagResourcesOutput
+    fails Types.InternalServiceException | Types.InvalidParameterException | Types.ThrottledException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://tagging-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://tagging-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://tagging.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://tagging.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "tagging",
+    region,
+    parameters,
+  )
+}
+
+fn encode_describe_report_creation_input(
+  value: Types.DescribeReportCreationInput,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_get_compliance_summary_input(value: Types.GetComplianceSummaryInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.target_id_filters,
+          |item| ("TargetIdFilters", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.region_filters,
+          |item| ("RegionFilters", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.resource_type_filters,
+          |item| ("ResourceTypeFilters", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.tag_key_filters,
+          |item| ("TagKeyFilters", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.group_by,
+          |item| ("GroupBy", Dynamic.Items(List.map(item, |x| encode_group_by_attribute(x)))),
+        ),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.pagination_token, |item| ("PaginationToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_group_by_attribute(value: Types.GroupByAttribute) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.GroupByAttribute.GroupByAttributeTargetId     -> Dynamic.Text("TARGET_ID")
+    Types.GroupByAttribute.GroupByAttributeRegion       -> Dynamic.Text("REGION")
+    Types.GroupByAttribute.GroupByAttributeResourceType -> Dynamic.Text("RESOURCE_TYPE")
+    Types.GroupByAttribute.Unknown(raw)                 -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_resources_input(value: Types.GetResourcesInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pagination_token, |item| ("PaginationToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.tag_filters,
+            |item| ("TagFilters", Dynamic.Items(List.map(item, |x| encode_tag_filter(x)))),
+          ),
+          Option.map(
+            value.resources_per_page,
+            |item| ("ResourcesPerPage", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.tags_per_page,
+            |item| ("TagsPerPage", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.resource_type_filters,
+            |item| (
+              "ResourceTypeFilters",
+              Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+          ),
+          Option.map(
+            value.include_compliance_details,
+            |item| ("IncludeComplianceDetails", Dynamic.Bool(item.value)),
+          ),
+          Option.map(
+            value.exclude_compliant_resources,
+            |item| ("ExcludeCompliantResources", Dynamic.Bool(item.value)),
+          ),
+          Option.map(
+            value.resource_arn_list,
+            |item| ("ResourceARNList", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag_filter(value: Types.TagFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.key, |item| ("Key", Dynamic.Text(item.value))),
+        Option.map(
+          value.values,
+          |item| ("Values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_tag_keys_input(value: Types.GetTagKeysInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.pagination_token, |item| ("PaginationToken", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_tag_values_input(value: Types.GetTagValuesInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pagination_token, |item| ("PaginationToken", Dynamic.Text(item.value))),
+        Option.map(value.key, |item| ("Key", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_required_tags_input(value: Types.ListRequiredTagsInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_start_report_creation_input(value: Types.StartReportCreationInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.s3bucket, |item| ("S3Bucket", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag_resources_input(value: Types.TagResourcesInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.resource_arn_list,
+          |item| ("ResourceARNList", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.tags,
+          |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_untag_resources_input(value: Types.UntagResourcesInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.resource_arn_list,
+          |item| ("ResourceARNList", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.tag_keys,
+          |item| ("TagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_describe_report_creation_output(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeReportCreationOutput fails InvalidWire {
+  {
+    Types.DescribeReportCreationOutput(
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.Status(value: Dynamic.string(item)),
+      ),
+      s3location: Option.map(
+        without_null(wire_key(value, "S3Location")),
+        |item| Types.S3location(value: Dynamic.string(item)),
+      ),
+      start_date: Option.map(
+        without_null(wire_key(value, "StartDate")),
+        |item| Types.StartDate(value: Dynamic.string(item)),
+      ),
+      error_message: Option.map(
+        without_null(wire_key(value, "ErrorMessage")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_constraint_violation_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ConstraintViolationException fails InvalidWire {
+  {
+    Types.ConstraintViolationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_exception(value: Dynamic.Dynamic) -> Types.InternalServiceException
+  fails InvalidWire {
+  {
+    Types.InternalServiceException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_parameter_exception(value: Dynamic.Dynamic) -> Types.InvalidParameterException
+  fails InvalidWire {
+  {
+    Types.InvalidParameterException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttled_exception(value: Dynamic.Dynamic) -> Types.ThrottledException
+  fails InvalidWire {
+  {
+    Types.ThrottledException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_compliance_summary_output(value: Dynamic.Dynamic) -> Types.GetComplianceSummaryOutput
+  fails InvalidWire {
+  {
+    Types.GetComplianceSummaryOutput(
+      summary_list: Option.map(
+        without_null(wire_key(value, "SummaryList")),
+        |item| List.map(wire_items(item), |x| decode_summary(x)),
+      ),
+      pagination_token: Option.map(
+        without_null(wire_key(value, "PaginationToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_summary(value: Dynamic.Dynamic) -> Types.Summary fails InvalidWire {
+  {
+    Types.Summary(
+      last_updated: Option.map(
+        without_null(wire_key(value, "LastUpdated")),
+        |item| Types.LastUpdated(value: Dynamic.string(item)),
+      ),
+      target_id: Option.map(
+        without_null(wire_key(value, "TargetId")),
+        |item| Types.TargetId(value: Dynamic.string(item)),
+      ),
+      target_id_type: Option.map(
+        without_null(wire_key(value, "TargetIdType")),
+        |item| decode_target_id_type(item),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "Region")),
+        |item| Types.Region(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Types.AmazonResourceType(value: Dynamic.string(item)),
+      ),
+      non_compliant_resources: Types.NonCompliantResources(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "NonCompliantResources")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_id_type(value: Dynamic.Dynamic) -> Types.TargetIdType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ACCOUNT" -> Types.TargetIdType.Account
+      "OU"      -> Types.TargetIdType.Ou
+      "ROOT"    -> Types.TargetIdType.Root
+      raw       -> Types.TargetIdType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_resources_output(value: Dynamic.Dynamic) -> Types.GetResourcesOutput
+  fails InvalidWire {
+  {
+    Types.GetResourcesOutput(
+      pagination_token: Option.map(
+        without_null(wire_key(value, "PaginationToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+      resource_tag_mapping_list: Option.map(
+        without_null(wire_key(value, "ResourceTagMappingList")),
+        |item| List.map(wire_items(item), |x| decode_resource_tag_mapping(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_tag_mapping(value: Dynamic.Dynamic) -> Types.ResourceTagMapping
+  fails InvalidWire {
+  {
+    Types.ResourceTagMapping(
+      resource_arn: Option.map(
+        without_null(wire_key(value, "ResourceARN")),
+        |item| Types.ResourceArn(value: Dynamic.string(item)),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+      compliance_details: Option.map(
+        without_null(wire_key(value, "ComplianceDetails")),
+        |item| decode_compliance_details(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_compliance_details(value: Dynamic.Dynamic) -> Types.ComplianceDetails fails InvalidWire {
+  {
+    Types.ComplianceDetails(
+      noncompliant_keys: Option.map(
+        without_null(wire_key(value, "NoncompliantKeys")),
+        |item| List.map(wire_items(item), |x| Types.TagKey(value: Dynamic.string(x))),
+      ),
+      keys_with_noncompliant_values: Option.map(
+        without_null(wire_key(value, "KeysWithNoncompliantValues")),
+        |item| List.map(wire_items(item), |x| Types.TagKey(value: Dynamic.string(x))),
+      ),
+      missing_tag_keys: Option.map(
+        without_null(wire_key(value, "MissingTagKeys")),
+        |item| List.map(wire_items(item), |x| Types.TagKey(value: Dynamic.string(x))),
+      ),
+      compliance_status: Option.map(
+        without_null(wire_key(value, "ComplianceStatus")),
+        |item| Types.ComplianceStatus(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pagination_token_expired_exception(
+  value: Dynamic.Dynamic,
+) -> Types.PaginationTokenExpiredException fails InvalidWire {
+  {
+    Types.PaginationTokenExpiredException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_tag_keys_output(value: Dynamic.Dynamic) -> Types.GetTagKeysOutput fails InvalidWire {
+  {
+    Types.GetTagKeysOutput(
+      pagination_token: Option.map(
+        without_null(wire_key(value, "PaginationToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+      tag_keys: Option.map(
+        without_null(wire_key(value, "TagKeys")),
+        |item| List.map(wire_items(item), |x| Types.TagKey(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_tag_values_output(value: Dynamic.Dynamic) -> Types.GetTagValuesOutput
+  fails InvalidWire {
+  {
+    Types.GetTagValuesOutput(
+      pagination_token: Option.map(
+        without_null(wire_key(value, "PaginationToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+      tag_values: Option.map(
+        without_null(wire_key(value, "TagValues")),
+        |item| List.map(wire_items(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_required_tags_output(value: Dynamic.Dynamic) -> Types.ListRequiredTagsOutput
+  fails InvalidWire {
+  {
+    Types.ListRequiredTagsOutput(
+      required_tags: Option.map(
+        without_null(wire_key(value, "RequiredTags")),
+        |item| List.map(wire_items(item), |x| decode_required_tag(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_required_tag(value: Dynamic.Dynamic) -> Types.RequiredTag fails InvalidWire {
+  {
+    Types.RequiredTag(
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Types.ResourceType(value: Dynamic.string(item)),
+      ),
+      cloud_formation_resource_types: Option.map(
+        without_null(wire_key(value, "CloudFormationResourceTypes")),
+        |item| List.map(
+          wire_items(item),
+          |x| Types.CloudFormationResourceType(value: Dynamic.string(x)),
+        ),
+      ),
+      reporting_tag_keys: Option.map(
+        without_null(wire_key(value, "ReportingTagKeys")),
+        |item| List.map(wire_items(item), |x| Types.TagKey(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_concurrent_modification_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ConcurrentModificationException fails InvalidWire {
+  {
+    Types.ConcurrentModificationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag_resources_output(value: Dynamic.Dynamic) -> Types.TagResourcesOutput
+  fails InvalidWire {
+  {
+    Types.TagResourcesOutput(
+      failed_resources_map: Option.map(
+        without_null(wire_key(value, "FailedResourcesMap")),
+        |item| Map.map_values(wire_fields(item), |x| decode_failure_info(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_failure_info(value: Dynamic.Dynamic) -> Types.FailureInfo fails InvalidWire {
+  {
+    Types.FailureInfo(
+      status_code: Types.StatusCode(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "StatusCode")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "ErrorCode")),
+        |item| decode_error_code(item),
+      ),
+      error_message: Option.map(
+        without_null(wire_key(value, "ErrorMessage")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_error_code(value: Dynamic.Dynamic) -> Types.ErrorCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "InternalServiceException"  -> Types.ErrorCode.ErrorCodeInternalServiceException
+      "InvalidParameterException" -> Types.ErrorCode.ErrorCodeInvalidParameterException
+      raw                         -> Types.ErrorCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_untag_resources_output(value: Dynamic.Dynamic) -> Types.UntagResourcesOutput
+  fails InvalidWire {
+  {
+    Types.UntagResourcesOutput(
+      failed_resources_map: Option.map(
+        without_null(wire_key(value, "FailedResourcesMap")),
+        |item| Map.map_values(wire_fields(item), |x| decode_failure_info(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_describe_report_creation(endpoint: String, input: Types.DescribeReportCreationInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "DescribeReportCreation",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_report_creation_input(input)),
+  )
+}
+
+fn request_get_compliance_summary(endpoint: String, input: Types.GetComplianceSummaryInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "GetComplianceSummary",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_compliance_summary_input(input)),
+  )
+}
+
+fn request_get_resources(endpoint: String, input: Types.GetResourcesInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "GetResources",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_resources_input(input)),
+  )
+}
+
+fn request_get_tag_keys(endpoint: String, input: Types.GetTagKeysInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "GetTagKeys",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_tag_keys_input(input)),
+  )
+}
+
+fn request_get_tag_values(endpoint: String, input: Types.GetTagValuesInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "GetTagValues",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_tag_values_input(input)),
+  )
+}
+
+fn request_list_required_tags(endpoint: String, input: Types.ListRequiredTagsInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "ListRequiredTags",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_required_tags_input(input)),
+  )
+}
+
+fn request_start_report_creation(endpoint: String, input: Types.StartReportCreationInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "StartReportCreation",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_start_report_creation_input(input)),
+  )
+}
+
+fn request_tag_resources(endpoint: String, input: Types.TagResourcesInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "TagResources",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_tag_resources_input(input)),
+  )
+}
+
+fn request_untag_resources(endpoint: String, input: Types.UntagResourcesInput) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "ResourceGroupsTaggingAPI_20170126",
+    "UntagResources",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_untag_resources_input(input)),
+  )
+}
+
+pub opaque type ResourceGroupsTaggingApi20170126ClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> ResourceGroupsTaggingApi20170126ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  ResourceGroupsTaggingApi20170126ClientConfig(region:, credentials:)
+}
+
+pub handler ResourceGroupsTaggingApi20170126Client(
+  config: ResourceGroupsTaggingApi20170126ClientConfig,
+): ResourceGroupsTaggingApi20170126 {
+  init(config: ResourceGroupsTaggingApi20170126ClientConfig) { Self(config: config) }
+
+  suspend fn describe_report_creation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeReportCreation", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_report_creation(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeReportCreation", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeReportCreation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeReportCreation", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeReportCreation", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_report_creation_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeReportCreation",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConstraintViolationException") -> {
+          modeled = decode_constraint_violation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeReportCreation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_compliance_summary(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetComplianceSummary", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_compliance_summary(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetComplianceSummary", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetComplianceSummary",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetComplianceSummary", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetComplianceSummary", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_compliance_summary_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetComplianceSummary",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConstraintViolationException") -> {
+          modeled = decode_constraint_violation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetComplianceSummary",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetComplianceSummary",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetComplianceSummary",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetComplianceSummary",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetComplianceSummary",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_resources(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetResources", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_resources(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetResources", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetResources",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetResources", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetResources", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_resources_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetResources",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PaginationTokenExpiredException") -> {
+          modeled = decode_pagination_token_expired_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetResources",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_tag_keys(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTagKeys", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_tag_keys(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTagKeys", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTagKeys",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTagKeys", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTagKeys", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_tag_keys_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTagKeys",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagKeys",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagKeys",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PaginationTokenExpiredException") -> {
+          modeled = decode_pagination_token_expired_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagKeys",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTagKeys",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTagKeys",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_tag_values(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTagValues", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_tag_values(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTagValues", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTagValues",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTagValues", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTagValues", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_tag_values_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTagValues",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PaginationTokenExpiredException") -> {
+          modeled = decode_pagination_token_expired_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTagValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTagValues",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTagValues",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_required_tags(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListRequiredTags", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_required_tags(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListRequiredTags", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListRequiredTags",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListRequiredTags", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListRequiredTags", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_required_tags_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListRequiredTags",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListRequiredTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListRequiredTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PaginationTokenExpiredException") -> {
+          modeled = decode_pagination_token_expired_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListRequiredTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRequiredTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRequiredTags",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_report_creation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartReportCreation", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_report_creation(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartReportCreation", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartReportCreation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "StartReportCreation", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartReportCreation", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.StartReportCreationOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentModificationException") -> {
+          modeled = decode_concurrent_modification_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConstraintViolationException") -> {
+          modeled = decode_constraint_violation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartReportCreation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartReportCreation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resources(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResources", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resources(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResources", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResources",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResources", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResources", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_tag_resources_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "TagResources",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResources",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resources(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResources", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resources(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResources", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResources",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResources", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResources", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_untag_resources_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UntagResources",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterException") -> {
+          modeled = decode_invalid_parameter_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottledException") -> {
+          modeled = decode_throttled_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResources",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

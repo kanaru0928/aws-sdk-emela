@@ -1,0 +1,1134 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect KeyspacesStreams {
+  suspend fn get_records(input: Types.GetRecordsInput) -> Types.GetRecordsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_shard_iterator(input: Types.GetShardIteratorInput) -> Types.GetShardIteratorOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_stream(input: Types.GetStreamInput) -> Types.GetStreamOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_streams(input: Types.ListStreamsInput) -> Types.ListStreamsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://cassandra-streams-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://cassandra-streams.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "cassandra",
+    region,
+    parameters,
+  )
+}
+
+fn encode_get_records_input(value: Types.GetRecordsInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.shard_iterator, |item| ("shardIterator", Dynamic.Text(item.value))),
+        Option.map(value.max_results, |item| ("maxResults", Dynamic.Number(Number.from_int(item)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_shard_iterator_input(value: Types.GetShardIteratorInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.stream_arn, |item| ("streamArn", Dynamic.Text(item.value))),
+        Option.map(value.shard_id, |item| ("shardId", Dynamic.Text(item.value))),
+        Option.map(
+          value.shard_iterator_type,
+          |item| ("shardIteratorType", encode_shard_iterator_type(item)),
+        ),
+        Option.map(value.sequence_number, |item| ("sequenceNumber", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_shard_iterator_type(value: Types.ShardIteratorType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ShardIteratorType.TrimHorizon         -> Dynamic.Text("TRIM_HORIZON")
+    Types.ShardIteratorType.Latest              -> Dynamic.Text("LATEST")
+    Types.ShardIteratorType.AtSequenceNumber    -> Dynamic.Text("AT_SEQUENCE_NUMBER")
+    Types.ShardIteratorType.AfterSequenceNumber -> Dynamic.Text("AFTER_SEQUENCE_NUMBER")
+    Types.ShardIteratorType.Unknown(raw)        -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_stream_input(value: Types.GetStreamInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.stream_arn, |item| ("streamArn", Dynamic.Text(item.value))),
+          Option.map(
+            value.max_results,
+            |item| ("maxResults", Dynamic.Number(Number.from_int(item))),
+          ),
+          Option.map(value.shard_filter, |item| ("shardFilter", encode_shard_filter(item))),
+          Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_shard_filter(value: Types.ShardFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.type_value, |item| ("type", encode_shard_filter_type(item))),
+        Option.map(value.shard_id, |item| ("shardId", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_shard_filter_type(value: Types.ShardFilterType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ShardFilterType.ChildShards  -> Dynamic.Text("CHILD_SHARDS")
+    Types.ShardFilterType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_list_streams_input(value: Types.ListStreamsInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.keyspace_name, |item| ("keyspaceName", Dynamic.Text(item.value))),
+        Option.map(value.table_name, |item| ("tableName", Dynamic.Text(item.value))),
+        Option.map(value.max_results, |item| ("maxResults", Dynamic.Number(Number.from_int(item)))),
+        Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_get_records_output(value: Dynamic.Dynamic) -> Types.GetRecordsOutput fails InvalidWire {
+  {
+    Types.GetRecordsOutput(
+      change_records: Option.map(
+        without_null(wire_key(value, "changeRecords")),
+        |item| List.map(wire_items(item), |x| decode_record(x)),
+      ),
+      next_shard_iterator: Option.map(
+        without_null(wire_key(value, "nextShardIterator")),
+        |item| Types.ShardIterator(value: Dynamic.string(item)),
+      ),
+      iterator_description: Option.map(
+        without_null(wire_key(value, "iteratorDescription")),
+        |item| decode_iterator_description(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_record(value: Dynamic.Dynamic) -> Types.Record fails InvalidWire {
+  {
+    Types.Record(
+      event_version: Option.map(
+        without_null(wire_key(value, "eventVersion")),
+        |item| Dynamic.string(item),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Types.Date(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      origin: Option.map(without_null(wire_key(value, "origin")), |item| decode_origin_type(item)),
+      partition_keys: Option.map(
+        without_null(wire_key(value, "partitionKeys")),
+        |item| Map.map_values(wire_fields(item), |x| decode_keyspaces_cell_value(x)),
+      ),
+      clustering_keys: Option.map(
+        without_null(wire_key(value, "clusteringKeys")),
+        |item| Map.map_values(wire_fields(item), |x| decode_keyspaces_cell_value(x)),
+      ),
+      new_image: Option.map(
+        without_null(wire_key(value, "newImage")),
+        |item| decode_keyspaces_row(item),
+      ),
+      old_image: Option.map(
+        without_null(wire_key(value, "oldImage")),
+        |item| decode_keyspaces_row(item),
+      ),
+      sequence_number: Option.map(
+        without_null(wire_key(value, "sequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_origin_type(value: Dynamic.Dynamic) -> Types.OriginType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "USER"        -> Types.OriginType.User
+      "REPLICATION" -> Types.OriginType.Replication
+      "TTL"         -> Types.OriginType.Ttl
+      raw           -> Types.OriginType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_keyspaces_cell_value(value: Dynamic.Dynamic) -> Types.KeyspacesCellValue
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("asciiT", item) -> Types.KeyspacesCellValue.AsciiT(Dynamic.string(item))
+      ("bigintT", item) -> Types.KeyspacesCellValue.BigintT(Dynamic.string(item))
+      ("blobT", item) -> Types.KeyspacesCellValue.BlobT(
+        Option.or_fail(Bytes.from_base64(Dynamic.string(item)), InvalidWire),
+      )
+      ("boolT", item) -> Types.KeyspacesCellValue.BoolT(Dynamic.bool(item))
+      ("counterT", item) -> Types.KeyspacesCellValue.CounterT(Dynamic.string(item))
+      ("dateT", item) -> Types.KeyspacesCellValue.DateT(Dynamic.string(item))
+      ("decimalT", item) -> Types.KeyspacesCellValue.DecimalT(Dynamic.string(item))
+      ("doubleT", item) -> Types.KeyspacesCellValue.DoubleT(Dynamic.string(item))
+      ("durationT", item) -> Types.KeyspacesCellValue.DurationT(Dynamic.string(item))
+      ("floatT", item) -> Types.KeyspacesCellValue.FloatT(Dynamic.string(item))
+      ("inetT", item) -> Types.KeyspacesCellValue.InetT(Dynamic.string(item))
+      ("intT", item) -> Types.KeyspacesCellValue.IntT(Dynamic.string(item))
+      ("listT", item) -> Types.KeyspacesCellValue.ListT(
+        List.map(wire_items(item), |x| decode_keyspaces_cell(x)),
+      )
+      ("mapT", item) -> Types.KeyspacesCellValue.MapT(
+        List.map(wire_items(item), |x| decode_keyspaces_cell_map_definition(x)),
+      )
+      ("setT", item) -> Types.KeyspacesCellValue.SetT(
+        List.map(wire_items(item), |x| decode_keyspaces_cell(x)),
+      )
+      ("smallintT", item) -> Types.KeyspacesCellValue.SmallintT(Dynamic.string(item))
+      ("textT", item) -> Types.KeyspacesCellValue.TextT(Dynamic.string(item))
+      ("timeT", item) -> Types.KeyspacesCellValue.TimeT(Dynamic.string(item))
+      ("timestampT", item) -> Types.KeyspacesCellValue.TimestampT(Dynamic.string(item))
+      ("timeuuidT", item) -> Types.KeyspacesCellValue.TimeuuidT(Dynamic.string(item))
+      ("tinyintT", item) -> Types.KeyspacesCellValue.TinyintT(Dynamic.string(item))
+      ("tupleT", item) -> Types.KeyspacesCellValue.TupleT(
+        List.map(wire_items(item), |x| decode_keyspaces_cell(x)),
+      )
+      ("uuidT", item) -> Types.KeyspacesCellValue.UuidT(Dynamic.string(item))
+      ("varcharT", item) -> Types.KeyspacesCellValue.VarcharT(Dynamic.string(item))
+      ("varintT", item) -> Types.KeyspacesCellValue.VarintT(Dynamic.string(item))
+      ("udtT", item) -> Types.KeyspacesCellValue.UdtT(
+        Map.map_values(wire_fields(item), |x| decode_keyspaces_cell(x)),
+      )
+      (tag, item)    -> Types.KeyspacesCellValue.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_keyspaces_cell(value: Dynamic.Dynamic) -> Types.KeyspacesCell fails InvalidWire {
+  {
+    Types.KeyspacesCell(
+      value: Option.map(
+        without_null(wire_key(value, "value")),
+        |item| decode_keyspaces_cell_value(item),
+      ),
+      metadata: Option.map(
+        without_null(wire_key(value, "metadata")),
+        |item| decode_keyspaces_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_keyspaces_metadata(value: Dynamic.Dynamic) -> Types.KeyspacesMetadata fails InvalidWire {
+  {
+    Types.KeyspacesMetadata(
+      expiration_time: Option.map(
+        without_null(wire_key(value, "expirationTime")),
+        |item| Dynamic.string(item),
+      ),
+      write_time: Option.map(
+        without_null(wire_key(value, "writeTime")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_keyspaces_cell_map_definition(value: Dynamic.Dynamic) -> Types.KeyspacesCellMapDefinition
+  fails InvalidWire {
+  {
+    Types.KeyspacesCellMapDefinition(
+      key: Option.map(
+        without_null(wire_key(value, "key")),
+        |item| decode_keyspaces_cell_value(item),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "value")),
+        |item| decode_keyspaces_cell_value(item),
+      ),
+      metadata: Option.map(
+        without_null(wire_key(value, "metadata")),
+        |item| decode_keyspaces_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_keyspaces_row(value: Dynamic.Dynamic) -> Types.KeyspacesRow fails InvalidWire {
+  {
+    Types.KeyspacesRow(
+      value_cells: Option.map(
+        without_null(wire_key(value, "valueCells")),
+        |item| Map.map_values(wire_fields(item), |x| decode_keyspaces_cell(x)),
+      ),
+      static_cells: Option.map(
+        without_null(wire_key(value, "staticCells")),
+        |item| Map.map_values(wire_fields(item), |x| decode_keyspaces_cell(x)),
+      ),
+      row_metadata: Option.map(
+        without_null(wire_key(value, "rowMetadata")),
+        |item| decode_keyspaces_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_iterator_description(value: Dynamic.Dynamic) -> Types.IteratorDescription
+  fails InvalidWire {
+  {
+    Types.IteratorDescription(
+      iterator_position: Option.map(
+        without_null(wire_key(value, "iteratorPosition")),
+        |item| decode_iterator_position(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_iterator_position(value: Dynamic.Dynamic) -> Types.IteratorPosition fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AT_TIP"     -> Types.IteratorPosition.AtTip
+      "BEHIND_TIP" -> Types.IteratorPosition.BehindTip
+      raw          -> Types.IteratorPosition.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+      error_code: Option.map(
+        without_null(wire_key(value, "errorCode")),
+        |item| decode_validation_exception_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_type(value: Dynamic.Dynamic) -> Types.ValidationExceptionType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "InvalidFormat"     -> Types.ValidationExceptionType.InvalidFormat
+      "TrimmedDataAccess" -> Types.ValidationExceptionType.TrimmedDataAccess
+      "ExpiredIterator"   -> Types.ValidationExceptionType.ExpiredIterator
+      "ExpiredNextToken"  -> Types.ValidationExceptionType.ExpiredNextToken
+      raw                 -> Types.ValidationExceptionType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_shard_iterator_output(value: Dynamic.Dynamic) -> Types.GetShardIteratorOutput
+  fails InvalidWire {
+  {
+    Types.GetShardIteratorOutput(
+      shard_iterator: Option.map(
+        without_null(wire_key(value, "shardIterator")),
+        |item| Types.ShardIterator(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_stream_output(value: Dynamic.Dynamic) -> Types.GetStreamOutput fails InvalidWire {
+  {
+    Types.GetStreamOutput(
+      stream_arn: Types.StreamArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "streamArn")), InvalidWire),
+        ),
+      ),
+      stream_label: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "streamLabel")), InvalidWire),
+      ),
+      stream_status: decode_stream_status(
+        Option.or_fail(without_null(wire_key(value, "streamStatus")), InvalidWire),
+      ),
+      stream_view_type: decode_stream_view_type(
+        Option.or_fail(without_null(wire_key(value, "streamViewType")), InvalidWire),
+      ),
+      creation_request_date_time: Types.Date(
+        value: Scalar.parse_timestamp(
+          epoch_text(
+            Option.or_fail(without_null(wire_key(value, "creationRequestDateTime")), InvalidWire),
+          ),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      keyspace_name: Types.KeyspaceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "keyspaceName")), InvalidWire),
+        ),
+      ),
+      table_name: Types.TableName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "tableName")), InvalidWire),
+        ),
+      ),
+      shards: Option.map(
+        without_null(wire_key(value, "shards")),
+        |item| List.map(wire_items(item), |x| decode_shard(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.ShardIdToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_status(value: Dynamic.Dynamic) -> Types.StreamStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ENABLING"  -> Types.StreamStatus.Enabling
+      "ENABLED"   -> Types.StreamStatus.Enabled
+      "DISABLING" -> Types.StreamStatus.Disabling
+      "DISABLED"  -> Types.StreamStatus.Disabled
+      raw         -> Types.StreamStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_view_type(value: Dynamic.Dynamic) -> Types.StreamViewType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NEW_IMAGE"          -> Types.StreamViewType.NewImage
+      "OLD_IMAGE"          -> Types.StreamViewType.OldImage
+      "NEW_AND_OLD_IMAGES" -> Types.StreamViewType.NewAndOldImages
+      "KEYS_ONLY"          -> Types.StreamViewType.KeysOnly
+      raw                  -> Types.StreamViewType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_shard(value: Dynamic.Dynamic) -> Types.Shard fails InvalidWire {
+  {
+    Types.Shard(
+      shard_id: Option.map(
+        without_null(wire_key(value, "shardId")),
+        |item| Types.ShardId(value: Dynamic.string(item)),
+      ),
+      sequence_number_range: Option.map(
+        without_null(wire_key(value, "sequenceNumberRange")),
+        |item| decode_sequence_number_range(item),
+      ),
+      parent_shard_ids: Option.map(
+        without_null(wire_key(value, "parentShardIds")),
+        |item| List.map(wire_items(item), |x| Types.ShardId(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sequence_number_range(value: Dynamic.Dynamic) -> Types.SequenceNumberRange
+  fails InvalidWire {
+  {
+    Types.SequenceNumberRange(
+      starting_sequence_number: Option.map(
+        without_null(wire_key(value, "startingSequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+      ending_sequence_number: Option.map(
+        without_null(wire_key(value, "endingSequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_streams_output(value: Dynamic.Dynamic) -> Types.ListStreamsOutput fails InvalidWire {
+  {
+    Types.ListStreamsOutput(
+      streams: Option.map(
+        without_null(wire_key(value, "streams")),
+        |item| List.map(wire_items(item), |x| decode_stream(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.StreamArnToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream(value: Dynamic.Dynamic) -> Types.Stream fails InvalidWire {
+  {
+    Types.Stream(
+      stream_arn: Types.StreamArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "streamArn")), InvalidWire),
+        ),
+      ),
+      keyspace_name: Types.KeyspaceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "keyspaceName")), InvalidWire),
+        ),
+      ),
+      table_name: Types.TableName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "tableName")), InvalidWire),
+        ),
+      ),
+      stream_label: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "streamLabel")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_records(endpoint: String, input: Types.GetRecordsInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "KeyspacesStreams", "GetRecords", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_records_input(input)),
+  )
+}
+
+fn request_get_shard_iterator(endpoint: String, input: Types.GetShardIteratorInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "KeyspacesStreams", "GetShardIterator", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_shard_iterator_input(input)),
+  )
+}
+
+fn request_get_stream(endpoint: String, input: Types.GetStreamInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "KeyspacesStreams", "GetStream", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_stream_input(input)),
+  )
+}
+
+fn request_list_streams(endpoint: String, input: Types.ListStreamsInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "KeyspacesStreams", "ListStreams", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_streams_input(input)),
+  )
+}
+
+pub opaque type KeyspacesStreamsClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> KeyspacesStreamsClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  KeyspacesStreamsClientConfig(region:, credentials:)
+}
+
+pub handler KeyspacesStreamsClient(config: KeyspacesStreamsClientConfig): KeyspacesStreams {
+  init(config: KeyspacesStreamsClientConfig) { Self(config: config) }
+
+  suspend fn get_records(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_records(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_records_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_shard_iterator(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_shard_iterator(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_shard_iterator_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_stream(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetStream", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_stream(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetStream", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetStream",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetStream", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetStream", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_stream_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetStream",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetStream",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_streams(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_streams(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_streams_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

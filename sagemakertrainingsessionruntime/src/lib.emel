@@ -1,0 +1,1746 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect LegoRouterService {
+  suspend fn execute_sampling_operation(
+    input: Types.ExecuteSamplingOperationInput,
+  ) -> Types.ExecuteSamplingOperationOutput
+    fails Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn execute_training_operation(
+    input: Types.ExecuteTrainingOperationInput,
+  ) -> Types.ExecuteTrainingOperationOutput
+    fails Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_sampling_operation_result(
+    input: Types.GetSamplingOperationResultInput,
+  ) -> Types.GetSamplingOperationResultOutput
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_training_operation_result(
+    input: Types.GetTrainingOperationResultInput,
+  ) -> Types.GetTrainingOperationResultOutput
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn sample_training_session(
+    input: Types.SampleTrainingSessionInput,
+  ) -> Types.SampleTrainingSessionOutput
+    fails Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn sample_training_session_with_response_stream(
+    input: Types.SampleTrainingSessionWithResponseStreamInput,
+  ) -> Types.SampleTrainingSessionWithResponseStreamOutput
+    fails Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://training-session-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://training-session-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://training-session-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://training-session-runtime.sagemaker-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://training-session-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "sagemaker",
+    region,
+    parameters,
+  )
+}
+
+fn encode_sample_operation_config(value: Types.SampleOperationConfig) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    value match {
+      Types.SampleOperationConfig.Sample(item) -> Dynamic.object(
+        [("sample", encode_sample_config(item))],
+      )
+      Types.SampleOperationConfig.ComputeLogprobs(item) -> Dynamic.object(
+        [("computeLogprobs", encode_compute_logprobs_config(item))],
+      )
+      Types.SampleOperationConfig.LoadWeightsForSampling(item) -> Dynamic.object(
+        [("loadWeightsForSampling", encode_load_weights_for_sampling_config(item))],
+      )
+      Types.SampleOperationConfig.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_sample_config(value: Types.SampleConfig) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("prompt", encode_model_input(value.prompt))),
+          Some(("numSamples", Dynamic.Number(Number.from_int(value.num_samples)))),
+          Some(("samplingParams", encode_sampling_params(value.sampling_params))),
+          Some(("includePromptLogprobs", Dynamic.Bool(value.include_prompt_logprobs))),
+          Some(("topkPromptLogprobs", Dynamic.Number(Number.from_int(value.topk_prompt_logprobs)))),
+          Option.map(value.model_package_arn, |item| ("modelPackageArn", Dynamic.Text(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_model_input(value: Types.ModelInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Some(("chunks", Dynamic.Items(List.map(value.chunks, |x| encode_encoded_text_chunk(x)))))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_encoded_text_chunk(value: Types.EncodedTextChunk) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(
+          ("tokens", Dynamic.Items(List.map(value.tokens, |x| Dynamic.Number(Number.from_int(x))))),
+        ),
+        Some(("type", encode_encoded_text_chunk_type(value.type_value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_encoded_text_chunk_type(value: Types.EncodedTextChunkType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.EncodedTextChunkType.EncodedText  -> Dynamic.Text("encoded_text")
+    Types.EncodedTextChunkType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_sampling_params(value: Types.SamplingParams) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("maxTokens", Dynamic.Number(Number.from_int(value.max_tokens)))),
+        Some(("temperature", Scalar.encode_float(value.temperature))),
+        Some(("topK", Dynamic.Number(Number.from_int(value.top_k)))),
+        Some(("topP", Scalar.encode_float(value.top_p))),
+        Option.map(value.seed, |item| ("seed", Dynamic.Number(Number.from_int(item)))),
+        Option.map(value.stop, |item| ("stop", Dynamic.Items(List.map(item, |x| Dynamic.Text(x))))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_compute_logprobs_config(value: Types.ComputeLogprobsConfig) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("prompt", encode_model_input(value.prompt))),
+          Option.map(value.model_package_arn, |item| ("modelPackageArn", Dynamic.Text(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_load_weights_for_sampling_config(
+  value: Types.LoadWeightsForSamplingConfig,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("modelPackageArn", Dynamic.Text(value.model_package_arn)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_operation_config(value: Types.OperationConfig) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.OperationConfig.Forward(item) -> Dynamic.object(
+        [("forward", encode_forward_config(item))],
+      )
+      Types.OperationConfig.ForwardBackward(item) -> Dynamic.object(
+        [("forwardBackward", encode_forward_backward_config(item))],
+      )
+      Types.OperationConfig.OptimizerStep(item) -> Dynamic.object(
+        [("optimizerStep", encode_optimizer_step_config(item))],
+      )
+      Types.OperationConfig.SaveWeights(item) -> Dynamic.object(
+        [("saveWeights", encode_save_weights_config(item))],
+      )
+      Types.OperationConfig.SaveState(item) -> Dynamic.object(
+        [("saveState", encode_save_state_config(item))],
+      )
+      Types.OperationConfig.LoadState(item) -> Dynamic.object(
+        [("loadState", encode_load_state_config(item))],
+      )
+      Types.OperationConfig.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_forward_config(value: Types.ForwardConfig) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("lossFnName", encode_loss_fn_name(value.loss_fn_name))),
+          Some(("datumList", Dynamic.Items(List.map(value.datum_list, |x| encode_datum(x))))),
+          Option.map(value.loss_fn_config, |item| ("lossFnConfig", item)),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_loss_fn_name(value: Types.LossFnName) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.LossFnName.CrossEntropy       -> Dynamic.Text("cross_entropy")
+    Types.LossFnName.ImportanceSampling -> Dynamic.Text("importance_sampling")
+    Types.LossFnName.Ppo                -> Dynamic.Text("ppo")
+    Types.LossFnName.Cispo              -> Dynamic.Text("cispo")
+    Types.LossFnName.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_datum(value: Types.Datum) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("modelInput", encode_model_input(value.model_input))),
+          Option.map(
+            value.loss_fn_inputs,
+            |item| (
+              "lossFnInputs",
+              Dynamic.Fields(Map.map_values(item, |x| encode_tensor_data(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tensor_data(value: Types.TensorData) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("data", value.data)),
+        Some(("dtype", Dynamic.Text(value.dtype))),
+        Option.map(
+          value.shape,
+          |item| ("shape", Dynamic.Items(List.map(item, |x| Dynamic.Number(Number.from_int(x))))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_forward_backward_config(value: Types.ForwardBackwardConfig) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("lossFnName", encode_loss_fn_name(value.loss_fn_name))),
+          Some(("datumList", Dynamic.Items(List.map(value.datum_list, |x| encode_datum(x))))),
+          Option.map(value.loss_fn_config, |item| ("lossFnConfig", item)),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_optimizer_step_config(value: Types.OptimizerStepConfig) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Some(("adamParamsConfig", encode_adam_params_config(value.adam_params_config)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_adam_params_config(value: Types.AdamParamsConfig) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("learningRate", Scalar.encode_float(value.learning_rate))),
+        Some(("beta1", Scalar.encode_float(value.beta1))),
+        Some(("beta2", Scalar.encode_float(value.beta2))),
+        Some(("eps", Scalar.encode_float(value.eps))),
+        Some(("weightDecay", Scalar.encode_float(value.weight_decay))),
+        Some(("gradClipNorm", Scalar.encode_float(value.grad_clip_norm))),
+        Option.map(value.lora_plus_lr_ratio, |item| ("loraPlusLrRatio", Scalar.encode_float(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_save_weights_config(value: Types.SaveWeightsConfig) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.merge_weights, |item| ("mergeWeights", Dynamic.Bool(item))),
+        Option.map(value.description, |item| ("description", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_save_state_config(value: Types.SaveStateConfig) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.description, |item| ("description", Dynamic.Text(item)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_load_state_config(value: Types.LoadStateConfig) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("modelPackageArn", Dynamic.Text(value.model_package_arn))),
+        Some(("loadOptimizer", Dynamic.Bool(value.load_optimizer))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_execute_sampling_operation_output(
+  value: Dynamic.Dynamic,
+) -> Types.ExecuteSamplingOperationOutput fails InvalidWire {
+  {
+    Types.ExecuteSamplingOperationOutput(
+      operation_id: Types.OperationId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "operationId")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execute_training_operation_output(
+  value: Dynamic.Dynamic,
+) -> Types.ExecuteTrainingOperationOutput fails InvalidWire {
+  {
+    Types.ExecuteTrainingOperationOutput(
+      operation_id: Types.OperationId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "operationId")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_sampling_operation_result_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetSamplingOperationResultOutput fails InvalidWire {
+  {
+    Types.GetSamplingOperationResultOutput(
+      status: decode_request_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      operation_result: Option.map(
+        without_null(wire_key(value, "operationResult")),
+        |item| decode_sample_operation_result(item),
+      ),
+      error_details: Option.map(
+        without_null(wire_key(value, "errorDetails")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_request_status(value: Dynamic.Dynamic) -> Types.RequestStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Pending"    -> Types.RequestStatus.Pending
+      "InProgress" -> Types.RequestStatus.InProgress
+      "Completed"  -> Types.RequestStatus.Completed
+      "Failed"     -> Types.RequestStatus.Failed
+      "Skipped"    -> Types.RequestStatus.Skipped
+      raw          -> Types.RequestStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sample_operation_result(value: Dynamic.Dynamic) -> Types.SampleOperationResult
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("sample", item) -> Types.SampleOperationResult.Sample(decode_sample_response(item))
+      ("computeLogprobs", item) -> Types.SampleOperationResult.ComputeLogprobs(
+        decode_compute_logprobs_result(item),
+      )
+      ("loadWeightsForSampling", item) -> Types.SampleOperationResult.LoadWeightsForSampling(
+        decode_load_weights_for_sampling_result(item),
+      )
+      (tag, item)      -> Types.SampleOperationResult.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sample_response(value: Dynamic.Dynamic) -> Types.SampleResponse fails InvalidWire {
+  {
+    Types.SampleResponse(
+      sequences: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "sequences")), InvalidWire)),
+        |x| decode_sampled_sequence(x),
+      ),
+      prompt_logprobs: Option.map(
+        without_null(wire_key(value, "promptLogprobs")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      topk_prompt_logprobs: Option.map(
+        without_null(wire_key(value, "topkPromptLogprobs")),
+        |item| List.map(wire_items(item), |x| List.map(wire_items(x), |x| decode_token_logprob(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sampled_sequence(value: Dynamic.Dynamic) -> Types.SampledSequence fails InvalidWire {
+  {
+    Types.SampledSequence(
+      stop_reason: decode_stop_reason(
+        Option.or_fail(without_null(wire_key(value, "stopReason")), InvalidWire),
+      ),
+      tokens: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "tokens")), InvalidWire)),
+        |x| Dynamic.int(x),
+      ),
+      logprobs: Option.map(
+        without_null(wire_key(value, "logprobs")),
+        |item| List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      ),
+      token_usage: Option.map(
+        without_null(wire_key(value, "tokenUsage")),
+        |item| decode_sample_token_usage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stop_reason(value: Dynamic.Dynamic) -> Types.StopReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "stop"   -> Types.StopReason.Stop
+      "length" -> Types.StopReason.Length
+      raw      -> Types.StopReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sample_token_usage(value: Dynamic.Dynamic) -> Types.SampleTokenUsage fails InvalidWire {
+  {
+    Types.SampleTokenUsage(
+      prefill: Dynamic.int(Option.or_fail(without_null(wire_key(value, "prefill")), InvalidWire)),
+      decode: Dynamic.int(Option.or_fail(without_null(wire_key(value, "decode")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_token_logprob(value: Dynamic.Dynamic) -> Types.TokenLogprob fails InvalidWire {
+  {
+    Types.TokenLogprob(
+      token_id: Dynamic.int(Option.or_fail(without_null(wire_key(value, "tokenId")), InvalidWire)),
+      logprob: Scalar.decode_float(
+        Option.or_fail(without_null(wire_key(value, "logprob")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_compute_logprobs_result(value: Dynamic.Dynamic) -> Types.ComputeLogprobsResult
+  fails InvalidWire {
+  {
+    Types.ComputeLogprobsResult(
+      logprobs: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "logprobs")), InvalidWire)),
+        |x| Scalar.decode_float(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_load_weights_for_sampling_result(
+  value: Dynamic.Dynamic,
+) -> Types.LoadWeightsForSamplingResult fails InvalidWire {
+  Types.LoadWeightsForSamplingResult()
+}
+
+fn decode_get_training_operation_result_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetTrainingOperationResultOutput fails InvalidWire {
+  {
+    Types.GetTrainingOperationResultOutput(
+      status: decode_request_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      operation_result: Option.map(
+        without_null(wire_key(value, "operationResult")),
+        |item| decode_operation_result(item),
+      ),
+      error_details: Option.map(
+        without_null(wire_key(value, "errorDetails")),
+        |item| Dynamic.string(item),
+      ),
+      token_usage: Option.map(
+        without_null(wire_key(value, "tokenUsage")),
+        |item| decode_training_token_usage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_operation_result(value: Dynamic.Dynamic) -> Types.OperationResult fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("forward", item)     -> Types.OperationResult.Forward(decode_forward_result(item))
+      ("forwardBackward", item) -> Types.OperationResult.ForwardBackward(
+        decode_forward_backward_result(item),
+      )
+      ("optimizerStep", item) -> Types.OperationResult.OptimizerStep(
+        decode_optimizer_step_result(item),
+      )
+      ("saveWeights", item) -> Types.OperationResult.SaveWeights(decode_save_weights_result(item))
+      ("saveState", item)   -> Types.OperationResult.SaveState(decode_save_state_result(item))
+      ("loadState", item)   -> Types.OperationResult.LoadState(decode_load_state_result(item))
+      (tag, item)           -> Types.OperationResult.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_forward_result(value: Dynamic.Dynamic) -> Types.ForwardResult fails InvalidWire {
+  {
+    Types.ForwardResult(
+      loss_fn_output_type: Option.map(
+        without_null(wire_key(value, "lossFnOutputType")),
+        |item| Dynamic.string(item),
+      ),
+      loss_fn_outputs: Option.map(
+        without_null(wire_key(value, "lossFnOutputs")),
+        |item| List.map(
+          wire_items(item),
+          |x| Map.map_values(wire_fields(x), |x| decode_tensor_data(x)),
+        ),
+      ),
+      metrics: Option.map(
+        without_null(wire_key(value, "metrics")),
+        |item| Map.map_values(wire_fields(item), |x| Scalar.decode_float(x)),
+      ),
+      token_usage: Option.map(
+        without_null(wire_key(value, "tokenUsage")),
+        |item| decode_training_token_usage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tensor_data(value: Dynamic.Dynamic) -> Types.TensorData fails InvalidWire {
+  {
+    Types.TensorData(
+      data: Option.or_fail(wire_key(value, "data"), InvalidWire),
+      dtype: Dynamic.string(Option.or_fail(without_null(wire_key(value, "dtype")), InvalidWire)),
+      shape: Option.map(
+        without_null(wire_key(value, "shape")),
+        |item| List.map(wire_items(item), |x| Dynamic.int(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_training_token_usage(value: Dynamic.Dynamic) -> Types.TrainingTokenUsage
+  fails InvalidWire {
+  {
+    Types.TrainingTokenUsage(
+      training_tokens: Option.map(
+        without_null(wire_key(value, "trainingTokens")),
+        |item| Dynamic.int(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_forward_backward_result(value: Dynamic.Dynamic) -> Types.ForwardBackwardResult
+  fails InvalidWire {
+  {
+    Types.ForwardBackwardResult(
+      loss_fn_output_type: Option.map(
+        without_null(wire_key(value, "lossFnOutputType")),
+        |item| Dynamic.string(item),
+      ),
+      loss_fn_outputs: Option.map(
+        without_null(wire_key(value, "lossFnOutputs")),
+        |item| List.map(
+          wire_items(item),
+          |x| Map.map_values(wire_fields(x), |x| decode_tensor_data(x)),
+        ),
+      ),
+      metrics: Option.map(
+        without_null(wire_key(value, "metrics")),
+        |item| Map.map_values(wire_fields(item), |x| Scalar.decode_float(x)),
+      ),
+      token_usage: Option.map(
+        without_null(wire_key(value, "tokenUsage")),
+        |item| decode_training_token_usage(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_optimizer_step_result(value: Dynamic.Dynamic) -> Types.OptimizerStepResult
+  fails InvalidWire {
+  {
+    Types.OptimizerStepResult(
+      metrics: Option.map(
+        without_null(wire_key(value, "metrics")),
+        |item| Map.map_values(wire_fields(item), |x| Scalar.decode_float(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_save_weights_result(value: Dynamic.Dynamic) -> Types.SaveWeightsResult fails InvalidWire {
+  {
+    Types.SaveWeightsResult(
+      model_package_arn: Option.map(
+        without_null(wire_key(value, "modelPackageArn")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_save_state_result(value: Dynamic.Dynamic) -> Types.SaveStateResult fails InvalidWire {
+  {
+    Types.SaveStateResult(
+      model_package_arn: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "modelPackageArn")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_load_state_result(value: Dynamic.Dynamic) -> Types.LoadStateResult fails InvalidWire {
+  Types.LoadStateResult()
+}
+
+fn request_execute_sampling_operation(
+  endpoint: String,
+  input: Types.ExecuteSamplingOperationInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v1/training-sessions/#{label0}/sampling-operations",
+    "",
+    [],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.operation_config,
+              |item| ("operationConfig", encode_sample_operation_config(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_execute_training_operation(
+  endpoint: String,
+  input: Types.ExecuteTrainingOperationInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/training-sessions/#{label0}/operations", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.operation_config,
+              |item| ("operationConfig", encode_operation_config(item)),
+            ),
+            Option.map(
+              input.sequence_number,
+              |item| ("sequenceNumber", Dynamic.Number(Number.from_int(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_sampling_operation_result(
+  endpoint: String,
+  input: Types.GetSamplingOperationResultInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.operation_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v1/training-sessions/#{label1}/sampling-operations/#{label0}",
+    "",
+    [],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_training_operation_result(
+  endpoint: String,
+  input: Types.GetTrainingOperationResultInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.operation_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v1/training-sessions/#{label1}/operations/#{label0}",
+    "",
+    [],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_sample_training_session(endpoint: String, input: Types.SampleTrainingSessionInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/training-sessions/#{label0}/sample", "", [], Map.empty())
+  (body, media) = Option.or(
+    Option.map(
+      Option.map(input.body, |item| Dynamic.Binary(item.value)),
+      |v| (Dynamic.bytes(v), Some("application/octet-stream")),
+    ),
+    (Bytes.empty(), None),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.accept, |item| Dynamic.Text(item)),
+            |v| ("Accept", wire_header(v)),
+          ),
+          Option.map(
+            Option.map(input.content_type, |item| Dynamic.Text(item)),
+            |v| ("Content-Type", wire_header(v)),
+          ),
+          Option.map(
+            Option.map(input.model_package_arn, |item| Dynamic.Text(item)),
+            |v| ("X-Amzn-SageMaker-Model-Package", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_sample_training_session_with_response_stream(
+  endpoint: String,
+  input: Types.SampleTrainingSessionWithResponseStreamInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.training_session_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/training-sessions/#{label0}/sample-with-response-stream",
+    "",
+    [],
+    Map.empty(),
+  )
+  (body, media) = Option.or(
+    Option.map(
+      Option.map(input.body, |item| Dynamic.Binary(item.value)),
+      |v| (Dynamic.bytes(v), Some("application/octet-stream")),
+    ),
+    (Bytes.empty(), None),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.accept, |item| Dynamic.Text(item)),
+            |v| ("Accept", wire_header(v)),
+          ),
+          Option.map(
+            Option.map(input.content_type, |item| Dynamic.Text(item)),
+            |v| ("Content-Type", wire_header(v)),
+          ),
+          Option.map(
+            Option.map(input.model_package_arn, |item| Dynamic.Text(item)),
+            |v| ("X-Amzn-SageMaker-Model-Package", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+pub opaque type LegoRouterServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> LegoRouterServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  LegoRouterServiceClientConfig(region:, credentials:)
+}
+
+pub handler LegoRouterServiceClient(config: LegoRouterServiceClientConfig): LegoRouterService {
+  init(config: LegoRouterServiceClientConfig) { Self(config: config) }
+
+  suspend fn execute_sampling_operation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ExecuteSamplingOperation", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_execute_sampling_operation(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ExecuteSamplingOperation", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ExecuteSamplingOperation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ExecuteSamplingOperation", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ExecuteSamplingOperation",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_execute_sampling_operation_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ExecuteSamplingOperation",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteSamplingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteSamplingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteSamplingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteSamplingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteSamplingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ExecuteSamplingOperation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn execute_training_operation(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ExecuteTrainingOperation", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_execute_training_operation(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ExecuteTrainingOperation", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ExecuteTrainingOperation",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ExecuteTrainingOperation", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ExecuteTrainingOperation",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_execute_training_operation_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ExecuteTrainingOperation",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteTrainingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteTrainingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteTrainingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteTrainingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteTrainingOperation",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ExecuteTrainingOperation",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_sampling_operation_result(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_sampling_operation_result(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetSamplingOperationResult",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_sampling_operation_result_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSamplingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetSamplingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSamplingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSamplingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSamplingOperationResult",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_training_operation_result(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_training_operation_result(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetTrainingOperationResult",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_training_operation_result_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTrainingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTrainingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTrainingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTrainingOperationResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTrainingOperationResult",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn sample_training_session(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SampleTrainingSession", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_sample_training_session(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SampleTrainingSession", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SampleTrainingSession",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "SampleTrainingSession", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SampleTrainingSession", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.SampleTrainingSessionOutput(
+        body: Types.InferenceBody(
+          value: Dynamic.bytes(
+            Option.or_fail(without_null(Some(Dynamic.Binary(response.body))), InvalidWire),
+          ),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "SampleTrainingSession",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSession",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSession",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSession",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSession",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSession",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SampleTrainingSession",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn sample_training_session_with_response_stream(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_sample_training_session_with_response_stream(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "SampleTrainingSessionWithResponseStream",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.SampleTrainingSessionWithResponseStreamOutput(
+        body: Types.SampleResponseStream(
+          value: Dynamic.bytes(
+            Option.or_fail(without_null(Some(Dynamic.Binary(response.body))), InvalidWire),
+          ),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSessionWithResponseStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSessionWithResponseStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSessionWithResponseStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSessionWithResponseStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SampleTrainingSessionWithResponseStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SampleTrainingSessionWithResponseStream",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,751 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect SimpleDBv2 {
+  suspend fn get_export(input: Types.GetExportRequest) -> Types.GetExportResponse
+    fails Types.InvalidParameterValueException | Types.NoSuchExportException | ClientError
+  suspend fn list_exports(input: Types.ListExportsRequest) -> Types.ListExportsResponse
+    fails Types.InvalidNextTokenException | Types.InvalidParameterValueException | Types.NoSuchDomainException | ClientError
+  suspend fn start_domain_export(
+    input: Types.StartDomainExportRequest,
+  ) -> Types.StartDomainExportResponse
+    fails Types.ConflictException | Types.InvalidParameterCombinationException | Types.InvalidParameterValueException | Types.NoSuchDomainException | Types.NumberExportsLimitExceeded | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-east-1\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://sdb.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://sdb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://sdb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://sdb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://sdb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "sdb",
+    region,
+    parameters,
+  )
+}
+
+fn encode_s3sse_algorithm(value: Types.S3sseAlgorithm) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.S3sseAlgorithm.Aes256       -> Dynamic.Text("AES256")
+    Types.S3sseAlgorithm.Kms          -> Dynamic.Text("KMS")
+    Types.S3sseAlgorithm.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_get_export_response(value: Dynamic.Dynamic) -> Types.GetExportResponse fails InvalidWire {
+  {
+    Types.GetExportResponse(
+      export_arn: Types.ExportArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "exportArn")), InvalidWire),
+        ),
+      ),
+      client_token: Types.IdempotencyToken(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "clientToken")), InvalidWire),
+        ),
+      ),
+      export_status: decode_export_status(
+        Option.or_fail(without_null(wire_key(value, "exportStatus")), InvalidWire),
+      ),
+      domain_name: Types.DomainName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "domainName")), InvalidWire),
+        ),
+      ),
+      requested_at: Types.RequestedAt(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "requestedAt")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      s3bucket: Types.S3bucketName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "s3Bucket")), InvalidWire),
+        ),
+      ),
+      s3key_prefix: Option.map(
+        without_null(wire_key(value, "s3KeyPrefix")),
+        |item| Types.S3keyPrefix(value: Dynamic.string(item)),
+      ),
+      s3sse_algorithm: Option.map(
+        without_null(wire_key(value, "s3SseAlgorithm")),
+        |item| decode_s3sse_algorithm(item),
+      ),
+      s3sse_kms_key_id: Option.map(
+        without_null(wire_key(value, "s3SseKmsKeyId")),
+        |item| Types.S3sseKmsKeyId(value: Dynamic.string(item)),
+      ),
+      s3bucket_owner: Option.map(
+        without_null(wire_key(value, "s3BucketOwner")),
+        |item| Types.AwsAccountId(value: Dynamic.string(item)),
+      ),
+      failure_code: Option.map(
+        without_null(wire_key(value, "failureCode")),
+        |item| Types.FailureCode(value: Dynamic.string(item)),
+      ),
+      failure_message: Option.map(
+        without_null(wire_key(value, "failureMessage")),
+        |item| Types.FailureMessage(value: Dynamic.string(item)),
+      ),
+      export_manifest: Option.map(
+        without_null(wire_key(value, "exportManifest")),
+        |item| Types.ExportManifestSummary(value: Dynamic.string(item)),
+      ),
+      items_count: Option.map(
+        without_null(wire_key(value, "itemsCount")),
+        |item| Types.ItemsCount(value: Dynamic.int64(item)),
+      ),
+      export_data_cutoff_time: Option.map(
+        without_null(wire_key(value, "exportDataCutoffTime")),
+        |item| Types.ExportDataCutoffTime(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export_status(value: Dynamic.Dynamic) -> Types.ExportStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PENDING"     -> Types.ExportStatus.Pending
+      "IN_PROGRESS" -> Types.ExportStatus.InProgress
+      "SUCCEEDED"   -> Types.ExportStatus.Succeeded
+      "FAILED"      -> Types.ExportStatus.Failed
+      raw           -> Types.ExportStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3sse_algorithm(value: Dynamic.Dynamic) -> Types.S3sseAlgorithm fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AES256" -> Types.S3sseAlgorithm.Aes256
+      "KMS"    -> Types.S3sseAlgorithm.Kms
+      raw      -> Types.S3sseAlgorithm.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_parameter_value_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidParameterValueException fails InvalidWire {
+  {
+    Types.InvalidParameterValueException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_no_such_export_exception(value: Dynamic.Dynamic) -> Types.NoSuchExportException
+  fails InvalidWire {
+  {
+    Types.NoSuchExportException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_exports_response(value: Dynamic.Dynamic) -> Types.ListExportsResponse
+  fails InvalidWire {
+  {
+    Types.ListExportsResponse(
+      export_summaries: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "exportSummaries")), InvalidWire)),
+        |x| decode_export_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export_summary(value: Dynamic.Dynamic) -> Types.ExportSummary fails InvalidWire {
+  {
+    Types.ExportSummary(
+      export_arn: Types.ExportArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "exportArn")), InvalidWire),
+        ),
+      ),
+      export_status: decode_export_status(
+        Option.or_fail(without_null(wire_key(value, "exportStatus")), InvalidWire),
+      ),
+      requested_at: Types.RequestedAt(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "requestedAt")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      domain_name: Types.DomainName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "domainName")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_next_token_exception(value: Dynamic.Dynamic) -> Types.InvalidNextTokenException
+  fails InvalidWire {
+  {
+    Types.InvalidNextTokenException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_no_such_domain_exception(value: Dynamic.Dynamic) -> Types.NoSuchDomainException
+  fails InvalidWire {
+  {
+    Types.NoSuchDomainException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_domain_export_response(value: Dynamic.Dynamic) -> Types.StartDomainExportResponse
+  fails InvalidWire {
+  {
+    Types.StartDomainExportResponse(
+      client_token: Types.IdempotencyToken(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "clientToken")), InvalidWire),
+        ),
+      ),
+      export_arn: Types.ExportArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "exportArn")), InvalidWire),
+        ),
+      ),
+      requested_at: Types.RequestedAt(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "requestedAt")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_parameter_combination_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidParameterCombinationException fails InvalidWire {
+  {
+    Types.InvalidParameterCombinationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_number_exports_limit_exceeded(value: Dynamic.Dynamic) -> Types.NumberExportsLimitExceeded
+  fails InvalidWire {
+  {
+    Types.NumberExportsLimitExceeded(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_export(endpoint: String, input: Types.GetExportRequest) {
+  url = wire_url(endpoint, "/v2/GetExport", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.export_arn, |item| ("exportArn", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_exports(endpoint: String, input: Types.ListExportsRequest) {
+  url = wire_url(endpoint, "/v2/ListExports", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.domain_name, |item| ("domainName", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_domain_export(endpoint: String, input: Types.StartDomainExportRequest) {
+  url = wire_url(endpoint, "/v2/StartDomainExport", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.domain_name, |item| ("domainName", Dynamic.Text(item.value))),
+            Option.map(input.s3bucket, |item| ("s3Bucket", Dynamic.Text(item.value))),
+            Option.map(input.s3bucket_owner, |item| ("s3BucketOwner", Dynamic.Text(item.value))),
+            Option.map(input.s3key_prefix, |item| ("s3KeyPrefix", Dynamic.Text(item.value))),
+            Option.map(
+              input.s3sse_algorithm,
+              |item| ("s3SseAlgorithm", encode_s3sse_algorithm(item)),
+            ),
+            Option.map(input.s3sse_kms_key_id, |item| ("s3SseKmsKeyId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type SimpleDBv2ClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> SimpleDBv2ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  SimpleDBv2ClientConfig(region:, credentials:)
+}
+
+pub handler SimpleDBv2Client(config: SimpleDBv2ClientConfig): SimpleDBv2 {
+  init(config: SimpleDBv2ClientConfig) { Self(config: config) }
+
+  suspend fn get_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InvalidParameterValueException") -> {
+          modeled = decode_invalid_parameter_value_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoSuchExportException") -> {
+          modeled = decode_no_such_export_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_exports(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_exports(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_exports_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InvalidNextTokenException") -> {
+          modeled = decode_invalid_next_token_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterValueException") -> {
+          modeled = decode_invalid_parameter_value_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoSuchDomainException") -> {
+          modeled = decode_no_such_domain_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_domain_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartDomainExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_domain_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartDomainExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartDomainExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "StartDomainExport", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartDomainExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_domain_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "StartDomainExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDomainExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterCombinationException") -> {
+          modeled = decode_invalid_parameter_combination_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartDomainExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidParameterValueException") -> {
+          modeled = decode_invalid_parameter_value_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartDomainExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoSuchDomainException") -> {
+          modeled = decode_no_such_domain_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDomainExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NumberExportsLimitExceeded") -> {
+          modeled = decode_number_exports_limit_exceeded(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartDomainExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartDomainExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

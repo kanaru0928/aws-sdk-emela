@@ -1,0 +1,1615 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect ControlCatalog {
+  suspend fn get_control(input: Types.GetControlRequest) -> Types.GetControlResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_common_controls(
+    input: Types.ListCommonControlsRequest,
+  ) -> Types.ListCommonControlsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_control_mappings(
+    input: Types.ListControlMappingsRequest,
+  ) -> Types.ListControlMappingsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_controls(input: Types.ListControlsRequest) -> Types.ListControlsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_domains(input: Types.ListDomainsRequest) -> Types.ListDomainsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_objectives(input: Types.ListObjectivesRequest) -> Types.ListObjectivesResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://controlcatalog-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://controlcatalog-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://controlcatalog.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://controlcatalog.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "controlcatalog",
+    region,
+    parameters,
+  )
+}
+
+fn encode_common_control_filter(value: Types.CommonControlFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.objectives,
+            |item| (
+              "Objectives",
+              Dynamic.Items(List.map(item, |x| encode_objective_resource_filter(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_objective_resource_filter(value: Types.ObjectiveResourceFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.arn, |item| ("Arn", Dynamic.Text(item.value)))], |pair| pair),
+  )
+}
+
+fn encode_control_mapping_filter(value: Types.ControlMappingFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.control_arns,
+          |item| ("ControlArns", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.common_control_arns,
+          |item| ("CommonControlArns", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.mapping_types,
+          |item| ("MappingTypes", Dynamic.Items(List.map(item, |x| encode_mapping_type(x)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_mapping_type(value: Types.MappingType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MappingType.Framework      -> Dynamic.Text("FRAMEWORK")
+    Types.MappingType.CommonControl  -> Dynamic.Text("COMMON_CONTROL")
+    Types.MappingType.RelatedControl -> Dynamic.Text("RELATED_CONTROL")
+    Types.MappingType.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_control_filter(value: Types.ControlFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.implementations,
+            |item| ("Implementations", encode_implementation_filter(item)),
+          ),
+          Option.map(
+            value.governed_providers,
+            |item| ("GovernedProviders", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_implementation_filter(value: Types.ImplementationFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.types,
+          |item| ("Types", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.identifiers,
+          |item| ("Identifiers", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_objective_filter(value: Types.ObjectiveFilter) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.domains,
+            |item| ("Domains", Dynamic.Items(List.map(item, |x| encode_domain_resource_filter(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_domain_resource_filter(value: Types.DomainResourceFilter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.arn, |item| ("Arn", Dynamic.Text(item.value)))], |pair| pair),
+  )
+}
+
+fn decode_get_control_response(value: Dynamic.Dynamic) -> Types.GetControlResponse
+  fails InvalidWire {
+  {
+    Types.GetControlResponse(
+      arn: Types.ControlArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      aliases: Option.map(
+        without_null(wire_key(value, "Aliases")),
+        |item| List.map(wire_items(item), |x| Types.ControlAlias(value: Dynamic.string(x))),
+      ),
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      description: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+      ),
+      behavior: decode_control_behavior(
+        Option.or_fail(without_null(wire_key(value, "Behavior")), InvalidWire),
+      ),
+      severity: Option.map(
+        without_null(wire_key(value, "Severity")),
+        |item| decode_control_severity(item),
+      ),
+      region_configuration: decode_region_configuration(
+        Option.or_fail(without_null(wire_key(value, "RegionConfiguration")), InvalidWire),
+      ),
+      implementation: Option.map(
+        without_null(wire_key(value, "Implementation")),
+        |item| decode_implementation_details(item),
+      ),
+      parameter_requirement_summary: Option.map(
+        without_null(wire_key(value, "ParameterRequirementSummary")),
+        |item| decode_parameter_requirement_summary(item),
+      ),
+      parameters: Option.map(
+        without_null(wire_key(value, "Parameters")),
+        |item| List.map(wire_items(item), |x| decode_control_parameter(x)),
+      ),
+      create_time: Option.map(
+        without_null(wire_key(value, "CreateTime")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      governed_resources: Option.map(
+        without_null(wire_key(value, "GovernedResources")),
+        |item| List.map(wire_items(item), |x| Types.GovernedResource(value: Dynamic.string(x))),
+      ),
+      governed_providers: Option.map(
+        without_null(wire_key(value, "GovernedProviders")),
+        |item| List.map(wire_items(item), |x| Types.GovernedProvider(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_behavior(value: Dynamic.Dynamic) -> Types.ControlBehavior fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PREVENTIVE" -> Types.ControlBehavior.Preventive
+      "PROACTIVE"  -> Types.ControlBehavior.Proactive
+      "DETECTIVE"  -> Types.ControlBehavior.Detective
+      raw          -> Types.ControlBehavior.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_severity(value: Dynamic.Dynamic) -> Types.ControlSeverity fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "LOW"      -> Types.ControlSeverity.Low
+      "MEDIUM"   -> Types.ControlSeverity.Medium
+      "HIGH"     -> Types.ControlSeverity.High
+      "CRITICAL" -> Types.ControlSeverity.Critical
+      raw        -> Types.ControlSeverity.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_region_configuration(value: Dynamic.Dynamic) -> Types.RegionConfiguration
+  fails InvalidWire {
+  {
+    Types.RegionConfiguration(
+      scope: decode_control_scope(
+        Option.or_fail(without_null(wire_key(value, "Scope")), InvalidWire),
+      ),
+      deployable_regions: Option.map(
+        without_null(wire_key(value, "DeployableRegions")),
+        |item| List.map(wire_items(item), |x| Types.RegionCode(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_scope(value: Dynamic.Dynamic) -> Types.ControlScope fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "GLOBAL"   -> Types.ControlScope.Global
+      "REGIONAL" -> Types.ControlScope.Regional
+      raw        -> Types.ControlScope.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_implementation_details(value: Dynamic.Dynamic) -> Types.ImplementationDetails
+  fails InvalidWire {
+  {
+    Types.ImplementationDetails(
+      type_value: Types.ImplementationType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire)),
+      ),
+      identifier: Option.map(
+        without_null(wire_key(value, "Identifier")),
+        |item| Types.ImplementationIdentifier(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameter_requirement_summary(value: Dynamic.Dynamic) -> Types.ParameterRequirementSummary
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "REQUIRED" -> Types.ParameterRequirementSummary.Required
+      "OPTIONAL" -> Types.ParameterRequirementSummary.Optional
+      "NONE"     -> Types.ParameterRequirementSummary.NoneValue
+      raw        -> Types.ParameterRequirementSummary.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_parameter(value: Dynamic.Dynamic) -> Types.ControlParameter fails InvalidWire {
+  {
+    Types.ControlParameter(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      requirement: Option.map(
+        without_null(wire_key(value, "Requirement")),
+        |item| decode_control_parameter_requirement(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_parameter_requirement(value: Dynamic.Dynamic) -> Types.ControlParameterRequirement
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "REQUIRED" -> Types.ControlParameterRequirement.Required
+      "OPTIONAL" -> Types.ControlParameterRequirement.Optional
+      raw        -> Types.ControlParameterRequirement.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_common_controls_response(value: Dynamic.Dynamic) -> Types.ListCommonControlsResponse
+  fails InvalidWire {
+  {
+    Types.ListCommonControlsResponse(
+      common_controls: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "CommonControls")), InvalidWire)),
+        |x| decode_common_control_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_common_control_summary(value: Dynamic.Dynamic) -> Types.CommonControlSummary
+  fails InvalidWire {
+  {
+    Types.CommonControlSummary(
+      arn: Types.CommonControlArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      description: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+      ),
+      domain: decode_associated_domain_summary(
+        Option.or_fail(without_null(wire_key(value, "Domain")), InvalidWire),
+      ),
+      objective: decode_associated_objective_summary(
+        Option.or_fail(without_null(wire_key(value, "Objective")), InvalidWire),
+      ),
+      create_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "CreateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      last_update_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "LastUpdateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_associated_domain_summary(value: Dynamic.Dynamic) -> Types.AssociatedDomainSummary
+  fails InvalidWire {
+  {
+    Types.AssociatedDomainSummary(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.DomainArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_associated_objective_summary(value: Dynamic.Dynamic) -> Types.AssociatedObjectiveSummary
+  fails InvalidWire {
+  {
+    Types.AssociatedObjectiveSummary(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.ObjectiveArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_control_mappings_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListControlMappingsResponse fails InvalidWire {
+  {
+    Types.ListControlMappingsResponse(
+      control_mappings: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "ControlMappings")), InvalidWire)),
+        |x| decode_control_mapping(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_mapping(value: Dynamic.Dynamic) -> Types.ControlMapping fails InvalidWire {
+  {
+    Types.ControlMapping(
+      control_arn: Types.ControlArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ControlArn")), InvalidWire),
+        ),
+      ),
+      mapping_type: decode_mapping_type(
+        Option.or_fail(without_null(wire_key(value, "MappingType")), InvalidWire),
+      ),
+      mapping: decode_mapping(
+        Option.or_fail(without_null(wire_key(value, "Mapping")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_mapping_type(value: Dynamic.Dynamic) -> Types.MappingType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FRAMEWORK"       -> Types.MappingType.Framework
+      "COMMON_CONTROL"  -> Types.MappingType.CommonControl
+      "RELATED_CONTROL" -> Types.MappingType.RelatedControl
+      raw               -> Types.MappingType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_mapping(value: Dynamic.Dynamic) -> Types.Mapping fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("Framework", item) -> Types.Mapping.Framework(decode_framework_mapping_details(item))
+      ("CommonControl", item) -> Types.Mapping.CommonControl(
+        decode_common_control_mapping_details(item),
+      )
+      ("RelatedControl", item) -> Types.Mapping.RelatedControl(
+        decode_related_control_mapping_details(item),
+      )
+      (tag, item)         -> Types.Mapping.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_framework_mapping_details(value: Dynamic.Dynamic) -> Types.FrameworkMappingDetails
+  fails InvalidWire {
+  {
+    Types.FrameworkMappingDetails(
+      name: Types.FrameworkName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      item: Types.FrameworkItem(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Item")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_common_control_mapping_details(
+  value: Dynamic.Dynamic,
+) -> Types.CommonControlMappingDetails fails InvalidWire {
+  {
+    Types.CommonControlMappingDetails(
+      common_control_arn: Types.CommonControlArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "CommonControlArn")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_related_control_mapping_details(
+  value: Dynamic.Dynamic,
+) -> Types.RelatedControlMappingDetails fails InvalidWire {
+  {
+    Types.RelatedControlMappingDetails(
+      control_arn: Option.map(
+        without_null(wire_key(value, "ControlArn")),
+        |item| Types.ControlArn(value: Dynamic.string(item)),
+      ),
+      relation_type: decode_control_relation_type(
+        Option.or_fail(without_null(wire_key(value, "RelationType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_relation_type(value: Dynamic.Dynamic) -> Types.ControlRelationType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "COMPLEMENTARY"      -> Types.ControlRelationType.Complementary
+      "ALTERNATIVE"        -> Types.ControlRelationType.Alternative
+      "MUTUALLY_EXCLUSIVE" -> Types.ControlRelationType.MutuallyExclusive
+      raw                  -> Types.ControlRelationType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_controls_response(value: Dynamic.Dynamic) -> Types.ListControlsResponse
+  fails InvalidWire {
+  {
+    Types.ListControlsResponse(
+      controls: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Controls")), InvalidWire)),
+        |x| decode_control_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_control_summary(value: Dynamic.Dynamic) -> Types.ControlSummary fails InvalidWire {
+  {
+    Types.ControlSummary(
+      arn: Types.ControlArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      aliases: Option.map(
+        without_null(wire_key(value, "Aliases")),
+        |item| List.map(wire_items(item), |x| Types.ControlAlias(value: Dynamic.string(x))),
+      ),
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      description: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+      ),
+      behavior: Option.map(
+        without_null(wire_key(value, "Behavior")),
+        |item| decode_control_behavior(item),
+      ),
+      severity: Option.map(
+        without_null(wire_key(value, "Severity")),
+        |item| decode_control_severity(item),
+      ),
+      parameter_requirement_summary: Option.map(
+        without_null(wire_key(value, "ParameterRequirementSummary")),
+        |item| decode_parameter_requirement_summary(item),
+      ),
+      implementation: Option.map(
+        without_null(wire_key(value, "Implementation")),
+        |item| decode_implementation_summary(item),
+      ),
+      create_time: Option.map(
+        without_null(wire_key(value, "CreateTime")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      governed_resources: Option.map(
+        without_null(wire_key(value, "GovernedResources")),
+        |item| List.map(wire_items(item), |x| Types.GovernedResource(value: Dynamic.string(x))),
+      ),
+      governed_providers: Option.map(
+        without_null(wire_key(value, "GovernedProviders")),
+        |item| List.map(wire_items(item), |x| Types.GovernedProvider(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_implementation_summary(value: Dynamic.Dynamic) -> Types.ImplementationSummary
+  fails InvalidWire {
+  {
+    Types.ImplementationSummary(
+      type_value: Types.ImplementationType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire)),
+      ),
+      identifier: Option.map(
+        without_null(wire_key(value, "Identifier")),
+        |item| Types.ImplementationIdentifier(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_domains_response(value: Dynamic.Dynamic) -> Types.ListDomainsResponse
+  fails InvalidWire {
+  {
+    Types.ListDomainsResponse(
+      domains: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Domains")), InvalidWire)),
+        |x| decode_domain_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_domain_summary(value: Dynamic.Dynamic) -> Types.DomainSummary fails InvalidWire {
+  {
+    Types.DomainSummary(
+      arn: Types.DomainArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      description: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+      ),
+      create_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "CreateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      last_update_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "LastUpdateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_objectives_response(value: Dynamic.Dynamic) -> Types.ListObjectivesResponse
+  fails InvalidWire {
+  {
+    Types.ListObjectivesResponse(
+      objectives: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Objectives")), InvalidWire)),
+        |x| decode_objective_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_objective_summary(value: Dynamic.Dynamic) -> Types.ObjectiveSummary fails InvalidWire {
+  {
+    Types.ObjectiveSummary(
+      arn: Types.ObjectiveArn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      description: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+      ),
+      domain: decode_associated_domain_summary(
+        Option.or_fail(without_null(wire_key(value, "Domain")), InvalidWire),
+      ),
+      create_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "CreateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      last_update_time: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "LastUpdateTime")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_control(endpoint: String, input: Types.GetControlRequest) {
+  url = wire_url(endpoint, "/get-control", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.control_arn, |item| ("ControlArn", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_common_controls(endpoint: String, input: Types.ListCommonControlsRequest) {
+  url = wire_url(
+    endpoint,
+    "/common-controls",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.common_control_filter,
+              |item| ("CommonControlFilter", encode_common_control_filter(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_control_mappings(endpoint: String, input: Types.ListControlMappingsRequest) {
+  url = wire_url(
+    endpoint,
+    "/list-control-mappings",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.filter, |item| ("Filter", encode_control_mapping_filter(item)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_controls(endpoint: String, input: Types.ListControlsRequest) {
+  url = wire_url(
+    endpoint,
+    "/list-controls",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.filter, |item| ("Filter", encode_control_filter(item)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_domains(endpoint: String, input: Types.ListDomainsRequest) {
+  url = wire_url(
+    endpoint,
+    "/domains",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_objectives(endpoint: String, input: Types.ListObjectivesRequest) {
+  url = wire_url(
+    endpoint,
+    "/objectives",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.objective_filter,
+              |item| ("ObjectiveFilter", encode_objective_filter(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type ControlCatalogClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> ControlCatalogClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  ControlCatalogClientConfig(region:, credentials:)
+}
+
+pub handler ControlCatalogClient(config: ControlCatalogClientConfig): ControlCatalog {
+  init(config: ControlCatalogClientConfig) { Self(config: config) }
+
+  suspend fn get_control(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetControl", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_control(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetControl", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetControl",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetControl", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetControl", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_control_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetControl",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetControl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetControl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetControl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetControl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetControl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetControl",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_common_controls(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListCommonControls", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_common_controls(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListCommonControls", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListCommonControls",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListCommonControls", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListCommonControls", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_common_controls_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListCommonControls",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListCommonControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListCommonControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListCommonControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListCommonControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListCommonControls",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_control_mappings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListControlMappings", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_control_mappings(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListControlMappings", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListControlMappings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListControlMappings", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListControlMappings", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_control_mappings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListControlMappings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControlMappings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControlMappings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControlMappings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControlMappings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListControlMappings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_controls(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListControls", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_controls(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListControls", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListControls",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListControls", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListControls", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_controls_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListControls",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListControls",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListControls",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_domains(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListDomains", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_domains(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListDomains", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListDomains",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListDomains", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListDomains", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_domains_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListDomains",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDomains",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDomains",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDomains",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDomains",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListDomains",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_objectives(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListObjectives", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_objectives(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListObjectives", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListObjectives",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListObjectives", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListObjectives", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_objectives_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListObjectives",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListObjectives",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListObjectives",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListObjectives",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListObjectives",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListObjectives",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

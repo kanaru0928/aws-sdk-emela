@@ -1,0 +1,2276 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect CloudApiService {
+  suspend fn cancel_resource_request(
+    input: Types.CancelResourceRequestInput,
+  ) -> Types.CancelResourceRequestOutput
+    fails Types.ConcurrentModificationException | Types.RequestTokenNotFoundException | ClientError
+  suspend fn create_resource(input: Types.CreateResourceInput) -> Types.CreateResourceOutput
+    fails Types.AlreadyExistsException | Types.ClientTokenConflictException | Types.ConcurrentOperationException | Types.GeneralServiceException | Types.HandlerFailureException | Types.HandlerInternalFailureException | Types.InvalidCredentialsException | Types.InvalidRequestException | Types.NetworkFailureException | Types.NotStabilizedException | Types.NotUpdatableException | Types.PrivateTypeException | Types.ResourceConflictException | Types.ResourceNotFoundException | Types.ServiceInternalErrorException | Types.ServiceLimitExceededException | Types.ThrottlingException | Types.TypeNotFoundException | Types.UnsupportedActionException | ClientError
+  suspend fn delete_resource(input: Types.DeleteResourceInput) -> Types.DeleteResourceOutput
+    fails Types.AlreadyExistsException | Types.ClientTokenConflictException | Types.ConcurrentOperationException | Types.GeneralServiceException | Types.HandlerFailureException | Types.HandlerInternalFailureException | Types.InvalidCredentialsException | Types.InvalidRequestException | Types.NetworkFailureException | Types.NotStabilizedException | Types.NotUpdatableException | Types.PrivateTypeException | Types.ResourceConflictException | Types.ResourceNotFoundException | Types.ServiceInternalErrorException | Types.ServiceLimitExceededException | Types.ThrottlingException | Types.TypeNotFoundException | Types.UnsupportedActionException | ClientError
+  suspend fn get_resource(input: Types.GetResourceInput) -> Types.GetResourceOutput
+    fails Types.AlreadyExistsException | Types.GeneralServiceException | Types.HandlerFailureException | Types.HandlerInternalFailureException | Types.InvalidCredentialsException | Types.InvalidRequestException | Types.NetworkFailureException | Types.NotStabilizedException | Types.NotUpdatableException | Types.PrivateTypeException | Types.ResourceConflictException | Types.ResourceNotFoundException | Types.ServiceInternalErrorException | Types.ServiceLimitExceededException | Types.ThrottlingException | Types.TypeNotFoundException | Types.UnsupportedActionException | ClientError
+  suspend fn get_resource_request_status(
+    input: Types.GetResourceRequestStatusInput,
+  ) -> Types.GetResourceRequestStatusOutput
+    fails Types.RequestTokenNotFoundException | ClientError
+  suspend fn list_resource_requests(
+    input: Types.ListResourceRequestsInput,
+  ) -> Types.ListResourceRequestsOutput
+    fails ClientError
+  suspend fn list_resources(input: Types.ListResourcesInput) -> Types.ListResourcesOutput
+    fails Types.AlreadyExistsException | Types.GeneralServiceException | Types.HandlerFailureException | Types.HandlerInternalFailureException | Types.InvalidCredentialsException | Types.InvalidRequestException | Types.NetworkFailureException | Types.NotStabilizedException | Types.NotUpdatableException | Types.PrivateTypeException | Types.ResourceConflictException | Types.ResourceNotFoundException | Types.ServiceInternalErrorException | Types.ServiceLimitExceededException | Types.ThrottlingException | Types.TypeNotFoundException | Types.UnsupportedActionException | ClientError
+  suspend fn update_resource(input: Types.UpdateResourceInput) -> Types.UpdateResourceOutput
+    fails Types.AlreadyExistsException | Types.ClientTokenConflictException | Types.ConcurrentOperationException | Types.GeneralServiceException | Types.HandlerFailureException | Types.HandlerInternalFailureException | Types.InvalidCredentialsException | Types.InvalidRequestException | Types.NetworkFailureException | Types.NotStabilizedException | Types.NotUpdatableException | Types.PrivateTypeException | Types.ResourceConflictException | Types.ResourceNotFoundException | Types.ServiceInternalErrorException | Types.ServiceLimitExceededException | Types.ThrottlingException | Types.TypeNotFoundException | Types.UnsupportedActionException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudcontrolapi-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudcontrolapi-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudcontrolapi.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://cloudcontrolapi.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "cloudcontrolapi",
+    region,
+    parameters,
+  )
+}
+
+fn encode_cancel_resource_request_input(value: Types.CancelResourceRequestInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("RequestToken", Dynamic.Text(value.request_token.value)))], |pair| pair),
+  )
+}
+
+fn encode_create_resource_input(value: Types.CreateResourceInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("TypeName", Dynamic.Text(value.type_name.value))),
+        Option.map(value.type_version_id, |item| ("TypeVersionId", Dynamic.Text(item.value))),
+        Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+        Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+        Some(("DesiredState", Dynamic.Text(value.desired_state.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_delete_resource_input(value: Types.DeleteResourceInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("TypeName", Dynamic.Text(value.type_name.value))),
+        Option.map(value.type_version_id, |item| ("TypeVersionId", Dynamic.Text(item.value))),
+        Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+        Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+        Some(("Identifier", Dynamic.Text(value.identifier.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_resource_input(value: Types.GetResourceInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("TypeName", Dynamic.Text(value.type_name.value))),
+        Option.map(value.type_version_id, |item| ("TypeVersionId", Dynamic.Text(item.value))),
+        Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+        Some(("Identifier", Dynamic.Text(value.identifier.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_resource_request_status_input(
+  value: Types.GetResourceRequestStatusInput,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("RequestToken", Dynamic.Text(value.request_token.value)))], |pair| pair),
+  )
+}
+
+fn encode_list_resource_requests_input(value: Types.ListResourceRequestsInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.max_results,
+            |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.resource_request_status_filter,
+            |item| ("ResourceRequestStatusFilter", encode_resource_request_status_filter(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_resource_request_status_filter(
+  value: Types.ResourceRequestStatusFilter,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.operations,
+          |item| ("Operations", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.operation_statuses,
+          |item| ("OperationStatuses", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_resources_input(value: Types.ListResourcesInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("TypeName", Dynamic.Text(value.type_name.value))),
+        Option.map(value.type_version_id, |item| ("TypeVersionId", Dynamic.Text(item.value))),
+        Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.resource_model, |item| ("ResourceModel", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_resource_input(value: Types.UpdateResourceInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("TypeName", Dynamic.Text(value.type_name.value))),
+        Option.map(value.type_version_id, |item| ("TypeVersionId", Dynamic.Text(item.value))),
+        Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+        Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+        Some(("Identifier", Dynamic.Text(value.identifier.value))),
+        Some(("PatchDocument", Dynamic.Text(value.patch_document.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_cancel_resource_request_output(
+  value: Dynamic.Dynamic,
+) -> Types.CancelResourceRequestOutput fails InvalidWire {
+  {
+    Types.CancelResourceRequestOutput(
+      progress_event: Option.map(
+        without_null(wire_key(value, "ProgressEvent")),
+        |item| decode_progress_event(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_progress_event(value: Dynamic.Dynamic) -> Types.ProgressEvent fails InvalidWire {
+  {
+    Types.ProgressEvent(
+      type_name: Option.map(
+        without_null(wire_key(value, "TypeName")),
+        |item| Types.TypeName(value: Dynamic.string(item)),
+      ),
+      identifier: Option.map(
+        without_null(wire_key(value, "Identifier")),
+        |item| Types.Identifier(value: Dynamic.string(item)),
+      ),
+      request_token: Option.map(
+        without_null(wire_key(value, "RequestToken")),
+        |item| Types.RequestToken(value: Dynamic.string(item)),
+      ),
+      hooks_request_token: Option.map(
+        without_null(wire_key(value, "HooksRequestToken")),
+        |item| Types.RequestToken(value: Dynamic.string(item)),
+      ),
+      operation: Option.map(
+        without_null(wire_key(value, "Operation")),
+        |item| Types.Operation(value: Dynamic.string(item)),
+      ),
+      operation_status: Option.map(
+        without_null(wire_key(value, "OperationStatus")),
+        |item| Types.OperationStatus(value: Dynamic.string(item)),
+      ),
+      event_time: Option.map(
+        without_null(wire_key(value, "EventTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      resource_model: Option.map(
+        without_null(wire_key(value, "ResourceModel")),
+        |item| Types.Properties(value: Dynamic.string(item)),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Types.StatusMessage(value: Dynamic.string(item)),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "ErrorCode")),
+        |item| Types.HandlerErrorCode(value: Dynamic.string(item)),
+      ),
+      retry_after: Option.map(
+        without_null(wire_key(value, "RetryAfter")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_concurrent_modification_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ConcurrentModificationException fails InvalidWire {
+  {
+    Types.ConcurrentModificationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_request_token_not_found_exception(
+  value: Dynamic.Dynamic,
+) -> Types.RequestTokenNotFoundException fails InvalidWire {
+  {
+    Types.RequestTokenNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_resource_output(value: Dynamic.Dynamic) -> Types.CreateResourceOutput
+  fails InvalidWire {
+  {
+    Types.CreateResourceOutput(
+      progress_event: Option.map(
+        without_null(wire_key(value, "ProgressEvent")),
+        |item| decode_progress_event(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_already_exists_exception(value: Dynamic.Dynamic) -> Types.AlreadyExistsException
+  fails InvalidWire {
+  {
+    Types.AlreadyExistsException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_client_token_conflict_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ClientTokenConflictException fails InvalidWire {
+  {
+    Types.ClientTokenConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_concurrent_operation_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ConcurrentOperationException fails InvalidWire {
+  {
+    Types.ConcurrentOperationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_general_service_exception(value: Dynamic.Dynamic) -> Types.GeneralServiceException
+  fails InvalidWire {
+  {
+    Types.GeneralServiceException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_handler_failure_exception(value: Dynamic.Dynamic) -> Types.HandlerFailureException
+  fails InvalidWire {
+  {
+    Types.HandlerFailureException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_handler_internal_failure_exception(
+  value: Dynamic.Dynamic,
+) -> Types.HandlerInternalFailureException fails InvalidWire {
+  {
+    Types.HandlerInternalFailureException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_credentials_exception(value: Dynamic.Dynamic) -> Types.InvalidCredentialsException
+  fails InvalidWire {
+  {
+    Types.InvalidCredentialsException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_network_failure_exception(value: Dynamic.Dynamic) -> Types.NetworkFailureException
+  fails InvalidWire {
+  {
+    Types.NetworkFailureException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_not_stabilized_exception(value: Dynamic.Dynamic) -> Types.NotStabilizedException
+  fails InvalidWire {
+  {
+    Types.NotStabilizedException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_not_updatable_exception(value: Dynamic.Dynamic) -> Types.NotUpdatableException
+  fails InvalidWire {
+  {
+    Types.NotUpdatableException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_private_type_exception(value: Dynamic.Dynamic) -> Types.PrivateTypeException
+  fails InvalidWire {
+  {
+    Types.PrivateTypeException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_conflict_exception(value: Dynamic.Dynamic) -> Types.ResourceConflictException
+  fails InvalidWire {
+  {
+    Types.ResourceConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_internal_error_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceInternalErrorException fails InvalidWire {
+  {
+    Types.ServiceInternalErrorException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_limit_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceLimitExceededException fails InvalidWire {
+  {
+    Types.ServiceLimitExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_type_not_found_exception(value: Dynamic.Dynamic) -> Types.TypeNotFoundException
+  fails InvalidWire {
+  {
+    Types.TypeNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_unsupported_action_exception(value: Dynamic.Dynamic) -> Types.UnsupportedActionException
+  fails InvalidWire {
+  {
+    Types.UnsupportedActionException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_delete_resource_output(value: Dynamic.Dynamic) -> Types.DeleteResourceOutput
+  fails InvalidWire {
+  {
+    Types.DeleteResourceOutput(
+      progress_event: Option.map(
+        without_null(wire_key(value, "ProgressEvent")),
+        |item| decode_progress_event(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_resource_output(value: Dynamic.Dynamic) -> Types.GetResourceOutput fails InvalidWire {
+  {
+    Types.GetResourceOutput(
+      type_name: Option.map(
+        without_null(wire_key(value, "TypeName")),
+        |item| Types.TypeName(value: Dynamic.string(item)),
+      ),
+      resource_description: Option.map(
+        without_null(wire_key(value, "ResourceDescription")),
+        |item| decode_resource_description(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_description(value: Dynamic.Dynamic) -> Types.ResourceDescription
+  fails InvalidWire {
+  {
+    Types.ResourceDescription(
+      identifier: Option.map(
+        without_null(wire_key(value, "Identifier")),
+        |item| Types.Identifier(value: Dynamic.string(item)),
+      ),
+      properties: Option.map(
+        without_null(wire_key(value, "Properties")),
+        |item| Types.Properties(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_resource_request_status_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetResourceRequestStatusOutput fails InvalidWire {
+  {
+    Types.GetResourceRequestStatusOutput(
+      progress_event: Option.map(
+        without_null(wire_key(value, "ProgressEvent")),
+        |item| decode_progress_event(item),
+      ),
+      hooks_progress_event: Option.map(
+        without_null(wire_key(value, "HooksProgressEvent")),
+        |item| List.map(wire_items(item), |x| decode_hook_progress_event(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_hook_progress_event(value: Dynamic.Dynamic) -> Types.HookProgressEvent fails InvalidWire {
+  {
+    Types.HookProgressEvent(
+      hook_type_name: Option.map(
+        without_null(wire_key(value, "HookTypeName")),
+        |item| Types.TypeName(value: Dynamic.string(item)),
+      ),
+      hook_type_version_id: Option.map(
+        without_null(wire_key(value, "HookTypeVersionId")),
+        |item| Types.TypeVersionId(value: Dynamic.string(item)),
+      ),
+      hook_type_arn: Option.map(
+        without_null(wire_key(value, "HookTypeArn")),
+        |item| Types.HookTypeArn(value: Dynamic.string(item)),
+      ),
+      invocation_point: Option.map(
+        without_null(wire_key(value, "InvocationPoint")),
+        |item| Types.HookInvocationPoint(value: Dynamic.string(item)),
+      ),
+      hook_status: Option.map(
+        without_null(wire_key(value, "HookStatus")),
+        |item| Types.HookStatus(value: Dynamic.string(item)),
+      ),
+      hook_event_time: Option.map(
+        without_null(wire_key(value, "HookEventTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      hook_status_message: Option.map(
+        without_null(wire_key(value, "HookStatusMessage")),
+        |item| Types.StatusMessage(value: Dynamic.string(item)),
+      ),
+      failure_mode: Option.map(
+        without_null(wire_key(value, "FailureMode")),
+        |item| Types.HookFailureMode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_resource_requests_output(value: Dynamic.Dynamic) -> Types.ListResourceRequestsOutput
+  fails InvalidWire {
+  {
+    Types.ListResourceRequestsOutput(
+      resource_request_status_summaries: Option.map(
+        without_null(wire_key(value, "ResourceRequestStatusSummaries")),
+        |item| List.map(wire_items(item), |x| decode_progress_event(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_resources_output(value: Dynamic.Dynamic) -> Types.ListResourcesOutput
+  fails InvalidWire {
+  {
+    Types.ListResourcesOutput(
+      type_name: Option.map(
+        without_null(wire_key(value, "TypeName")),
+        |item| Types.TypeName(value: Dynamic.string(item)),
+      ),
+      resource_descriptions: Option.map(
+        without_null(wire_key(value, "ResourceDescriptions")),
+        |item| List.map(wire_items(item), |x| decode_resource_description(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.HandlerNextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_resource_output(value: Dynamic.Dynamic) -> Types.UpdateResourceOutput
+  fails InvalidWire {
+  {
+    Types.UpdateResourceOutput(
+      progress_event: Option.map(
+        without_null(wire_key(value, "ProgressEvent")),
+        |item| decode_progress_event(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_cancel_resource_request(endpoint: String, input: Types.CancelResourceRequestInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "CancelResourceRequest", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_cancel_resource_request_input(input)),
+  )
+}
+
+fn request_create_resource(endpoint: String, input: Types.CreateResourceInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "CreateResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_create_resource_input(input)),
+  )
+}
+
+fn request_delete_resource(endpoint: String, input: Types.DeleteResourceInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "DeleteResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_resource_input(input)),
+  )
+}
+
+fn request_get_resource(endpoint: String, input: Types.GetResourceInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "GetResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_resource_input(input)),
+  )
+}
+
+fn request_get_resource_request_status(
+  endpoint: String,
+  input: Types.GetResourceRequestStatusInput,
+) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "GetResourceRequestStatus", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_resource_request_status_input(input)),
+  )
+}
+
+fn request_list_resource_requests(endpoint: String, input: Types.ListResourceRequestsInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "ListResourceRequests", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_resource_requests_input(input)),
+  )
+}
+
+fn request_list_resources(endpoint: String, input: Types.ListResourcesInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "ListResources", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_resources_input(input)),
+  )
+}
+
+fn request_update_resource(endpoint: String, input: Types.UpdateResourceInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "CloudApiService", "UpdateResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_update_resource_input(input)),
+  )
+}
+
+pub opaque type CloudApiServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> CloudApiServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  CloudApiServiceClientConfig(region:, credentials:)
+}
+
+pub handler CloudApiServiceClient(config: CloudApiServiceClientConfig): CloudApiService {
+  init(config: CloudApiServiceClientConfig) { Self(config: config) }
+
+  suspend fn cancel_resource_request(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CancelResourceRequest", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_cancel_resource_request(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CancelResourceRequest", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CancelResourceRequest",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CancelResourceRequest", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CancelResourceRequest", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_cancel_resource_request_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CancelResourceRequest",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentModificationException") -> {
+          modeled = decode_concurrent_modification_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CancelResourceRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RequestTokenNotFoundException") -> {
+          modeled = decode_request_token_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CancelResourceRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CancelResourceRequest",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreateResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_resource_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AlreadyExistsException") -> {
+          modeled = decode_already_exists_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ClientTokenConflictException") -> {
+          modeled = decode_client_token_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConcurrentOperationException") -> {
+          modeled = decode_concurrent_operation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("GeneralServiceException") -> {
+          modeled = decode_general_service_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerFailureException") -> {
+          modeled = decode_handler_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerInternalFailureException") -> {
+          modeled = decode_handler_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCredentialsException") -> {
+          modeled = decode_invalid_credentials_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NetworkFailureException") -> {
+          modeled = decode_network_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotStabilizedException") -> {
+          modeled = decode_not_stabilized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotUpdatableException") -> {
+          modeled = decode_not_updatable_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PrivateTypeException") -> {
+          modeled = decode_private_type_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceConflictException") -> {
+          modeled = decode_resource_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceInternalErrorException") -> {
+          modeled = decode_service_internal_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceLimitExceededException") -> {
+          modeled = decode_service_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TypeNotFoundException") -> {
+          modeled = decode_type_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedActionException") -> {
+          modeled = decode_unsupported_action_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_delete_resource_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DeleteResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AlreadyExistsException") -> {
+          modeled = decode_already_exists_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ClientTokenConflictException") -> {
+          modeled = decode_client_token_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConcurrentOperationException") -> {
+          modeled = decode_concurrent_operation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("GeneralServiceException") -> {
+          modeled = decode_general_service_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerFailureException") -> {
+          modeled = decode_handler_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerInternalFailureException") -> {
+          modeled = decode_handler_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCredentialsException") -> {
+          modeled = decode_invalid_credentials_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NetworkFailureException") -> {
+          modeled = decode_network_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotStabilizedException") -> {
+          modeled = decode_not_stabilized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotUpdatableException") -> {
+          modeled = decode_not_updatable_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PrivateTypeException") -> {
+          modeled = decode_private_type_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceConflictException") -> {
+          modeled = decode_resource_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceInternalErrorException") -> {
+          modeled = decode_service_internal_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceLimitExceededException") -> {
+          modeled = decode_service_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TypeNotFoundException") -> {
+          modeled = decode_type_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedActionException") -> {
+          modeled = decode_unsupported_action_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_resource_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AlreadyExistsException") -> {
+          modeled = decode_already_exists_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("GeneralServiceException") -> {
+          modeled = decode_general_service_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerFailureException") -> {
+          modeled = decode_handler_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerInternalFailureException") -> {
+          modeled = decode_handler_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCredentialsException") -> {
+          modeled = decode_invalid_credentials_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NetworkFailureException") -> {
+          modeled = decode_network_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotStabilizedException") -> {
+          modeled = decode_not_stabilized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotUpdatableException") -> {
+          modeled = decode_not_updatable_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PrivateTypeException") -> {
+          modeled = decode_private_type_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceConflictException") -> {
+          modeled = decode_resource_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceInternalErrorException") -> {
+          modeled = decode_service_internal_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceLimitExceededException") -> {
+          modeled = decode_service_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TypeNotFoundException") -> {
+          modeled = decode_type_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedActionException") -> {
+          modeled = decode_unsupported_action_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_resource_request_status(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetResourceRequestStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_resource_request_status(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetResourceRequestStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetResourceRequestStatus",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetResourceRequestStatus", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetResourceRequestStatus",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_resource_request_status_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetResourceRequestStatus",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("RequestTokenNotFoundException") -> {
+          modeled = decode_request_token_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetResourceRequestStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetResourceRequestStatus",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_resource_requests(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListResourceRequests", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_resource_requests(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListResourceRequests", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListResourceRequests",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListResourceRequests", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListResourceRequests", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_resource_requests_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListResourceRequests",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      fail ClientError(
+        operation: "ListResourceRequests",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn list_resources(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListResources", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_resources(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListResources", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListResources",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListResources", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListResources", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_resources_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListResources",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AlreadyExistsException") -> {
+          modeled = decode_already_exists_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("GeneralServiceException") -> {
+          modeled = decode_general_service_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerFailureException") -> {
+          modeled = decode_handler_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerInternalFailureException") -> {
+          modeled = decode_handler_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCredentialsException") -> {
+          modeled = decode_invalid_credentials_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NetworkFailureException") -> {
+          modeled = decode_network_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotStabilizedException") -> {
+          modeled = decode_not_stabilized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotUpdatableException") -> {
+          modeled = decode_not_updatable_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PrivateTypeException") -> {
+          modeled = decode_private_type_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceConflictException") -> {
+          modeled = decode_resource_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceInternalErrorException") -> {
+          modeled = decode_service_internal_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceLimitExceededException") -> {
+          modeled = decode_service_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TypeNotFoundException") -> {
+          modeled = decode_type_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedActionException") -> {
+          modeled = decode_unsupported_action_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListResources",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListResources",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_resource_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AlreadyExistsException") -> {
+          modeled = decode_already_exists_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ClientTokenConflictException") -> {
+          modeled = decode_client_token_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConcurrentOperationException") -> {
+          modeled = decode_concurrent_operation_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("GeneralServiceException") -> {
+          modeled = decode_general_service_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerFailureException") -> {
+          modeled = decode_handler_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("HandlerInternalFailureException") -> {
+          modeled = decode_handler_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCredentialsException") -> {
+          modeled = decode_invalid_credentials_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NetworkFailureException") -> {
+          modeled = decode_network_failure_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotStabilizedException") -> {
+          modeled = decode_not_stabilized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotUpdatableException") -> {
+          modeled = decode_not_updatable_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PrivateTypeException") -> {
+          modeled = decode_private_type_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceConflictException") -> {
+          modeled = decode_resource_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceInternalErrorException") -> {
+          modeled = decode_service_internal_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceLimitExceededException") -> {
+          modeled = decode_service_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TypeNotFoundException") -> {
+          modeled = decode_type_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedActionException") -> {
+          modeled = decode_unsupported_action_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

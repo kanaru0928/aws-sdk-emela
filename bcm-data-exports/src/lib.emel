@@ -1,0 +1,2494 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSBillingAndCostManagementDataExports {
+  suspend fn create_export(input: Types.CreateExportRequest) -> Types.CreateExportResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_export(input: Types.DeleteExportRequest) -> Types.DeleteExportResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_execution(input: Types.GetExecutionRequest) -> Types.GetExecutionResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_export(input: Types.GetExportRequest) -> Types.GetExportResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_table(input: Types.GetTableRequest) -> Types.GetTableResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_executions(input: Types.ListExecutionsRequest) -> Types.ListExecutionsResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_exports(input: Types.ListExportsRequest) -> Types.ListExportsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tables(input: Types.ListTablesRequest) -> Types.ListTablesResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_export(input: Types.UpdateExportRequest) -> Types.UpdateExportResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-iso\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://bcm-data-exports.us-iso-east-1.c2s.ic.gov\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"us-iso-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-iso-b\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://bcm-data-exports.us-isob-east-1.sc2s.sgov.gov\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"us-isob-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-iso-e\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://bcm-data-exports.eu-isoe-west-1.cloud.adc-e.uk\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"eu-isoe-west-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-iso-f\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]}],\"endpoint\":{\"url\":\"https://bcm-data-exports.us-isof-south-1.csp.hci.ic.gov\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"us-isof-south-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://bcm-data-exports-fips.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://bcm-data-exports.{PartitionResult\#implicitGlobalRegion}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingRegion\":\"{PartitionResult\#implicitGlobalRegion}\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "bcm-data-exports",
+    region,
+    parameters,
+  )
+}
+
+fn encode_create_export_request(value: Types.CreateExportRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.export, |item| ("Export", encode_export(item))),
+          Option.map(
+            value.resource_tags,
+            |item| ("ResourceTags", Dynamic.Items(List.map(item, |x| encode_resource_tag(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_export(value: Types.Export) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value))),
+          Some(("Name", Dynamic.Text(value.name.value))),
+          Option.map(value.description, |item| ("Description", Dynamic.Text(item.value))),
+          Some(("DataQuery", encode_data_query(value.data_query))),
+          Some(
+            (
+              "DestinationConfigurations",
+              encode_destination_configurations(value.destination_configurations),
+            ),
+          ),
+          Some(("RefreshCadence", encode_refresh_cadence(value.refresh_cadence))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_data_query(value: Types.DataQuery) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("QueryStatement", Dynamic.Text(value.query_statement.value))),
+        Option.map(
+          value.table_configurations,
+          |item| (
+            "TableConfigurations",
+            Dynamic.Fields(
+              Map.map_values(
+                item,
+                |x| Dynamic.Fields(Map.map_values(x, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_destination_configurations(value: Types.DestinationConfigurations) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Some(("S3Destination", encode_s3destination(value.s3destination)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_s3destination(value: Types.S3destination) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("S3Bucket", Dynamic.Text(value.s3bucket.value))),
+          Option.map(value.s3bucket_owner, |item| ("S3BucketOwner", Dynamic.Text(item.value))),
+          Some(("S3Prefix", Dynamic.Text(value.s3prefix.value))),
+          Some(("S3Region", Dynamic.Text(value.s3region.value))),
+          Some(
+            (
+              "S3OutputConfigurations",
+              encode_s3output_configurations(value.s3output_configurations),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_s3output_configurations(value: Types.S3outputConfigurations) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("OutputType", encode_s3output_type(value.output_type))),
+        Some(("Format", encode_format_option(value.format))),
+        Some(("Compression", encode_compression_option(value.compression))),
+        Some(("Overwrite", encode_overwrite_option(value.overwrite))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_s3output_type(value: Types.S3outputType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.S3outputType.Custom       -> Dynamic.Text("CUSTOM")
+    Types.S3outputType.Athena       -> Dynamic.Text("ATHENA")
+    Types.S3outputType.Redshift     -> Dynamic.Text("REDSHIFT")
+    Types.S3outputType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_format_option(value: Types.FormatOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.FormatOption.TextOrCsv    -> Dynamic.Text("TEXT_OR_CSV")
+    Types.FormatOption.Parquet      -> Dynamic.Text("PARQUET")
+    Types.FormatOption.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_compression_option(value: Types.CompressionOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.CompressionOption.Gzip         -> Dynamic.Text("GZIP")
+    Types.CompressionOption.Parquet      -> Dynamic.Text("PARQUET")
+    Types.CompressionOption.Zip          -> Dynamic.Text("ZIP")
+    Types.CompressionOption.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_overwrite_option(value: Types.OverwriteOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.OverwriteOption.CreateNewReport -> Dynamic.Text("CREATE_NEW_REPORT")
+    Types.OverwriteOption.OverwriteReport -> Dynamic.Text("OVERWRITE_REPORT")
+    Types.OverwriteOption.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_refresh_cadence(value: Types.RefreshCadence) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("Frequency", encode_frequency_option(value.frequency)))], |pair| pair),
+  )
+}
+
+fn encode_frequency_option(value: Types.FrequencyOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.FrequencyOption.Synchronous  -> Dynamic.Text("SYNCHRONOUS")
+    Types.FrequencyOption.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_resource_tag(value: Types.ResourceTag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_delete_export_request(value: Types.DeleteExportRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_execution_request(value: Types.GetExecutionRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value))),
+        Option.map(value.execution_id, |item| ("ExecutionId", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_export_request(value: Types.GetExportRequest) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_table_request(value: Types.GetTableRequest) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.table_name, |item| ("TableName", Dynamic.Text(item.value))),
+        Option.map(
+          value.table_properties,
+          |item| (
+            "TableProperties",
+            Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_executions_request(value: Types.ListExecutionsRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_exports_request(value: Types.ListExportsRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_tables_request(value: Types.ListTablesRequest) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_tags_for_resource_request(value: Types.ListTagsForResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceArn", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag_resource_request(value: Types.TagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.resource_arn, |item| ("ResourceArn", Dynamic.Text(item.value))),
+          Option.map(
+            value.resource_tags,
+            |item| ("ResourceTags", Dynamic.Items(List.map(item, |x| encode_resource_tag(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_untag_resource_request(value: Types.UntagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceArn", Dynamic.Text(item.value))),
+        Option.map(
+          value.resource_tag_keys,
+          |item| ("ResourceTagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_export_request(value: Types.UpdateExportRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.export_arn, |item| ("ExportArn", Dynamic.Text(item.value))),
+          Option.map(value.export, |item| ("Export", encode_export(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_export_response(value: Dynamic.Dynamic) -> Types.CreateExportResponse
+  fails InvalidWire {
+  {
+    Types.CreateExportResponse(
+      export_arn: Option.map(
+        without_null(wire_key(value, "ExportArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "ResourceId")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      quota_code: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QuotaCode")), InvalidWire),
+        ),
+      ),
+      service_code: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ServiceCode")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+      quota_code: Option.map(
+        without_null(wire_key(value, "QuotaCode")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      service_code: Option.map(
+        without_null(wire_key(value, "ServiceCode")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+      reason: Option.map(
+        without_null(wire_key(value, "Reason")),
+        |item| decode_validation_exception_reason(item),
+      ),
+      fields: Option.map(
+        without_null(wire_key(value, "Fields")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "unknownOperation"      -> Types.ValidationExceptionReason.UnknownOperation
+      "cannotParse"           -> Types.ValidationExceptionReason.CannotParse
+      "fieldValidationFailed" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "other"                 -> Types.ValidationExceptionReason.Other
+      raw                     -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Types.GenericString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_delete_export_response(value: Dynamic.Dynamic) -> Types.DeleteExportResponse
+  fails InvalidWire {
+  {
+    Types.DeleteExportResponse(
+      export_arn: Option.map(
+        without_null(wire_key(value, "ExportArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+      resource_id: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+        ),
+      ),
+      resource_type: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceType")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_execution_response(value: Dynamic.Dynamic) -> Types.GetExecutionResponse
+  fails InvalidWire {
+  {
+    Types.GetExecutionResponse(
+      execution_id: Option.map(
+        without_null(wire_key(value, "ExecutionId")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      export: Option.map(without_null(wire_key(value, "Export")), |item| decode_export(item)),
+      execution_status: Option.map(
+        without_null(wire_key(value, "ExecutionStatus")),
+        |item| decode_execution_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export(value: Dynamic.Dynamic) -> Types.Export fails InvalidWire {
+  {
+    Types.Export(
+      export_arn: Option.map(
+        without_null(wire_key(value, "ExportArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      name: Types.ExportName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      data_query: decode_data_query(
+        Option.or_fail(without_null(wire_key(value, "DataQuery")), InvalidWire),
+      ),
+      destination_configurations: decode_destination_configurations(
+        Option.or_fail(without_null(wire_key(value, "DestinationConfigurations")), InvalidWire),
+      ),
+      refresh_cadence: decode_refresh_cadence(
+        Option.or_fail(without_null(wire_key(value, "RefreshCadence")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_data_query(value: Dynamic.Dynamic) -> Types.DataQuery fails InvalidWire {
+  {
+    Types.DataQuery(
+      query_statement: Types.QueryStatement(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueryStatement")), InvalidWire),
+        ),
+      ),
+      table_configurations: Option.map(
+        without_null(wire_key(value, "TableConfigurations")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Map.map_values(
+            wire_fields(x),
+            |x| Types.TablePropertyGenericString(value: Dynamic.string(x)),
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_destination_configurations(value: Dynamic.Dynamic) -> Types.DestinationConfigurations
+  fails InvalidWire {
+  {
+    Types.DestinationConfigurations(
+      s3destination: decode_s3destination(
+        Option.or_fail(without_null(wire_key(value, "S3Destination")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3destination(value: Dynamic.Dynamic) -> Types.S3destination fails InvalidWire {
+  {
+    Types.S3destination(
+      s3bucket: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "S3Bucket")), InvalidWire),
+        ),
+      ),
+      s3bucket_owner: Option.map(
+        without_null(wire_key(value, "S3BucketOwner")),
+        |item| Types.AccountId(value: Dynamic.string(item)),
+      ),
+      s3prefix: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "S3Prefix")), InvalidWire),
+        ),
+      ),
+      s3region: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "S3Region")), InvalidWire),
+        ),
+      ),
+      s3output_configurations: decode_s3output_configurations(
+        Option.or_fail(without_null(wire_key(value, "S3OutputConfigurations")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3output_configurations(value: Dynamic.Dynamic) -> Types.S3outputConfigurations
+  fails InvalidWire {
+  {
+    Types.S3outputConfigurations(
+      output_type: decode_s3output_type(
+        Option.or_fail(without_null(wire_key(value, "OutputType")), InvalidWire),
+      ),
+      format: decode_format_option(
+        Option.or_fail(without_null(wire_key(value, "Format")), InvalidWire),
+      ),
+      compression: decode_compression_option(
+        Option.or_fail(without_null(wire_key(value, "Compression")), InvalidWire),
+      ),
+      overwrite: decode_overwrite_option(
+        Option.or_fail(without_null(wire_key(value, "Overwrite")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3output_type(value: Dynamic.Dynamic) -> Types.S3outputType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CUSTOM"   -> Types.S3outputType.Custom
+      "ATHENA"   -> Types.S3outputType.Athena
+      "REDSHIFT" -> Types.S3outputType.Redshift
+      raw        -> Types.S3outputType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_format_option(value: Dynamic.Dynamic) -> Types.FormatOption fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "TEXT_OR_CSV" -> Types.FormatOption.TextOrCsv
+      "PARQUET"     -> Types.FormatOption.Parquet
+      raw           -> Types.FormatOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_compression_option(value: Dynamic.Dynamic) -> Types.CompressionOption fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "GZIP"    -> Types.CompressionOption.Gzip
+      "PARQUET" -> Types.CompressionOption.Parquet
+      "ZIP"     -> Types.CompressionOption.Zip
+      raw       -> Types.CompressionOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_overwrite_option(value: Dynamic.Dynamic) -> Types.OverwriteOption fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CREATE_NEW_REPORT" -> Types.OverwriteOption.CreateNewReport
+      "OVERWRITE_REPORT"  -> Types.OverwriteOption.OverwriteReport
+      raw                 -> Types.OverwriteOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_refresh_cadence(value: Dynamic.Dynamic) -> Types.RefreshCadence fails InvalidWire {
+  {
+    Types.RefreshCadence(
+      frequency: decode_frequency_option(
+        Option.or_fail(without_null(wire_key(value, "Frequency")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_frequency_option(value: Dynamic.Dynamic) -> Types.FrequencyOption fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SYNCHRONOUS" -> Types.FrequencyOption.Synchronous
+      raw           -> Types.FrequencyOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_status(value: Dynamic.Dynamic) -> Types.ExecutionStatus fails InvalidWire {
+  {
+    Types.ExecutionStatus(
+      status_code: Option.map(
+        without_null(wire_key(value, "StatusCode")),
+        |item| decode_execution_status_code(item),
+      ),
+      status_reason: Option.map(
+        without_null(wire_key(value, "StatusReason")),
+        |item| decode_execution_status_reason(item),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      completed_at: Option.map(
+        without_null(wire_key(value, "CompletedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      last_updated_at: Option.map(
+        without_null(wire_key(value, "LastUpdatedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_status_code(value: Dynamic.Dynamic) -> Types.ExecutionStatusCode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INITIATION_IN_PROCESS" -> Types.ExecutionStatusCode.InitiationInProcess
+      "QUERY_QUEUED"          -> Types.ExecutionStatusCode.QueryQueued
+      "QUERY_IN_PROCESS"      -> Types.ExecutionStatusCode.QueryInProcess
+      "QUERY_FAILURE"         -> Types.ExecutionStatusCode.QueryFailure
+      "DELIVERY_IN_PROCESS"   -> Types.ExecutionStatusCode.DeliveryInProcess
+      "DELIVERY_SUCCESS"      -> Types.ExecutionStatusCode.DeliverySuccess
+      "DELIVERY_FAILURE"      -> Types.ExecutionStatusCode.DeliveryFailure
+      raw                     -> Types.ExecutionStatusCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_status_reason(value: Dynamic.Dynamic) -> Types.ExecutionStatusReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INSUFFICIENT_PERMISSION" -> Types.ExecutionStatusReason.InsufficientPermission
+      "BILL_OWNER_CHANGED"      -> Types.ExecutionStatusReason.BillOwnerChanged
+      "INTERNAL_FAILURE"        -> Types.ExecutionStatusReason.InternalFailure
+      "DEPRECATED"              -> Types.ExecutionStatusReason.Deprecated
+      raw                       -> Types.ExecutionStatusReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_export_response(value: Dynamic.Dynamic) -> Types.GetExportResponse fails InvalidWire {
+  {
+    Types.GetExportResponse(
+      export: Option.map(without_null(wire_key(value, "Export")), |item| decode_export(item)),
+      export_status: Option.map(
+        without_null(wire_key(value, "ExportStatus")),
+        |item| decode_export_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export_status(value: Dynamic.Dynamic) -> Types.ExportStatus fails InvalidWire {
+  {
+    Types.ExportStatus(
+      status_code: Option.map(
+        without_null(wire_key(value, "StatusCode")),
+        |item| decode_export_status_code(item),
+      ),
+      status_reason: Option.map(
+        without_null(wire_key(value, "StatusReason")),
+        |item| decode_execution_status_reason(item),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      last_updated_at: Option.map(
+        without_null(wire_key(value, "LastUpdatedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      last_refreshed_at: Option.map(
+        without_null(wire_key(value, "LastRefreshedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export_status_code(value: Dynamic.Dynamic) -> Types.ExportStatusCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HEALTHY"   -> Types.ExportStatusCode.Healthy
+      "UNHEALTHY" -> Types.ExportStatusCode.Unhealthy
+      raw         -> Types.ExportStatusCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_table_response(value: Dynamic.Dynamic) -> Types.GetTableResponse fails InvalidWire {
+  {
+    Types.GetTableResponse(
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.TableName(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      table_properties: Option.map(
+        without_null(wire_key(value, "TableProperties")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.TablePropertyGenericString(value: Dynamic.string(x)),
+        ),
+      ),
+      schema: Option.map(
+        without_null(wire_key(value, "Schema")),
+        |item| List.map(wire_items(item), |x| decode_column(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_column(value: Dynamic.Dynamic) -> Types.Column fails InvalidWire {
+  {
+    Types.Column(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_executions_response(value: Dynamic.Dynamic) -> Types.ListExecutionsResponse
+  fails InvalidWire {
+  {
+    Types.ListExecutionsResponse(
+      executions: Option.map(
+        without_null(wire_key(value, "Executions")),
+        |item| List.map(wire_items(item), |x| decode_execution_reference(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_reference(value: Dynamic.Dynamic) -> Types.ExecutionReference
+  fails InvalidWire {
+  {
+    Types.ExecutionReference(
+      execution_id: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ExecutionId")), InvalidWire),
+        ),
+      ),
+      execution_status: decode_execution_status(
+        Option.or_fail(without_null(wire_key(value, "ExecutionStatus")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_exports_response(value: Dynamic.Dynamic) -> Types.ListExportsResponse
+  fails InvalidWire {
+  {
+    Types.ListExportsResponse(
+      exports: Option.map(
+        without_null(wire_key(value, "Exports")),
+        |item| List.map(wire_items(item), |x| decode_export_reference(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_export_reference(value: Dynamic.Dynamic) -> Types.ExportReference fails InvalidWire {
+  {
+    Types.ExportReference(
+      export_arn: Types.Arn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ExportArn")), InvalidWire),
+        ),
+      ),
+      export_name: Types.ExportName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ExportName")), InvalidWire),
+        ),
+      ),
+      export_status: decode_export_status(
+        Option.or_fail(without_null(wire_key(value, "ExportStatus")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tables_response(value: Dynamic.Dynamic) -> Types.ListTablesResponse
+  fails InvalidWire {
+  {
+    Types.ListTablesResponse(
+      tables: Option.map(
+        without_null(wire_key(value, "Tables")),
+        |item| List.map(wire_items(item), |x| decode_table(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_table(value: Dynamic.Dynamic) -> Types.Table fails InvalidWire {
+  {
+    Types.Table(
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.TableName(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      table_properties: Option.map(
+        without_null(wire_key(value, "TableProperties")),
+        |item| List.map(wire_items(item), |x| decode_table_property_description(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_table_property_description(value: Dynamic.Dynamic) -> Types.TablePropertyDescription
+  fails InvalidWire {
+  {
+    Types.TablePropertyDescription(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      valid_values: Option.map(
+        without_null(wire_key(value, "ValidValues")),
+        |item| List.map(wire_items(item), |x| Types.GenericString(value: Dynamic.string(x))),
+      ),
+      default_value: Option.map(
+        without_null(wire_key(value, "DefaultValue")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      resource_tags: Option.map(
+        without_null(wire_key(value, "ResourceTags")),
+        |item| List.map(wire_items(item), |x| decode_resource_tag(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_tag(value: Dynamic.Dynamic) -> Types.ResourceTag fails InvalidWire {
+  {
+    Types.ResourceTag(
+      key: Types.ResourceTagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.ResourceTagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_export_response(value: Dynamic.Dynamic) -> Types.UpdateExportResponse
+  fails InvalidWire {
+  {
+    Types.UpdateExportResponse(
+      export_arn: Option.map(
+        without_null(wire_key(value, "ExportArn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_export(endpoint: String, input: Types.CreateExportRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "CreateExport",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_create_export_request(input)),
+  )
+}
+
+fn request_delete_export(endpoint: String, input: Types.DeleteExportRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "DeleteExport",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_export_request(input)),
+  )
+}
+
+fn request_get_execution(endpoint: String, input: Types.GetExecutionRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "GetExecution",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_execution_request(input)),
+  )
+}
+
+fn request_get_export(endpoint: String, input: Types.GetExportRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "GetExport",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_export_request(input)),
+  )
+}
+
+fn request_get_table(endpoint: String, input: Types.GetTableRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "GetTable",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_table_request(input)),
+  )
+}
+
+fn request_list_executions(endpoint: String, input: Types.ListExecutionsRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "ListExecutions",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_executions_request(input)),
+  )
+}
+
+fn request_list_exports(endpoint: String, input: Types.ListExportsRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "ListExports",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_exports_request(input)),
+  )
+}
+
+fn request_list_tables(endpoint: String, input: Types.ListTablesRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "ListTables",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tables_request(input)),
+  )
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "ListTagsForResource",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tags_for_resource_request(input)),
+  )
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "TagResource",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_tag_resource_request(input)),
+  )
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "UntagResource",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_untag_resource_request(input)),
+  )
+}
+
+fn request_update_export(endpoint: String, input: Types.UpdateExportRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AWSBillingAndCostManagementDataExports",
+    "UpdateExport",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_update_export_request(input)),
+  )
+}
+
+pub opaque type AWSBillingAndCostManagementDataExportsClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSBillingAndCostManagementDataExportsClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSBillingAndCostManagementDataExportsClientConfig(region:, credentials:)
+}
+
+pub handler AWSBillingAndCostManagementDataExportsClient(
+  config: AWSBillingAndCostManagementDataExportsClientConfig,
+): AWSBillingAndCostManagementDataExports {
+  init(config: AWSBillingAndCostManagementDataExportsClientConfig) { Self(config: config) }
+
+  suspend fn create_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreateExport", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteExport", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_delete_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DeleteExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_execution(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_execution(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetExecution", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetExecution",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetExecution", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetExecution", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_execution_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetExecution",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExecution",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetExecution",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_table(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTable", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_table(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTable", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTable",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTable", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTable", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_table_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTable",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTable",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_executions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListExecutions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_executions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListExecutions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListExecutions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListExecutions", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListExecutions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_executions_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListExecutions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExecutions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListExecutions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_exports(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_exports(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListExports", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_exports_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListExports",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListExports",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tables(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tables(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tables_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_export(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateExport", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_export(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateExport", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateExport",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateExport", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateExport", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_export_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdateExport",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateExport",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateExport",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}
