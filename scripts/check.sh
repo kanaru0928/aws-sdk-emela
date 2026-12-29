@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-./scripts/runtime.sh
 mkdir -p target/check
 manifests=(*/Pome.toml)
 summary=$(awk -v services="${#manifests[@]}" '
