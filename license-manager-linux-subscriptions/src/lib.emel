@@ -1,0 +1,1830 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect LicenseManagerLinuxSubscriptions {
+  suspend fn deregister_subscription_provider(
+    input: Types.DeregisterSubscriptionProviderRequest,
+  ) -> Types.DeregisterSubscriptionProviderResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_registered_subscription_provider(
+    input: Types.GetRegisteredSubscriptionProviderRequest,
+  ) -> Types.GetRegisteredSubscriptionProviderResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_service_settings(
+    input: Types.GetServiceSettingsRequest,
+  ) -> Types.GetServiceSettingsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_linux_subscription_instances(
+    input: Types.ListLinuxSubscriptionInstancesRequest,
+  ) -> Types.ListLinuxSubscriptionInstancesResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_linux_subscriptions(
+    input: Types.ListLinuxSubscriptionsRequest,
+  ) -> Types.ListLinuxSubscriptionsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_registered_subscription_providers(
+    input: Types.ListRegisteredSubscriptionProvidersRequest,
+  ) -> Types.ListRegisteredSubscriptionProvidersResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn register_subscription_provider(
+    input: Types.RegisterSubscriptionProviderRequest,
+  ) -> Types.RegisterSubscriptionProviderResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | ClientError
+  suspend fn update_service_settings(
+    input: Types.UpdateServiceSettingsRequest,
+  ) -> Types.UpdateServiceSettingsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://license-manager-linux-subscriptions-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://license-manager-linux-subscriptions-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://license-manager-linux-subscriptions.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://license-manager-linux-subscriptions.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "license-manager-linux-subscriptions",
+    region,
+    parameters,
+  )
+}
+
+fn encode_filter(value: Types.Filter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("Name", Dynamic.Text(item))),
+        Option.map(
+          value.values,
+          |item| ("Values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+        ),
+        Option.map(value.operator, |item| ("Operator", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_linux_subscriptions_discovery_settings(
+  value: Types.LinuxSubscriptionsDiscoverySettings,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("SourceRegions", Dynamic.Items(List.map(value.source_regions, |x| Dynamic.Text(x))))),
+        Some(("OrganizationIntegration", Dynamic.Text(value.organization_integration.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(without_null(wire_key(value, "message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_registered_subscription_provider_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetRegisteredSubscriptionProviderResponse fails InvalidWire {
+  {
+    Types.GetRegisteredSubscriptionProviderResponse(
+      subscription_provider_arn: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderArn")),
+        |item| Types.SubscriptionProviderArn(value: Dynamic.string(item)),
+      ),
+      subscription_provider_source: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderSource")),
+        |item| Types.SubscriptionProviderSource(value: Dynamic.string(item)),
+      ),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      subscription_provider_status: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderStatus")),
+        |item| Types.SubscriptionProviderStatus(value: Dynamic.string(item)),
+      ),
+      subscription_provider_status_message: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderStatusMessage")),
+        |item| Dynamic.string(item),
+      ),
+      last_successful_data_retrieval_time: Option.map(
+        without_null(wire_key(value, "LastSuccessfulDataRetrievalTime")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_service_settings_response(value: Dynamic.Dynamic) -> Types.GetServiceSettingsResponse
+  fails InvalidWire {
+  {
+    Types.GetServiceSettingsResponse(
+      linux_subscriptions_discovery: Option.map(
+        without_null(wire_key(value, "LinuxSubscriptionsDiscovery")),
+        |item| Types.LinuxSubscriptionsDiscovery(value: Dynamic.string(item)),
+      ),
+      linux_subscriptions_discovery_settings: Option.map(
+        without_null(wire_key(value, "LinuxSubscriptionsDiscoverySettings")),
+        |item| decode_linux_subscriptions_discovery_settings(item),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.Status(value: Dynamic.string(item)),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      home_regions: Option.map(
+        without_null(wire_key(value, "HomeRegions")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_linux_subscriptions_discovery_settings(
+  value: Dynamic.Dynamic,
+) -> Types.LinuxSubscriptionsDiscoverySettings fails InvalidWire {
+  {
+    Types.LinuxSubscriptionsDiscoverySettings(
+      source_regions: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "SourceRegions")), InvalidWire)),
+        |x| Dynamic.string(x),
+      ),
+      organization_integration: Types.OrganizationIntegration(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "OrganizationIntegration")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_linux_subscription_instances_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListLinuxSubscriptionInstancesResponse fails InvalidWire {
+  {
+    Types.ListLinuxSubscriptionInstancesResponse(
+      instances: Option.map(
+        without_null(wire_key(value, "Instances")),
+        |item| List.map(wire_items(item), |x| decode_instance(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_instance(value: Dynamic.Dynamic) -> Types.Instance fails InvalidWire {
+  {
+    Types.Instance(
+      ami_id: Option.map(without_null(wire_key(value, "AmiId")), |item| Dynamic.string(item)),
+      instance_id: Option.map(
+        without_null(wire_key(value, "InstanceID")),
+        |item| Dynamic.string(item),
+      ),
+      instance_type: Option.map(
+        without_null(wire_key(value, "InstanceType")),
+        |item| Dynamic.string(item),
+      ),
+      account_id: Option.map(
+        without_null(wire_key(value, "AccountID")),
+        |item| Dynamic.string(item),
+      ),
+      status: Option.map(without_null(wire_key(value, "Status")), |item| Dynamic.string(item)),
+      region: Option.map(without_null(wire_key(value, "Region")), |item| Dynamic.string(item)),
+      usage_operation: Option.map(
+        without_null(wire_key(value, "UsageOperation")),
+        |item| Dynamic.string(item),
+      ),
+      product_code: Option.map(
+        without_null(wire_key(value, "ProductCode")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      last_updated_time: Option.map(
+        without_null(wire_key(value, "LastUpdatedTime")),
+        |item| Dynamic.string(item),
+      ),
+      subscription_name: Option.map(
+        without_null(wire_key(value, "SubscriptionName")),
+        |item| Dynamic.string(item),
+      ),
+      os_version: Option.map(
+        without_null(wire_key(value, "OsVersion")),
+        |item| Dynamic.string(item),
+      ),
+      subscription_provider_create_time: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderCreateTime")),
+        |item| Dynamic.string(item),
+      ),
+      subscription_provider_update_time: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderUpdateTime")),
+        |item| Dynamic.string(item),
+      ),
+      dual_subscription: Option.map(
+        without_null(wire_key(value, "DualSubscription")),
+        |item| Dynamic.string(item),
+      ),
+      registered_with_subscription_provider: Option.map(
+        without_null(wire_key(value, "RegisteredWithSubscriptionProvider")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_linux_subscriptions_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListLinuxSubscriptionsResponse fails InvalidWire {
+  {
+    Types.ListLinuxSubscriptionsResponse(
+      subscriptions: Option.map(
+        without_null(wire_key(value, "Subscriptions")),
+        |item| List.map(wire_items(item), |x| decode_subscription(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_subscription(value: Dynamic.Dynamic) -> Types.Subscription fails InvalidWire {
+  {
+    Types.Subscription(
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      type_value: Option.map(without_null(wire_key(value, "Type")), |item| Dynamic.string(item)),
+      instance_count: Option.map(
+        without_null(wire_key(value, "InstanceCount")),
+        |item| Types.BoxLong(value: Dynamic.int64(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_registered_subscription_providers_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListRegisteredSubscriptionProvidersResponse fails InvalidWire {
+  {
+    Types.ListRegisteredSubscriptionProvidersResponse(
+      registered_subscription_providers: Option.map(
+        without_null(wire_key(value, "RegisteredSubscriptionProviders")),
+        |item| List.map(wire_items(item), |x| decode_registered_subscription_provider(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_registered_subscription_provider(
+  value: Dynamic.Dynamic,
+) -> Types.RegisteredSubscriptionProvider fails InvalidWire {
+  {
+    Types.RegisteredSubscriptionProvider(
+      subscription_provider_arn: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderArn")),
+        |item| Types.SubscriptionProviderArn(value: Dynamic.string(item)),
+      ),
+      subscription_provider_source: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderSource")),
+        |item| Types.SubscriptionProviderSource(value: Dynamic.string(item)),
+      ),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      subscription_provider_status: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderStatus")),
+        |item| Types.SubscriptionProviderStatus(value: Dynamic.string(item)),
+      ),
+      subscription_provider_status_message: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderStatusMessage")),
+        |item| Dynamic.string(item),
+      ),
+      last_successful_data_retrieval_time: Option.map(
+        without_null(wire_key(value, "LastSuccessfulDataRetrievalTime")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_register_subscription_provider_response(
+  value: Dynamic.Dynamic,
+) -> Types.RegisterSubscriptionProviderResponse fails InvalidWire {
+  {
+    Types.RegisterSubscriptionProviderResponse(
+      subscription_provider_source: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderSource")),
+        |item| Types.SubscriptionProviderSource(value: Dynamic.string(item)),
+      ),
+      subscription_provider_arn: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderArn")),
+        |item| Dynamic.string(item),
+      ),
+      subscription_provider_status: Option.map(
+        without_null(wire_key(value, "SubscriptionProviderStatus")),
+        |item| Types.SubscriptionProviderStatus(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_service_settings_response(
+  value: Dynamic.Dynamic,
+) -> Types.UpdateServiceSettingsResponse fails InvalidWire {
+  {
+    Types.UpdateServiceSettingsResponse(
+      linux_subscriptions_discovery: Option.map(
+        without_null(wire_key(value, "LinuxSubscriptionsDiscovery")),
+        |item| Types.LinuxSubscriptionsDiscovery(value: Dynamic.string(item)),
+      ),
+      linux_subscriptions_discovery_settings: Option.map(
+        without_null(wire_key(value, "LinuxSubscriptionsDiscoverySettings")),
+        |item| decode_linux_subscriptions_discovery_settings(item),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.Status(value: Dynamic.string(item)),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+      home_regions: Option.map(
+        without_null(wire_key(value, "HomeRegions")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_deregister_subscription_provider(
+  endpoint: String,
+  input: Types.DeregisterSubscriptionProviderRequest,
+) {
+  url = wire_url(endpoint, "/subscription/DeregisterSubscriptionProvider", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.subscription_provider_arn,
+              |item| ("SubscriptionProviderArn", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_registered_subscription_provider(
+  endpoint: String,
+  input: Types.GetRegisteredSubscriptionProviderRequest,
+) {
+  url = wire_url(endpoint, "/subscription/GetRegisteredSubscriptionProvider", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.subscription_provider_arn,
+              |item| ("SubscriptionProviderArn", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_service_settings(endpoint: String, input: Types.GetServiceSettingsRequest) {
+  url = wire_url(endpoint, "/subscription/GetServiceSettings", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_linux_subscription_instances(
+  endpoint: String,
+  input: Types.ListLinuxSubscriptionInstancesRequest,
+) {
+  url = wire_url(endpoint, "/subscription/ListLinuxSubscriptionInstances", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.filters,
+              |item| ("Filters", Dynamic.Items(List.map(item, |x| encode_filter(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_linux_subscriptions(endpoint: String, input: Types.ListLinuxSubscriptionsRequest) {
+  url = wire_url(endpoint, "/subscription/ListLinuxSubscriptions", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.filters,
+              |item| ("Filters", Dynamic.Items(List.map(item, |x| encode_filter(x)))),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_registered_subscription_providers(
+  endpoint: String,
+  input: Types.ListRegisteredSubscriptionProvidersRequest,
+) {
+  url = wire_url(endpoint, "/subscription/ListRegisteredSubscriptionProviders", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item))),
+            Option.map(
+              input.subscription_provider_sources,
+              |item| (
+                "SubscriptionProviderSources",
+                Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_register_subscription_provider(
+  endpoint: String,
+  input: Types.RegisterSubscriptionProviderRequest,
+) {
+  url = wire_url(endpoint, "/subscription/RegisterSubscriptionProvider", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.subscription_provider_source,
+              |item| ("SubscriptionProviderSource", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(input.tag_keys, |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_service_settings(endpoint: String, input: Types.UpdateServiceSettingsRequest) {
+  url = wire_url(endpoint, "/subscription/UpdateServiceSettings", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.allow_update, |item| ("AllowUpdate", Dynamic.Bool(item))),
+            Some(
+              (
+                "LinuxSubscriptionsDiscovery",
+                Dynamic.Text(input.linux_subscriptions_discovery.value),
+              ),
+            ),
+            Some(
+              (
+                "LinuxSubscriptionsDiscoverySettings",
+                encode_linux_subscriptions_discovery_settings(
+                  input.linux_subscriptions_discovery_settings,
+                ),
+              ),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type LicenseManagerLinuxSubscriptionsClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> LicenseManagerLinuxSubscriptionsClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  LicenseManagerLinuxSubscriptionsClientConfig(region:, credentials:)
+}
+
+pub handler LicenseManagerLinuxSubscriptionsClient(
+  config: LicenseManagerLinuxSubscriptionsClientConfig,
+): LicenseManagerLinuxSubscriptions {
+  init(config: LicenseManagerLinuxSubscriptionsClientConfig) { Self(config: config) }
+
+  suspend fn deregister_subscription_provider(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DeregisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_deregister_subscription_provider(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DeregisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeregisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DeregisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DeregisterSubscriptionProvider",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeregisterSubscriptionProviderResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeregisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_registered_subscription_provider(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_registered_subscription_provider(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetRegisteredSubscriptionProvider",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_registered_subscription_provider_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRegisteredSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetRegisteredSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRegisteredSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRegisteredSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetRegisteredSubscriptionProvider",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_service_settings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetServiceSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_service_settings(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetServiceSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetServiceSettings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetServiceSettings", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetServiceSettings", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_service_settings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetServiceSettings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetServiceSettings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_linux_subscription_instances(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_list_linux_subscription_instances(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ListLinuxSubscriptionInstances",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_linux_subscription_instances_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptionInstances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptionInstances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptionInstances",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptionInstances",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_linux_subscriptions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListLinuxSubscriptions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_linux_subscriptions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListLinuxSubscriptions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListLinuxSubscriptions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListLinuxSubscriptions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListLinuxSubscriptions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_linux_subscriptions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListLinuxSubscriptions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListLinuxSubscriptions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_registered_subscription_providers(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_list_registered_subscription_providers(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ListRegisteredSubscriptionProviders",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_registered_subscription_providers_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRegisteredSubscriptionProviders",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRegisteredSubscriptionProviders",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRegisteredSubscriptionProviders",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRegisteredSubscriptionProviders",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn register_subscription_provider(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_register_subscription_provider(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "RegisterSubscriptionProvider",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_register_subscription_provider_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterSubscriptionProvider",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RegisterSubscriptionProvider",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_service_settings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateServiceSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_service_settings(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateServiceSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateServiceSettings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateServiceSettings", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateServiceSettings", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_service_settings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "UpdateServiceSettings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateServiceSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateServiceSettings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

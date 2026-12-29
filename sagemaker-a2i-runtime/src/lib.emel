@@ -1,0 +1,1032 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonSageMakerA2IRuntime {
+  suspend fn delete_human_loop(input: Types.DeleteHumanLoopRequest) -> Types.DeleteHumanLoopResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn describe_human_loop(
+    input: Types.DescribeHumanLoopRequest,
+  ) -> Types.DescribeHumanLoopResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_human_loops(input: Types.ListHumanLoopsRequest) -> Types.ListHumanLoopsResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn start_human_loop(input: Types.StartHumanLoopRequest) -> Types.StartHumanLoopResponse
+    fails Types.ConflictException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn stop_human_loop(input: Types.StopHumanLoopRequest) -> Types.StopHumanLoopResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://a2i-runtime.sagemaker-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://a2i-runtime.sagemaker-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://a2i-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://a2i-runtime.sagemaker.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "sagemaker",
+    region,
+    parameters,
+  )
+}
+
+fn encode_sort_order(value: Types.SortOrder) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SortOrder.Ascending    -> Dynamic.Text("Ascending")
+    Types.SortOrder.Descending   -> Dynamic.Text("Descending")
+    Types.SortOrder.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_human_loop_data_attributes(value: Types.HumanLoopDataAttributes) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.content_classifiers,
+          |item| (
+            "ContentClassifiers",
+            Dynamic.Items(List.map(item, |x| encode_content_classifier(x))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_content_classifier(value: Types.ContentClassifier) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ContentClassifier.FreeOfPersonallyIdentifiableInformation -> Dynamic.Text(
+      "FreeOfPersonallyIdentifiableInformation",
+    )
+    Types.ContentClassifier.FreeOfAdultContent -> Dynamic.Text("FreeOfAdultContent")
+    Types.ContentClassifier.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_human_loop_input(value: Types.HumanLoopInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.input_content, |item| ("InputContent", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_human_loop_response(value: Dynamic.Dynamic) -> Types.DescribeHumanLoopResponse
+  fails InvalidWire {
+  {
+    Types.DescribeHumanLoopResponse(
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+        ),
+      ),
+      failure_reason: Option.map(
+        without_null(wire_key(value, "FailureReason")),
+        |item| Dynamic.string(item),
+      ),
+      failure_code: Option.map(
+        without_null(wire_key(value, "FailureCode")),
+        |item| Dynamic.string(item),
+      ),
+      human_loop_status: Option.map(
+        without_null(wire_key(value, "HumanLoopStatus")),
+        |item| decode_human_loop_status(item),
+      ),
+      human_loop_name: Option.map(
+        without_null(wire_key(value, "HumanLoopName")),
+        |item| Types.HumanLoopName(value: Dynamic.string(item)),
+      ),
+      human_loop_arn: Option.map(
+        without_null(wire_key(value, "HumanLoopArn")),
+        |item| Types.HumanLoopArn(value: Dynamic.string(item)),
+      ),
+      flow_definition_arn: Option.map(
+        without_null(wire_key(value, "FlowDefinitionArn")),
+        |item| Types.FlowDefinitionArn(value: Dynamic.string(item)),
+      ),
+      human_loop_output: Option.map(
+        without_null(wire_key(value, "HumanLoopOutput")),
+        |item| decode_human_loop_output(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_human_loop_status(value: Dynamic.Dynamic) -> Types.HumanLoopStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "InProgress" -> Types.HumanLoopStatus.InProgress
+      "Failed"     -> Types.HumanLoopStatus.Failed
+      "Completed"  -> Types.HumanLoopStatus.Completed
+      "Stopped"    -> Types.HumanLoopStatus.Stopped
+      "Stopping"   -> Types.HumanLoopStatus.Stopping
+      raw          -> Types.HumanLoopStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_human_loop_output(value: Dynamic.Dynamic) -> Types.HumanLoopOutput fails InvalidWire {
+  {
+    Types.HumanLoopOutput(
+      output_s3uri: Option.map(
+        without_null(wire_key(value, "OutputS3Uri")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_human_loops_response(value: Dynamic.Dynamic) -> Types.ListHumanLoopsResponse
+  fails InvalidWire {
+  {
+    Types.ListHumanLoopsResponse(
+      human_loop_summaries: Option.map(
+        without_null(wire_key(value, "HumanLoopSummaries")),
+        |item| List.map(wire_items(item), |x| decode_human_loop_summary(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_human_loop_summary(value: Dynamic.Dynamic) -> Types.HumanLoopSummary fails InvalidWire {
+  {
+    Types.HumanLoopSummary(
+      human_loop_name: Option.map(
+        without_null(wire_key(value, "HumanLoopName")),
+        |item| Types.HumanLoopName(value: Dynamic.string(item)),
+      ),
+      human_loop_status: Option.map(
+        without_null(wire_key(value, "HumanLoopStatus")),
+        |item| decode_human_loop_status(item),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+        ),
+      ),
+      failure_reason: Option.map(
+        without_null(wire_key(value, "FailureReason")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+      flow_definition_arn: Option.map(
+        without_null(wire_key(value, "FlowDefinitionArn")),
+        |item| Types.FlowDefinitionArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_human_loop_response(value: Dynamic.Dynamic) -> Types.StartHumanLoopResponse
+  fails InvalidWire {
+  {
+    Types.StartHumanLoopResponse(
+      human_loop_arn: Option.map(
+        without_null(wire_key(value, "HumanLoopArn")),
+        |item| Types.HumanLoopArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.FailureReason(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_delete_human_loop(endpoint: String, input: Types.DeleteHumanLoopRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.human_loop_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/human-loops/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_human_loop(endpoint: String, input: Types.DescribeHumanLoopRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.human_loop_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/human-loops/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_human_loops(endpoint: String, input: Types.ListHumanLoopsRequest) {
+  url = wire_url(
+    endpoint,
+    "/human-loops",
+    "",
+    [
+      (
+        "CreationTimeAfter",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.creation_time_after,
+              |item| Dynamic.Text(Scalar.format_timestamp(item.value, Scalar.DateTime)),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "CreationTimeBefore",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.creation_time_before,
+              |item| Dynamic.Text(Scalar.format_timestamp(item.value, Scalar.DateTime)),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "FlowDefinitionArn",
+        Option.or(
+          Option.map(
+            Option.map(input.flow_definition_arn, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "MaxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "NextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "SortOrder",
+        Option.or(
+          Option.map(Option.map(input.sort_order, |item| encode_sort_order(item)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_human_loop(endpoint: String, input: Types.StartHumanLoopRequest) {
+  url = wire_url(endpoint, "/human-loops", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.data_attributes,
+              |item| ("DataAttributes", encode_human_loop_data_attributes(item)),
+            ),
+            Option.map(
+              input.flow_definition_arn,
+              |item| ("FlowDefinitionArn", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.human_loop_input,
+              |item| ("HumanLoopInput", encode_human_loop_input(item)),
+            ),
+            Option.map(input.human_loop_name, |item| ("HumanLoopName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_stop_human_loop(endpoint: String, input: Types.StopHumanLoopRequest) {
+  url = wire_url(endpoint, "/human-loops/stop", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.human_loop_name, |item| ("HumanLoopName", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AmazonSageMakerA2IRuntimeClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonSageMakerA2IRuntimeClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonSageMakerA2IRuntimeClientConfig(region:, credentials:)
+}
+
+pub handler AmazonSageMakerA2IRuntimeClient(
+  config: AmazonSageMakerA2IRuntimeClientConfig,
+): AmazonSageMakerA2IRuntime {
+  init(config: AmazonSageMakerA2IRuntimeClientConfig) { Self(config: config) }
+
+  suspend fn delete_human_loop(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_human_loop(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteHumanLoop",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteHumanLoop", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteHumanLoop", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteHumanLoopResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteHumanLoop",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_human_loop(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_human_loop(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeHumanLoop",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeHumanLoop", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeHumanLoop", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_human_loop_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeHumanLoop",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeHumanLoop",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_human_loops(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListHumanLoops", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_human_loops(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListHumanLoops", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListHumanLoops",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListHumanLoops", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListHumanLoops", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_human_loops_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListHumanLoops",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListHumanLoops",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListHumanLoops",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListHumanLoops",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListHumanLoops",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListHumanLoops",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_human_loop(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_human_loop(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartHumanLoop",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "StartHumanLoop", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartHumanLoop", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_human_loop_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "StartHumanLoop",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartHumanLoop",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn stop_human_loop(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StopHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_stop_human_loop(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StopHumanLoop", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StopHumanLoop",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "StopHumanLoop", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StopHumanLoop", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.StopHumanLoopResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StopHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopHumanLoop",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StopHumanLoop",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

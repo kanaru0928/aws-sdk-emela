@@ -1,0 +1,893 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AppConfig {
+  suspend fn get_configuration(
+    input: Types.GetConfigurationRequest,
+  ) -> Types.GetConfigurationResponse
+    fails Types.AccessDeniedException | Types.BadGatewayException | Types.InternalServerException | Types.LoopDetectedException | Types.RequestEntityTooLargeException | Types.ServiceUnavailableException | Types.ThrottlingException | Types.UpgradeRequiredException | Types.ValidationException | ClientError
+  suspend fn get_flag(input: Types.GetFlagRequest) -> Types.GetFlagResponse
+    fails Types.AccessDeniedException | Types.BadGatewayException | Types.InternalServerException | Types.LoopDetectedException | Types.RequestEntityTooLargeException | Types.ServiceUnavailableException | Types.ThrottlingException | Types.UpgradeRequiredException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"The extension's endpoint on the Cloud Extensions runtime, including its path, such as http://localhost:5333/appconfig.\",\"type\":\"String\"}},\"rules\":[{\"documentation\":\"Use the endpoint the caller set.\",\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"}},\"type\":\"endpoint\"},{\"documentation\":\"Otherwise call the runtime on this host, on its default port.\",\"conditions\":[],\"endpoint\":{\"url\":\"http://localhost:5333/appconfig\"},\"type\":\"endpoint\"}]}",
+    "appconfig",
+    region,
+    parameters,
+  )
+}
+
+fn encode_get_configuration_request(value: Types.GetConfigurationRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.application, |item| ("application", Dynamic.Text(item.value))),
+        Option.map(value.environment, |item| ("environment", Dynamic.Text(item.value))),
+        Option.map(value.configuration, |item| ("configuration", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_flag_request(value: Types.GetFlagRequest) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.application, |item| ("application", Dynamic.Text(item.value))),
+        Option.map(value.environment, |item| ("environment", Dynamic.Text(item.value))),
+        Option.map(value.configuration, |item| ("configuration", Dynamic.Text(item.value))),
+        Option.map(value.flag, |item| ("flag", Dynamic.Text(item.value))),
+        Option.map(
+          value.context,
+          |item| ("context", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_get_configuration_response(value: Dynamic.Dynamic) -> Types.GetConfigurationResponse
+  fails InvalidWire {
+  {
+    Types.GetConfigurationResponse(
+      content: Types.ConfigurationContent(
+        value: Option.or_fail(
+          Bytes.from_base64(
+            Dynamic.string(Option.or_fail(without_null(wire_key(value, "content")), InvalidWire)),
+          ),
+          InvalidWire,
+        ),
+      ),
+      content_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "contentType")), InvalidWire),
+      ),
+      revision: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "revision")), InvalidWire),
+      ),
+      version_label: Option.map(
+        without_null(wire_key(value, "versionLabel")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_access_denied_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_reason(value: Dynamic.Dynamic) -> Types.AccessDeniedReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "MISSING_AUTHENTICATION"  -> Types.AccessDeniedReason.MissingAuthentication
+      "SIGNATURE_EXPIRED"       -> Types.AccessDeniedReason.SignatureExpired
+      "UNKNOWN_ACCESS_KEY"      -> Types.AccessDeniedReason.UnknownAccessKey
+      "IAM_CREDENTIAL_USED"     -> Types.AccessDeniedReason.IamCredentialUsed
+      "SIGNATURE_MISMATCH"      -> Types.AccessDeniedReason.SignatureMismatch
+      "ACCESS_DENIED_BY_REMOTE" -> Types.AccessDeniedReason.AccessDeniedByRemote
+      raw                       -> Types.AccessDeniedReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bad_gateway_exception(value: Dynamic.Dynamic) -> Types.BadGatewayException
+  fails InvalidWire {
+  {
+    Types.BadGatewayException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_bad_gateway_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      extension: Option.map(
+        without_null(wire_key(value, "extension")),
+        |item| Dynamic.string(item),
+      ),
+      version: Option.map(without_null(wire_key(value, "version")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bad_gateway_reason(value: Dynamic.Dynamic) -> Types.BadGatewayReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PROFILE_NOT_FOUND"           -> Types.BadGatewayReason.ProfileNotFound
+      "PROFILE_ACCESS_DENIED"       -> Types.BadGatewayReason.ProfileAccessDenied
+      "PROFILE_RETRIEVAL_THROTTLED" -> Types.BadGatewayReason.ProfileRetrievalThrottled
+      "PROFILE_RETRIEVAL_FAILED"    -> Types.BadGatewayReason.ProfileRetrievalFailed
+      "PROFILE_UNREADABLE"          -> Types.BadGatewayReason.ProfileUnreadable
+      "EXTENSION_INVALID_RESPONSE"  -> Types.BadGatewayReason.ExtensionInvalidResponse
+      "EXTENSION_CRASHED"           -> Types.BadGatewayReason.ExtensionCrashed
+      "EXTENSION_INITIALIZE_FAILED" -> Types.BadGatewayReason.ExtensionInitializeFailed
+      "EXTENSION_UNREADABLE"        -> Types.BadGatewayReason.ExtensionUnreadable
+      "EXTENSION_LOAD_FAILED"       -> Types.BadGatewayReason.ExtensionLoadFailed
+      "REMOTE_UNREACHABLE"          -> Types.BadGatewayReason.RemoteUnreachable
+      raw                           -> Types.BadGatewayReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_loop_detected_exception(value: Dynamic.Dynamic) -> Types.LoopDetectedException
+  fails InvalidWire {
+  {
+    Types.LoopDetectedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_request_entity_too_large_exception(
+  value: Dynamic.Dynamic,
+) -> Types.RequestEntityTooLargeException fails InvalidWire {
+  {
+    Types.RequestEntityTooLargeException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_unavailable_exception(value: Dynamic.Dynamic) -> Types.ServiceUnavailableException
+  fails InvalidWire {
+  {
+    Types.ServiceUnavailableException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_service_unavailable_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      extension: Option.map(
+        without_null(wire_key(value, "extension")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_unavailable_reason(value: Dynamic.Dynamic) -> Types.ServiceUnavailableReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PROFILE_LOADING"        -> Types.ServiceUnavailableReason.ProfileLoading
+      "EXTENSION_LOADING"      -> Types.ServiceUnavailableReason.ExtensionLoading
+      "EXTENSION_REMOVED"      -> Types.ServiceUnavailableReason.ExtensionRemoved
+      "EXTENSION_RELOADED"     -> Types.ServiceUnavailableReason.ExtensionReloaded
+      "EXTENSION_EXITED"       -> Types.ServiceUnavailableReason.ExtensionExited
+      "RUNTIME_SHUTTING_DOWN"  -> Types.ServiceUnavailableReason.RuntimeShuttingDown
+      "SECRET_KEY_UNAVAILABLE" -> Types.ServiceUnavailableReason.SecretKeyUnavailable
+      raw                      -> Types.ServiceUnavailableReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_throttling_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      retry_after_seconds: Option.map(
+        without_null(wire_key(value, "retryAfterSeconds")),
+        |item| Dynamic.int(item),
+      ),
+      extension: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "extension")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_reason(value: Dynamic.Dynamic) -> Types.ThrottlingReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "THROTTLED_BY_RUNTIME" -> Types.ThrottlingReason.ThrottledByRuntime
+      "THROTTLED_BY_REMOTE"  -> Types.ThrottlingReason.ThrottledByRemote
+      raw                    -> Types.ThrottlingReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upgrade_required_exception(value: Dynamic.Dynamic) -> Types.UpgradeRequiredException
+  fails InvalidWire {
+  {
+    Types.UpgradeRequiredException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_upgrade_required_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      extension: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "extension")), InvalidWire),
+      ),
+      version: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "version")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upgrade_required_reason(value: Dynamic.Dynamic) -> Types.UpgradeRequiredReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "EXTENSION_REQUIRES_RUNTIME_UPGRADE" -> Types.UpgradeRequiredReason.ExtensionRequiresRuntimeUpgrade
+      "AUTHENTICATION_REQUIRES_RUNTIME_UPGRADE" -> Types.UpgradeRequiredReason.AuthenticationRequiresRuntimeUpgrade
+      raw -> Types.UpgradeRequiredReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      errors: Option.map(
+        without_null(wire_key(value, "errors")),
+        |item| List.map(wire_items(item), |x| decode_validation_error(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FIELD_VALIDATION_FAILED" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "CANNOT_PARSE"            -> Types.ValidationExceptionReason.CannotParse
+      "UNKNOWN_OPERATION"       -> Types.ValidationExceptionReason.UnknownOperation
+      raw                       -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_error(value: Dynamic.Dynamic) -> Types.ValidationError fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("fieldConstraint", item) -> Types.ValidationError.ValidationErrorFieldConstraint(
+        decode_field_constraint(item),
+      )
+      ("semanticError", item) -> Types.ValidationError.ValidationErrorSemanticError(
+        decode_semantic_error(item),
+      )
+      (tag, item) -> Types.ValidationError.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_field_constraint(value: Dynamic.Dynamic) -> Types.FieldConstraint fails InvalidWire {
+  {
+    Types.FieldConstraint(
+      field: Dynamic.string(Option.or_fail(without_null(wire_key(value, "field")), InvalidWire)),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+      constraint: decode_constraint(
+        Option.or_fail(without_null(wire_key(value, "constraint")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_constraint(value: Dynamic.Dynamic) -> Types.Constraint fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("required", item) -> Types.Constraint.Required(Dynamic.bool(item))
+      ("type", item)     -> Types.Constraint.Type(decode_type_constraint(item))
+      ("length", item)   -> Types.Constraint.Length(decode_length_constraint(item))
+      ("range", item)    -> Types.Constraint.Range(decode_range_constraint(item))
+      ("pattern", item)  -> Types.Constraint.Pattern(decode_pattern_constraint(item))
+      ("enum", item)     -> Types.Constraint.Enum(decode_enum_constraint(item))
+      ("union", item)    -> Types.Constraint.Union(Dynamic.bool(item))
+      (tag, item)        -> Types.Constraint.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_type_constraint(value: Dynamic.Dynamic) -> Types.TypeConstraint fails InvalidWire {
+  {
+    Types.TypeConstraint(
+      expected: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "expected")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_length_constraint(value: Dynamic.Dynamic) -> Types.LengthConstraint fails InvalidWire {
+  {
+    Types.LengthConstraint(
+      min: Option.map(without_null(wire_key(value, "min")), |item| Dynamic.int64(item)),
+      max: Option.map(without_null(wire_key(value, "max")), |item| Dynamic.int64(item)),
+      tested: Dynamic.int64(Option.or_fail(without_null(wire_key(value, "tested")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_range_constraint(value: Dynamic.Dynamic) -> Types.RangeConstraint fails InvalidWire {
+  {
+    Types.RangeConstraint(
+      min: Option.map(without_null(wire_key(value, "min")), |item| Scalar.decode_float(item)),
+      max: Option.map(without_null(wire_key(value, "max")), |item| Scalar.decode_float(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pattern_constraint(value: Dynamic.Dynamic) -> Types.PatternConstraint fails InvalidWire {
+  {
+    Types.PatternConstraint(
+      pattern: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "pattern")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_enum_constraint(value: Dynamic.Dynamic) -> Types.EnumConstraint fails InvalidWire {
+  {
+    Types.EnumConstraint(
+      allowed: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "allowed")), InvalidWire)),
+        |x| Dynamic.string(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_semantic_error(value: Dynamic.Dynamic) -> Types.SemanticError fails InvalidWire {
+  {
+    Types.SemanticError(
+      problem: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "problem")), InvalidWire),
+      ),
+      item: Option.map(without_null(wire_key(value, "item")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_flag_response(value: Dynamic.Dynamic) -> Types.GetFlagResponse fails InvalidWire {
+  {
+    Types.GetFlagResponse(
+      enabled: Dynamic.bool(Option.or_fail(without_null(wire_key(value, "enabled")), InvalidWire)),
+      variant: Option.map(without_null(wire_key(value, "variant")), |item| Dynamic.string(item)),
+      attributes: Option.map(
+        without_null(wire_key(value, "attributes")),
+        |item| Map.map_values(wire_fields(item), |x| decode_flag_attribute_value(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_flag_attribute_value(value: Dynamic.Dynamic) -> Types.FlagAttributeValue
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("string", item)  -> Types.FlagAttributeValue.String(Dynamic.string(item))
+      ("number", item)  -> Types.FlagAttributeValue.Number(Scalar.decode_float(item))
+      ("boolean", item) -> Types.FlagAttributeValue.Boolean(Dynamic.bool(item))
+      ("stringList", item) -> Types.FlagAttributeValue.StringList(
+        List.map(wire_items(item), |x| Dynamic.string(x)),
+      )
+      ("numberList", item) -> Types.FlagAttributeValue.NumberList(
+        List.map(wire_items(item), |x| Scalar.decode_float(x)),
+      )
+      (tag, item)       -> Types.FlagAttributeValue.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_configuration(endpoint: String, input: Types.GetConfigurationRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AppConfig", "GetConfiguration", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_configuration_request(input)),
+  )
+}
+
+fn request_get_flag(endpoint: String, input: Types.GetFlagRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AppConfig", "GetFlag", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_flag_request(input)),
+  )
+}
+
+pub opaque type AppConfigClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AppConfigClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AppConfigClientConfig(region:, credentials:)
+}
+
+pub handler AppConfigClient(config: AppConfigClientConfig): AppConfig {
+  init(config: AppConfigClientConfig) { Self(config: config) }
+
+  suspend fn get_configuration(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetConfiguration", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_configuration(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetConfiguration", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetConfiguration",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetConfiguration", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetConfiguration", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_configuration_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetConfiguration",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("BadGatewayException") -> {
+          modeled = decode_bad_gateway_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LoopDetectedException") -> {
+          modeled = decode_loop_detected_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RequestEntityTooLargeException") -> {
+          modeled = decode_request_entity_too_large_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UpgradeRequiredException") -> {
+          modeled = decode_upgrade_required_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetConfiguration",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetConfiguration",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_flag(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetFlag", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_flag(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetFlag", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetFlag",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetFlag", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetFlag", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_flag_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetFlag",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("BadGatewayException") -> {
+          modeled = decode_bad_gateway_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LoopDetectedException") -> {
+          modeled = decode_loop_detected_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RequestEntityTooLargeException") -> {
+          modeled = decode_request_entity_too_large_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailableException") -> {
+          modeled = decode_service_unavailable_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UpgradeRequiredException") -> {
+          modeled = decode_upgrade_required_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFlag",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetFlag",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,1541 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonSageMakerFeatureStoreRuntime {
+  suspend fn batch_get_record(input: Types.BatchGetRecordRequest) -> Types.BatchGetRecordResponse
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn batch_write_record(
+    input: Types.BatchWriteRecordRequest,
+  ) -> Types.BatchWriteRecordResponse
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ResourceNotFound | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn delete_record(input: Types.DeleteRecordRequest) -> ()
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn get_record(input: Types.GetRecordRequest) -> Types.GetRecordResponse
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ResourceNotFound | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn list_records(input: Types.ListRecordsRequest) -> Types.ListRecordsResponse
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ResourceNotFound | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn put_record(input: Types.PutRecordRequest) -> ()
+    fails Types.AccessForbidden | Types.InternalFailure | Types.ServiceUnavailable | Types.ValidationError | ClientError
+  suspend fn update_record(input: Types.UpdateRecordRequest) -> ()
+    fails Types.AccessForbidden | Types.ConflictException | Types.InternalFailure | Types.ResourceNotFound | Types.ServiceUnavailable | Types.ValidationError | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://featurestore-runtime.sagemaker-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://featurestore-runtime.sagemaker-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://featurestore-runtime.sagemaker.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://featurestore-runtime.sagemaker.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "sagemaker",
+    region,
+    parameters,
+  )
+}
+
+fn encode_expiration_time_response(value: Types.ExpirationTimeResponse) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ExpirationTimeResponse.Enabled      -> Dynamic.Text("Enabled")
+    Types.ExpirationTimeResponse.Disabled     -> Dynamic.Text("Disabled")
+    Types.ExpirationTimeResponse.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_batch_get_record_identifier(value: Types.BatchGetRecordIdentifier) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.feature_group_name, |item| ("FeatureGroupName", Dynamic.Text(item.value))),
+        Option.map(
+          value.record_identifiers_value_as_string,
+          |item| (
+            "RecordIdentifiersValueAsString",
+            Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+        Option.map(
+          value.feature_names,
+          |item| ("FeatureNames", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_batch_write_record_entry(value: Types.BatchWriteRecordEntry) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.feature_group_name,
+            |item| ("FeatureGroupName", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.record,
+            |item| ("Record", Dynamic.Items(List.map(item, |x| encode_feature_value(x)))),
+          ),
+          Option.map(
+            value.target_stores,
+            |item| ("TargetStores", Dynamic.Items(List.map(item, |x| encode_target_store(x)))),
+          ),
+          Option.map(value.ttl_duration, |item| ("TtlDuration", encode_ttl_duration(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_feature_value(value: Types.FeatureValue) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.feature_name, |item| ("FeatureName", Dynamic.Text(item.value))),
+        Option.map(value.value_as_string, |item| ("ValueAsString", Dynamic.Text(item.value))),
+        Option.map(
+          value.value_as_string_list,
+          |item| ("ValueAsStringList", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_target_store(value: Types.TargetStore) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TargetStore.OnlineStore  -> Dynamic.Text("OnlineStore")
+    Types.TargetStore.OfflineStore -> Dynamic.Text("OfflineStore")
+    Types.TargetStore.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_ttl_duration(value: Types.TtlDuration) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.unit, |item| ("Unit", encode_ttl_duration_unit(item))),
+        Option.map(value.value, |item| ("Value", Dynamic.Number(Number.from_int(item.value)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ttl_duration_unit(value: Types.TtlDurationUnit) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TtlDurationUnit.Seconds      -> Dynamic.Text("Seconds")
+    Types.TtlDurationUnit.Minutes      -> Dynamic.Text("Minutes")
+    Types.TtlDurationUnit.Hours        -> Dynamic.Text("Hours")
+    Types.TtlDurationUnit.Days         -> Dynamic.Text("Days")
+    Types.TtlDurationUnit.Weeks        -> Dynamic.Text("Weeks")
+    Types.TtlDurationUnit.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_deletion_mode(value: Types.DeletionMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DeletionMode.SoftDelete   -> Dynamic.Text("SoftDelete")
+    Types.DeletionMode.HardDelete   -> Dynamic.Text("HardDelete")
+    Types.DeletionMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_batch_get_record_response(value: Dynamic.Dynamic) -> Types.BatchGetRecordResponse
+  fails InvalidWire {
+  {
+    Types.BatchGetRecordResponse(
+      records: Option.map(
+        without_null(wire_key(value, "Records")),
+        |item| List.map(wire_items(item), |x| decode_batch_get_record_result_detail(x)),
+      ),
+      errors: Option.map(
+        without_null(wire_key(value, "Errors")),
+        |item| List.map(wire_items(item), |x| decode_batch_get_record_error(x)),
+      ),
+      unprocessed_identifiers: Option.map(
+        without_null(wire_key(value, "UnprocessedIdentifiers")),
+        |item| List.map(wire_items(item), |x| decode_batch_get_record_identifier(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_get_record_result_detail(value: Dynamic.Dynamic) -> Types.BatchGetRecordResultDetail
+  fails InvalidWire {
+  {
+    Types.BatchGetRecordResultDetail(
+      feature_group_name: Option.map(
+        without_null(wire_key(value, "FeatureGroupName")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      record_identifier_value_as_string: Option.map(
+        without_null(wire_key(value, "RecordIdentifierValueAsString")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      record: Option.map(
+        without_null(wire_key(value, "Record")),
+        |item| List.map(wire_items(item), |x| decode_feature_value(x)),
+      ),
+      expires_at: Option.map(
+        without_null(wire_key(value, "ExpiresAt")),
+        |item| Types.ExpiresAt(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_feature_value(value: Dynamic.Dynamic) -> Types.FeatureValue fails InvalidWire {
+  {
+    Types.FeatureValue(
+      feature_name: Option.map(
+        without_null(wire_key(value, "FeatureName")),
+        |item| Types.FeatureName(value: Dynamic.string(item)),
+      ),
+      value_as_string: Option.map(
+        without_null(wire_key(value, "ValueAsString")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      value_as_string_list: Option.map(
+        without_null(wire_key(value, "ValueAsStringList")),
+        |item| List.map(wire_items(item), |x| Types.ValueAsString(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_get_record_error(value: Dynamic.Dynamic) -> Types.BatchGetRecordError
+  fails InvalidWire {
+  {
+    Types.BatchGetRecordError(
+      feature_group_name: Option.map(
+        without_null(wire_key(value, "FeatureGroupName")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      record_identifier_value_as_string: Option.map(
+        without_null(wire_key(value, "RecordIdentifierValueAsString")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "ErrorCode")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      error_message: Option.map(
+        without_null(wire_key(value, "ErrorMessage")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_get_record_identifier(value: Dynamic.Dynamic) -> Types.BatchGetRecordIdentifier
+  fails InvalidWire {
+  {
+    Types.BatchGetRecordIdentifier(
+      feature_group_name: Option.map(
+        without_null(wire_key(value, "FeatureGroupName")),
+        |item| Types.FeatureGroupNameOrArn(value: Dynamic.string(item)),
+      ),
+      record_identifiers_value_as_string: Option.map(
+        without_null(wire_key(value, "RecordIdentifiersValueAsString")),
+        |item| List.map(wire_items(item), |x| Types.ValueAsString(value: Dynamic.string(x))),
+      ),
+      feature_names: Option.map(
+        without_null(wire_key(value, "FeatureNames")),
+        |item| List.map(wire_items(item), |x| Types.FeatureName(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_forbidden(value: Dynamic.Dynamic) -> Types.AccessForbidden fails InvalidWire {
+  {
+    Types.AccessForbidden(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_failure(value: Dynamic.Dynamic) -> Types.InternalFailure fails InvalidWire {
+  {
+    Types.InternalFailure(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_unavailable(value: Dynamic.Dynamic) -> Types.ServiceUnavailable
+  fails InvalidWire {
+  {
+    Types.ServiceUnavailable(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_error(value: Dynamic.Dynamic) -> Types.ValidationError fails InvalidWire {
+  {
+    Types.ValidationError(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_write_record_response(value: Dynamic.Dynamic) -> Types.BatchWriteRecordResponse
+  fails InvalidWire {
+  {
+    Types.BatchWriteRecordResponse(
+      errors: Option.map(
+        without_null(wire_key(value, "Errors")),
+        |item| List.map(wire_items(item), |x| decode_batch_write_record_error(x)),
+      ),
+      unprocessed_entries: Option.map(
+        without_null(wire_key(value, "UnprocessedEntries")),
+        |item| List.map(wire_items(item), |x| decode_batch_write_record_entry(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_write_record_error(value: Dynamic.Dynamic) -> Types.BatchWriteRecordError
+  fails InvalidWire {
+  {
+    Types.BatchWriteRecordError(
+      entry: Option.map(
+        without_null(wire_key(value, "Entry")),
+        |item| decode_batch_write_record_entry(item),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "ErrorCode")),
+        |item| Types.ValueAsString(value: Dynamic.string(item)),
+      ),
+      error_message: Option.map(
+        without_null(wire_key(value, "ErrorMessage")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_write_record_entry(value: Dynamic.Dynamic) -> Types.BatchWriteRecordEntry
+  fails InvalidWire {
+  {
+    Types.BatchWriteRecordEntry(
+      feature_group_name: Option.map(
+        without_null(wire_key(value, "FeatureGroupName")),
+        |item| Types.FeatureGroupNameOrArn(value: Dynamic.string(item)),
+      ),
+      record: Option.map(
+        without_null(wire_key(value, "Record")),
+        |item| List.map(wire_items(item), |x| decode_feature_value(x)),
+      ),
+      target_stores: Option.map(
+        without_null(wire_key(value, "TargetStores")),
+        |item| List.map(wire_items(item), |x| decode_target_store(x)),
+      ),
+      ttl_duration: Option.map(
+        without_null(wire_key(value, "TtlDuration")),
+        |item| decode_ttl_duration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_store(value: Dynamic.Dynamic) -> Types.TargetStore fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "OnlineStore"  -> Types.TargetStore.OnlineStore
+      "OfflineStore" -> Types.TargetStore.OfflineStore
+      raw            -> Types.TargetStore.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ttl_duration(value: Dynamic.Dynamic) -> Types.TtlDuration fails InvalidWire {
+  {
+    Types.TtlDuration(
+      unit: Option.map(
+        without_null(wire_key(value, "Unit")),
+        |item| decode_ttl_duration_unit(item),
+      ),
+      value: Option.map(
+        without_null(wire_key(value, "Value")),
+        |item| Types.TtlDurationValue(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ttl_duration_unit(value: Dynamic.Dynamic) -> Types.TtlDurationUnit fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Seconds" -> Types.TtlDurationUnit.Seconds
+      "Minutes" -> Types.TtlDurationUnit.Minutes
+      "Hours"   -> Types.TtlDurationUnit.Hours
+      "Days"    -> Types.TtlDurationUnit.Days
+      "Weeks"   -> Types.TtlDurationUnit.Weeks
+      raw       -> Types.TtlDurationUnit.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found(value: Dynamic.Dynamic) -> Types.ResourceNotFound fails InvalidWire {
+  {
+    Types.ResourceNotFound(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_record_response(value: Dynamic.Dynamic) -> Types.GetRecordResponse fails InvalidWire {
+  {
+    Types.GetRecordResponse(
+      record: Option.map(
+        without_null(wire_key(value, "Record")),
+        |item| List.map(wire_items(item), |x| decode_feature_value(x)),
+      ),
+      expires_at: Option.map(
+        without_null(wire_key(value, "ExpiresAt")),
+        |item| Types.ExpiresAt(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_records_response(value: Dynamic.Dynamic) -> Types.ListRecordsResponse
+  fails InvalidWire {
+  {
+    Types.ListRecordsResponse(
+      record_identifiers: Option.map(
+        without_null(wire_key(value, "RecordIdentifiers")),
+        |item| List.map(wire_items(item), |x| Types.ValueAsString(value: Dynamic.string(x))),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.ListRecordsNextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_batch_get_record(endpoint: String, input: Types.BatchGetRecordRequest) {
+  url = wire_url(endpoint, "/BatchGetRecord", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.expiration_time_response,
+              |item| ("ExpirationTimeResponse", encode_expiration_time_response(item)),
+            ),
+            Option.map(
+              input.identifiers,
+              |item| (
+                "Identifiers",
+                Dynamic.Items(List.map(item, |x| encode_batch_get_record_identifier(x))),
+              ),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_batch_write_record(endpoint: String, input: Types.BatchWriteRecordRequest) {
+  url = wire_url(endpoint, "/BatchWriteRecord", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.entries,
+              |item| (
+                "Entries",
+                Dynamic.Items(List.map(item, |x| encode_batch_write_record_entry(x))),
+              ),
+            ),
+            Option.map(input.ttl_duration, |item| ("TtlDuration", encode_ttl_duration(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_record(endpoint: String, input: Types.DeleteRecordRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.feature_group_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/FeatureGroup/#{label0}",
+    "",
+    [
+      (
+        "DeletionMode",
+        Option.or(
+          Option.map(
+            Option.map(input.deletion_mode, |item| encode_deletion_mode(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "EventTime",
+        Option.or(
+          Option.map(Option.map(input.event_time, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "RecordIdentifierValueAsString",
+        Option.or(
+          Option.map(
+            Option.map(input.record_identifier_value_as_string, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "TargetStores",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.target_stores,
+              |item| Dynamic.Items(List.map(item, |x| encode_target_store(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_record(endpoint: String, input: Types.GetRecordRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.feature_group_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/FeatureGroup/#{label0}",
+    "",
+    [
+      (
+        "ExpirationTimeResponse",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.expiration_time_response,
+              |item| encode_expiration_time_response(item),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "FeatureName",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.feature_names,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "RecordIdentifierValueAsString",
+        Option.or(
+          Option.map(
+            Option.map(input.record_identifier_value_as_string, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_records(endpoint: String, input: Types.ListRecordsRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.feature_group_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/FeatureGroup/#{label0}/ListRecords", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.include_soft_deleted_records,
+              |item| ("IncludeSoftDeletedRecords", Dynamic.Bool(item.value)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_put_record(endpoint: String, input: Types.PutRecordRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.feature_group_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/FeatureGroup/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.record,
+              |item| ("Record", Dynamic.Items(List.map(item, |x| encode_feature_value(x)))),
+            ),
+            Option.map(
+              input.target_stores,
+              |item| ("TargetStores", Dynamic.Items(List.map(item, |x| encode_target_store(x)))),
+            ),
+            Option.map(input.ttl_duration, |item| ("TtlDuration", encode_ttl_duration(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_record(endpoint: String, input: Types.UpdateRecordRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.feature_group_name, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/FeatureGroup/#{label0}/Record", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.features,
+              |item| ("Features", Dynamic.Items(List.map(item, |x| encode_feature_value(x)))),
+            ),
+            Option.map(
+              input.record_identifier_value_as_string,
+              |item| ("RecordIdentifierValueAsString", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.target_stores,
+              |item| ("TargetStores", Dynamic.Items(List.map(item, |x| encode_target_store(x)))),
+            ),
+            Option.map(input.ttl_duration, |item| ("TtlDuration", encode_ttl_duration(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AmazonSageMakerFeatureStoreRuntimeClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonSageMakerFeatureStoreRuntimeClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonSageMakerFeatureStoreRuntimeClientConfig(region:, credentials:)
+}
+
+pub handler AmazonSageMakerFeatureStoreRuntimeClient(
+  config: AmazonSageMakerFeatureStoreRuntimeClientConfig,
+): AmazonSageMakerFeatureStoreRuntime {
+  init(config: AmazonSageMakerFeatureStoreRuntimeClientConfig) { Self(config: config) }
+
+  suspend fn batch_get_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchGetRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_get_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchGetRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchGetRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "BatchGetRecord", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "BatchGetRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_get_record_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "BatchGetRecord",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchGetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchGetRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn batch_write_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchWriteRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_write_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchWriteRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchWriteRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "BatchWriteRecord", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "BatchWriteRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_write_record_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "BatchWriteRecord",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchWriteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchWriteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFound") -> {
+          modeled = decode_resource_not_found(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchWriteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchWriteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchWriteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchWriteRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeleteRecord", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetRecord", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_record_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetRecord",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFound") -> {
+          modeled = decode_resource_not_found(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_records(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_records(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListRecords",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListRecords", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListRecords", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_records_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListRecords",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFound") -> {
+          modeled = decode_resource_not_found(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListRecords",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "PutRecord", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_record(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_record(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateRecord", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateRecord",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdateRecord", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateRecord", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessForbidden") -> {
+          modeled = decode_access_forbidden(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailure") -> {
+          modeled = decode_internal_failure(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFound") -> {
+          modeled = decode_resource_not_found(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceUnavailable") -> {
+          modeled = decode_service_unavailable(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationError") -> {
+          modeled = decode_validation_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateRecord",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateRecord",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,3806 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect Timestream20181101 {
+  suspend fn cancel_query(input: Types.CancelQueryRequest) -> Types.CancelQueryResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn create_scheduled_query(
+    input: Types.CreateScheduledQueryRequest,
+  ) -> Types.CreateScheduledQueryResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.InvalidEndpointException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_scheduled_query(input: Types.DeleteScheduledQueryRequest) -> ()
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn describe_account_settings(
+    input: Types.DescribeAccountSettingsRequest,
+  ) -> Types.DescribeAccountSettingsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ThrottlingException | ClientError
+  suspend fn describe_endpoints(
+    input: Types.DescribeEndpointsRequest,
+  ) -> Types.DescribeEndpointsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn describe_scheduled_query(
+    input: Types.DescribeScheduledQueryRequest,
+  ) -> Types.DescribeScheduledQueryResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn execute_scheduled_query(input: Types.ExecuteScheduledQueryRequest) -> ()
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_scheduled_queries(
+    input: Types.ListScheduledQueriesRequest,
+  ) -> Types.ListScheduledQueriesResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn prepare_query(input: Types.PrepareQueryRequest) -> Types.PrepareQueryResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn query(input: Types.QueryRequest) -> Types.QueryResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.InvalidEndpointException | Types.QueryExecutionException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_account_settings(
+    input: Types.UpdateAccountSettingsRequest,
+  ) -> Types.UpdateAccountSettingsResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn update_scheduled_query(input: Types.UpdateScheduledQueryRequest) -> ()
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.InvalidEndpointException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[\"aws\",{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]}]}],\"endpoint\":{\"url\":\"https://timestream-query-fips.{Region}.api.aws\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[\"aws-us-gov\",{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]}]}],\"endpoint\":{\"url\":\"https://timestream-query.{Region}.api.aws\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://query.timestream-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://query.timestream.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://query.timestream-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[\"aws\",{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]}]}],\"endpoint\":{\"url\":\"https://timestream-query.{Region}.api.aws\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[\"aws-us-gov\",{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]}]}],\"endpoint\":{\"url\":\"https://timestream-query.{Region}.api.aws\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://query.timestream.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://query.timestream.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "timestream",
+    region,
+    parameters,
+  )
+}
+
+fn encode_cancel_query_request(value: Types.CancelQueryRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.query_id, |item| ("QueryId", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_create_scheduled_query_request(
+  value: Types.CreateScheduledQueryRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.name, |item| ("Name", Dynamic.Text(item.value))),
+          Option.map(value.query_string, |item| ("QueryString", Dynamic.Text(item.value))),
+          Option.map(
+            value.schedule_configuration,
+            |item| ("ScheduleConfiguration", encode_schedule_configuration(item)),
+          ),
+          Option.map(
+            value.notification_configuration,
+            |item| ("NotificationConfiguration", encode_notification_configuration(item)),
+          ),
+          Option.map(
+            value.target_configuration,
+            |item| ("TargetConfiguration", encode_target_configuration(item)),
+          ),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.scheduled_query_execution_role_arn,
+            |item| ("ScheduledQueryExecutionRoleArn", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+          Option.map(value.kms_key_id, |item| ("KmsKeyId", Dynamic.Text(item.value))),
+          Option.map(
+            value.error_report_configuration,
+            |item| ("ErrorReportConfiguration", encode_error_report_configuration(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_schedule_configuration(value: Types.ScheduleConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("ScheduleExpression", Dynamic.Text(value.schedule_expression.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_notification_configuration(value: Types.NotificationConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Some(("SnsConfiguration", encode_sns_configuration(value.sns_configuration)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_sns_configuration(value: Types.SnsConfiguration) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("TopicArn", Dynamic.Text(value.topic_arn.value)))], |pair| pair),
+  )
+}
+
+fn encode_target_configuration(value: Types.TargetConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "TimestreamConfiguration",
+              encode_timestream_configuration(value.timestream_configuration),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_timestream_configuration(value: Types.TimestreamConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("DatabaseName", Dynamic.Text(value.database_name.value))),
+          Some(("TableName", Dynamic.Text(value.table_name.value))),
+          Some(("TimeColumn", Dynamic.Text(value.time_column.value))),
+          Some(
+            (
+              "DimensionMappings",
+              Dynamic.Items(List.map(value.dimension_mappings, |x| encode_dimension_mapping(x))),
+            ),
+          ),
+          Option.map(
+            value.multi_measure_mappings,
+            |item| ("MultiMeasureMappings", encode_multi_measure_mappings(item)),
+          ),
+          Option.map(
+            value.mixed_measure_mappings,
+            |item| (
+              "MixedMeasureMappings",
+              Dynamic.Items(List.map(item, |x| encode_mixed_measure_mapping(x))),
+            ),
+          ),
+          Option.map(
+            value.measure_name_column,
+            |item| ("MeasureNameColumn", Dynamic.Text(item.value)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dimension_mapping(value: Types.DimensionMapping) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Name", Dynamic.Text(value.name.value))),
+        Some(("DimensionValueType", encode_dimension_value_type(value.dimension_value_type))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dimension_value_type(value: Types.DimensionValueType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DimensionValueType.Varchar      -> Dynamic.Text("VARCHAR")
+    Types.DimensionValueType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_multi_measure_mappings(value: Types.MultiMeasureMappings) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.target_multi_measure_name,
+            |item| ("TargetMultiMeasureName", Dynamic.Text(item.value)),
+          ),
+          Some(
+            (
+              "MultiMeasureAttributeMappings",
+              Dynamic.Items(
+                List.map(
+                  value.multi_measure_attribute_mappings,
+                  |x| encode_multi_measure_attribute_mapping(x),
+                ),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_multi_measure_attribute_mapping(
+  value: Types.MultiMeasureAttributeMapping,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("SourceColumn", Dynamic.Text(value.source_column.value))),
+        Option.map(
+          value.target_multi_measure_attribute_name,
+          |item| ("TargetMultiMeasureAttributeName", Dynamic.Text(item.value)),
+        ),
+        Some(("MeasureValueType", encode_scalar_measure_value_type(value.measure_value_type))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_scalar_measure_value_type(value: Types.ScalarMeasureValueType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ScalarMeasureValueType.Bigint                          -> Dynamic.Text("BIGINT")
+    Types.ScalarMeasureValueType.Boolean                         -> Dynamic.Text("BOOLEAN")
+    Types.ScalarMeasureValueType.ScalarMeasureValueTypeDouble    -> Dynamic.Text("DOUBLE")
+    Types.ScalarMeasureValueType.Varchar                         -> Dynamic.Text("VARCHAR")
+    Types.ScalarMeasureValueType.ScalarMeasureValueTypeTimestamp -> Dynamic.Text("TIMESTAMP")
+    Types.ScalarMeasureValueType.Unknown(raw)                    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_mixed_measure_mapping(value: Types.MixedMeasureMapping) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.measure_name, |item| ("MeasureName", Dynamic.Text(item.value))),
+          Option.map(value.source_column, |item| ("SourceColumn", Dynamic.Text(item.value))),
+          Option.map(
+            value.target_measure_name,
+            |item| ("TargetMeasureName", Dynamic.Text(item.value)),
+          ),
+          Some(("MeasureValueType", encode_measure_value_type(value.measure_value_type))),
+          Option.map(
+            value.multi_measure_attribute_mappings,
+            |item| (
+              "MultiMeasureAttributeMappings",
+              Dynamic.Items(List.map(item, |x| encode_multi_measure_attribute_mapping(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_measure_value_type(value: Types.MeasureValueType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MeasureValueType.Bigint                 -> Dynamic.Text("BIGINT")
+    Types.MeasureValueType.Boolean                -> Dynamic.Text("BOOLEAN")
+    Types.MeasureValueType.MeasureValueTypeDouble -> Dynamic.Text("DOUBLE")
+    Types.MeasureValueType.Varchar                -> Dynamic.Text("VARCHAR")
+    Types.MeasureValueType.Multi                  -> Dynamic.Text("MULTI")
+    Types.MeasureValueType.Unknown(raw)           -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_error_report_configuration(value: Types.ErrorReportConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Some(("S3Configuration", encode_s3configuration(value.s3configuration)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_s3configuration(value: Types.S3configuration) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("BucketName", Dynamic.Text(value.bucket_name.value))),
+        Option.map(value.object_key_prefix, |item| ("ObjectKeyPrefix", Dynamic.Text(item.value))),
+        Option.map(
+          value.encryption_option,
+          |item| ("EncryptionOption", encode_s3encryption_option(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_s3encryption_option(value: Types.S3encryptionOption) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.S3encryptionOption.SseS3        -> Dynamic.Text("SSE_S3")
+    Types.S3encryptionOption.SseKms       -> Dynamic.Text("SSE_KMS")
+    Types.S3encryptionOption.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_delete_scheduled_query_request(
+  value: Types.DeleteScheduledQueryRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.scheduled_query_arn,
+          |item| ("ScheduledQueryArn", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_account_settings_request(
+  value: Types.DescribeAccountSettingsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_describe_endpoints_request(value: Types.DescribeEndpointsRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_describe_scheduled_query_request(
+  value: Types.DescribeScheduledQueryRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.scheduled_query_arn,
+          |item| ("ScheduledQueryArn", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_execute_scheduled_query_request(
+  value: Types.ExecuteScheduledQueryRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.scheduled_query_arn,
+            |item| ("ScheduledQueryArn", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.invocation_time,
+            |item| (
+              "InvocationTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.query_insights,
+            |item| ("QueryInsights", encode_scheduled_query_insights(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_scheduled_query_insights(value: Types.ScheduledQueryInsights) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("Mode", encode_scheduled_query_insights_mode(value.mode)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_scheduled_query_insights_mode(value: Types.ScheduledQueryInsightsMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ScheduledQueryInsightsMode.EnabledWithRateControl -> Dynamic.Text(
+      "ENABLED_WITH_RATE_CONTROL",
+    )
+    Types.ScheduledQueryInsightsMode.Disabled     -> Dynamic.Text("DISABLED")
+    Types.ScheduledQueryInsightsMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_list_scheduled_queries_request(
+  value: Types.ListScheduledQueriesRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_tags_for_resource_request(value: Types.ListTagsForResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_prepare_query_request(value: Types.PrepareQueryRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.query_string, |item| ("QueryString", Dynamic.Text(item.value))),
+        Option.map(value.validate_only, |item| ("ValidateOnly", Dynamic.Bool(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_query_request(value: Types.QueryRequest) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.query_string, |item| ("QueryString", Dynamic.Text(item.value))),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+          Option.map(
+            value.max_rows,
+            |item| ("MaxRows", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.query_insights, |item| ("QueryInsights", encode_query_insights(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_query_insights(value: Types.QueryInsights) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("Mode", encode_query_insights_mode(value.mode)))], |pair| pair),
+  )
+}
+
+fn encode_query_insights_mode(value: Types.QueryInsightsMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.QueryInsightsMode.EnabledWithRateControl -> Dynamic.Text("ENABLED_WITH_RATE_CONTROL")
+    Types.QueryInsightsMode.Disabled               -> Dynamic.Text("DISABLED")
+    Types.QueryInsightsMode.Unknown(raw)           -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_tag_resource_request(value: Types.TagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value))),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_untag_resource_request(value: Types.UntagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value))),
+        Option.map(
+          value.tag_keys,
+          |item| ("TagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_account_settings_request(
+  value: Types.UpdateAccountSettingsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.max_query_tcu,
+            |item| ("MaxQueryTCU", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.query_pricing_model,
+            |item| ("QueryPricingModel", encode_query_pricing_model(item)),
+          ),
+          Option.map(
+            value.query_compute,
+            |item| ("QueryCompute", encode_query_compute_request(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_query_pricing_model(value: Types.QueryPricingModel) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.QueryPricingModel.BytesScanned -> Dynamic.Text("BYTES_SCANNED")
+    Types.QueryPricingModel.ComputeUnits -> Dynamic.Text("COMPUTE_UNITS")
+    Types.QueryPricingModel.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_query_compute_request(value: Types.QueryComputeRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.compute_mode, |item| ("ComputeMode", encode_compute_mode(item))),
+          Option.map(
+            value.provisioned_capacity,
+            |item| ("ProvisionedCapacity", encode_provisioned_capacity_request(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_compute_mode(value: Types.ComputeMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ComputeMode.OnDemand     -> Dynamic.Text("ON_DEMAND")
+    Types.ComputeMode.Provisioned  -> Dynamic.Text("PROVISIONED")
+    Types.ComputeMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_provisioned_capacity_request(value: Types.ProvisionedCapacityRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TargetQueryTCU", Dynamic.Number(Number.from_int(value.target_query_tcu.value)))),
+          Option.map(
+            value.notification_configuration,
+            |item| (
+              "NotificationConfiguration",
+              encode_account_settings_notification_configuration(item),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_account_settings_notification_configuration(
+  value: Types.AccountSettingsNotificationConfiguration,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.sns_configuration,
+            |item| ("SnsConfiguration", encode_sns_configuration(item)),
+          ),
+          Some(("RoleArn", Dynamic.Text(value.role_arn.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_scheduled_query_request(
+  value: Types.UpdateScheduledQueryRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.scheduled_query_arn,
+          |item| ("ScheduledQueryArn", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.state, |item| ("State", encode_scheduled_query_state(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_scheduled_query_state(value: Types.ScheduledQueryState) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ScheduledQueryState.Enabled      -> Dynamic.Text("ENABLED")
+    Types.ScheduledQueryState.Disabled     -> Dynamic.Text("DISABLED")
+    Types.ScheduledQueryState.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_cancel_query_response(value: Dynamic.Dynamic) -> Types.CancelQueryResponse
+  fails InvalidWire {
+  {
+    Types.CancelQueryResponse(
+      cancellation_message: Option.map(
+        without_null(wire_key(value, "CancellationMessage")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ServiceErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_endpoint_exception(value: Dynamic.Dynamic) -> Types.InvalidEndpointException
+  fails InvalidWire {
+  {
+    Types.InvalidEndpointException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_scheduled_query_response(
+  value: Dynamic.Dynamic,
+) -> Types.CreateScheduledQueryResponse fails InvalidWire {
+  {
+    Types.CreateScheduledQueryResponse(
+      arn: Types.AmazonResourceName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      scheduled_query_arn: Option.map(
+        without_null(wire_key(value, "ScheduledQueryArn")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_account_settings_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeAccountSettingsResponse fails InvalidWire {
+  {
+    Types.DescribeAccountSettingsResponse(
+      max_query_tcu: Option.map(
+        without_null(wire_key(value, "MaxQueryTCU")),
+        |item| Types.MaxQueryCapacity(value: Dynamic.int(item)),
+      ),
+      query_pricing_model: Option.map(
+        without_null(wire_key(value, "QueryPricingModel")),
+        |item| decode_query_pricing_model(item),
+      ),
+      query_compute: Option.map(
+        without_null(wire_key(value, "QueryCompute")),
+        |item| decode_query_compute_response(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_pricing_model(value: Dynamic.Dynamic) -> Types.QueryPricingModel fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "BYTES_SCANNED" -> Types.QueryPricingModel.BytesScanned
+      "COMPUTE_UNITS" -> Types.QueryPricingModel.ComputeUnits
+      raw             -> Types.QueryPricingModel.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_compute_response(value: Dynamic.Dynamic) -> Types.QueryComputeResponse
+  fails InvalidWire {
+  {
+    Types.QueryComputeResponse(
+      compute_mode: Option.map(
+        without_null(wire_key(value, "ComputeMode")),
+        |item| decode_compute_mode(item),
+      ),
+      provisioned_capacity: Option.map(
+        without_null(wire_key(value, "ProvisionedCapacity")),
+        |item| decode_provisioned_capacity_response(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_compute_mode(value: Dynamic.Dynamic) -> Types.ComputeMode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ON_DEMAND"   -> Types.ComputeMode.OnDemand
+      "PROVISIONED" -> Types.ComputeMode.Provisioned
+      raw           -> Types.ComputeMode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_provisioned_capacity_response(value: Dynamic.Dynamic) -> Types.ProvisionedCapacityResponse
+  fails InvalidWire {
+  {
+    Types.ProvisionedCapacityResponse(
+      active_query_tcu: Option.map(
+        without_null(wire_key(value, "ActiveQueryTCU")),
+        |item| Types.QueryTcu(value: Dynamic.int(item)),
+      ),
+      notification_configuration: Option.map(
+        without_null(wire_key(value, "NotificationConfiguration")),
+        |item| decode_account_settings_notification_configuration(item),
+      ),
+      last_update: Option.map(
+        without_null(wire_key(value, "LastUpdate")),
+        |item| decode_last_update(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_account_settings_notification_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.AccountSettingsNotificationConfiguration fails InvalidWire {
+  {
+    Types.AccountSettingsNotificationConfiguration(
+      sns_configuration: Option.map(
+        without_null(wire_key(value, "SnsConfiguration")),
+        |item| decode_sns_configuration(item),
+      ),
+      role_arn: Types.AmazonResourceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "RoleArn")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sns_configuration(value: Dynamic.Dynamic) -> Types.SnsConfiguration fails InvalidWire {
+  {
+    Types.SnsConfiguration(
+      topic_arn: Types.AmazonResourceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TopicArn")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_last_update(value: Dynamic.Dynamic) -> Types.LastUpdate fails InvalidWire {
+  {
+    Types.LastUpdate(
+      target_query_tcu: Option.map(
+        without_null(wire_key(value, "TargetQueryTCU")),
+        |item| Types.QueryTcu(value: Dynamic.int(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_last_update_status(item),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_last_update_status(value: Dynamic.Dynamic) -> Types.LastUpdateStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PENDING"   -> Types.LastUpdateStatus.Pending
+      "FAILED"    -> Types.LastUpdateStatus.Failed
+      "SUCCEEDED" -> Types.LastUpdateStatus.Succeeded
+      raw         -> Types.LastUpdateStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_endpoints_response(value: Dynamic.Dynamic) -> Types.DescribeEndpointsResponse
+  fails InvalidWire {
+  {
+    Types.DescribeEndpointsResponse(
+      endpoints: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Endpoints")), InvalidWire)),
+        |x| decode_endpoint(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_endpoint(value: Dynamic.Dynamic) -> Types.Endpoint fails InvalidWire {
+  {
+    Types.Endpoint(
+      address: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Address")), InvalidWire),
+      ),
+      cache_period_in_minutes: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "CachePeriodInMinutes")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_scheduled_query_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeScheduledQueryResponse fails InvalidWire {
+  {
+    Types.DescribeScheduledQueryResponse(
+      scheduled_query: decode_scheduled_query_description(
+        Option.or_fail(without_null(wire_key(value, "ScheduledQuery")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query_description(value: Dynamic.Dynamic) -> Types.ScheduledQueryDescription
+  fails InvalidWire {
+  {
+    Types.ScheduledQueryDescription(
+      arn: Types.AmazonResourceName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      name: Types.ScheduledQueryName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      query_string: Types.QueryString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueryString")), InvalidWire),
+        ),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      state: decode_scheduled_query_state(
+        Option.or_fail(without_null(wire_key(value, "State")), InvalidWire),
+      ),
+      previous_invocation_time: Option.map(
+        without_null(wire_key(value, "PreviousInvocationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      next_invocation_time: Option.map(
+        without_null(wire_key(value, "NextInvocationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      schedule_configuration: decode_schedule_configuration(
+        Option.or_fail(without_null(wire_key(value, "ScheduleConfiguration")), InvalidWire),
+      ),
+      notification_configuration: decode_notification_configuration(
+        Option.or_fail(without_null(wire_key(value, "NotificationConfiguration")), InvalidWire),
+      ),
+      target_configuration: Option.map(
+        without_null(wire_key(value, "TargetConfiguration")),
+        |item| decode_target_configuration(item),
+      ),
+      scheduled_query_execution_role_arn: Option.map(
+        without_null(wire_key(value, "ScheduledQueryExecutionRoleArn")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+      kms_key_id: Option.map(
+        without_null(wire_key(value, "KmsKeyId")),
+        |item| Types.StringValue2048(value: Dynamic.string(item)),
+      ),
+      error_report_configuration: Option.map(
+        without_null(wire_key(value, "ErrorReportConfiguration")),
+        |item| decode_error_report_configuration(item),
+      ),
+      last_run_summary: Option.map(
+        without_null(wire_key(value, "LastRunSummary")),
+        |item| decode_scheduled_query_run_summary(item),
+      ),
+      recently_failed_runs: Option.map(
+        without_null(wire_key(value, "RecentlyFailedRuns")),
+        |item| List.map(wire_items(item), |x| decode_scheduled_query_run_summary(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query_state(value: Dynamic.Dynamic) -> Types.ScheduledQueryState
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ENABLED"  -> Types.ScheduledQueryState.Enabled
+      "DISABLED" -> Types.ScheduledQueryState.Disabled
+      raw        -> Types.ScheduledQueryState.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_schedule_configuration(value: Dynamic.Dynamic) -> Types.ScheduleConfiguration
+  fails InvalidWire {
+  {
+    Types.ScheduleConfiguration(
+      schedule_expression: Types.ScheduleExpression(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ScheduleExpression")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_notification_configuration(value: Dynamic.Dynamic) -> Types.NotificationConfiguration
+  fails InvalidWire {
+  {
+    Types.NotificationConfiguration(
+      sns_configuration: decode_sns_configuration(
+        Option.or_fail(without_null(wire_key(value, "SnsConfiguration")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_configuration(value: Dynamic.Dynamic) -> Types.TargetConfiguration
+  fails InvalidWire {
+  {
+    Types.TargetConfiguration(
+      timestream_configuration: decode_timestream_configuration(
+        Option.or_fail(without_null(wire_key(value, "TimestreamConfiguration")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_timestream_configuration(value: Dynamic.Dynamic) -> Types.TimestreamConfiguration
+  fails InvalidWire {
+  {
+    Types.TimestreamConfiguration(
+      database_name: Types.ResourceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "DatabaseName")), InvalidWire),
+        ),
+      ),
+      table_name: Types.ResourceName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TableName")), InvalidWire),
+        ),
+      ),
+      time_column: Types.SchemaName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TimeColumn")), InvalidWire),
+        ),
+      ),
+      dimension_mappings: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "DimensionMappings")), InvalidWire)),
+        |x| decode_dimension_mapping(x),
+      ),
+      multi_measure_mappings: Option.map(
+        without_null(wire_key(value, "MultiMeasureMappings")),
+        |item| decode_multi_measure_mappings(item),
+      ),
+      mixed_measure_mappings: Option.map(
+        without_null(wire_key(value, "MixedMeasureMappings")),
+        |item| List.map(wire_items(item), |x| decode_mixed_measure_mapping(x)),
+      ),
+      measure_name_column: Option.map(
+        without_null(wire_key(value, "MeasureNameColumn")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dimension_mapping(value: Dynamic.Dynamic) -> Types.DimensionMapping fails InvalidWire {
+  {
+    Types.DimensionMapping(
+      name: Types.SchemaName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      dimension_value_type: decode_dimension_value_type(
+        Option.or_fail(without_null(wire_key(value, "DimensionValueType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dimension_value_type(value: Dynamic.Dynamic) -> Types.DimensionValueType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "VARCHAR" -> Types.DimensionValueType.Varchar
+      raw       -> Types.DimensionValueType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_multi_measure_mappings(value: Dynamic.Dynamic) -> Types.MultiMeasureMappings
+  fails InvalidWire {
+  {
+    Types.MultiMeasureMappings(
+      target_multi_measure_name: Option.map(
+        without_null(wire_key(value, "TargetMultiMeasureName")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+      multi_measure_attribute_mappings: List.map(
+        wire_items(
+          Option.or_fail(
+            without_null(wire_key(value, "MultiMeasureAttributeMappings")),
+            InvalidWire,
+          ),
+        ),
+        |x| decode_multi_measure_attribute_mapping(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_multi_measure_attribute_mapping(
+  value: Dynamic.Dynamic,
+) -> Types.MultiMeasureAttributeMapping fails InvalidWire {
+  {
+    Types.MultiMeasureAttributeMapping(
+      source_column: Types.SchemaName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "SourceColumn")), InvalidWire),
+        ),
+      ),
+      target_multi_measure_attribute_name: Option.map(
+        without_null(wire_key(value, "TargetMultiMeasureAttributeName")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+      measure_value_type: decode_scalar_measure_value_type(
+        Option.or_fail(without_null(wire_key(value, "MeasureValueType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scalar_measure_value_type(value: Dynamic.Dynamic) -> Types.ScalarMeasureValueType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "BIGINT"    -> Types.ScalarMeasureValueType.Bigint
+      "BOOLEAN"   -> Types.ScalarMeasureValueType.Boolean
+      "DOUBLE"    -> Types.ScalarMeasureValueType.ScalarMeasureValueTypeDouble
+      "VARCHAR"   -> Types.ScalarMeasureValueType.Varchar
+      "TIMESTAMP" -> Types.ScalarMeasureValueType.ScalarMeasureValueTypeTimestamp
+      raw         -> Types.ScalarMeasureValueType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_mixed_measure_mapping(value: Dynamic.Dynamic) -> Types.MixedMeasureMapping
+  fails InvalidWire {
+  {
+    Types.MixedMeasureMapping(
+      measure_name: Option.map(
+        without_null(wire_key(value, "MeasureName")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+      source_column: Option.map(
+        without_null(wire_key(value, "SourceColumn")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+      target_measure_name: Option.map(
+        without_null(wire_key(value, "TargetMeasureName")),
+        |item| Types.SchemaName(value: Dynamic.string(item)),
+      ),
+      measure_value_type: decode_measure_value_type(
+        Option.or_fail(without_null(wire_key(value, "MeasureValueType")), InvalidWire),
+      ),
+      multi_measure_attribute_mappings: Option.map(
+        without_null(wire_key(value, "MultiMeasureAttributeMappings")),
+        |item| List.map(wire_items(item), |x| decode_multi_measure_attribute_mapping(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_measure_value_type(value: Dynamic.Dynamic) -> Types.MeasureValueType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "BIGINT"  -> Types.MeasureValueType.Bigint
+      "BOOLEAN" -> Types.MeasureValueType.Boolean
+      "DOUBLE"  -> Types.MeasureValueType.MeasureValueTypeDouble
+      "VARCHAR" -> Types.MeasureValueType.Varchar
+      "MULTI"   -> Types.MeasureValueType.Multi
+      raw       -> Types.MeasureValueType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_error_report_configuration(value: Dynamic.Dynamic) -> Types.ErrorReportConfiguration
+  fails InvalidWire {
+  {
+    Types.ErrorReportConfiguration(
+      s3configuration: decode_s3configuration(
+        Option.or_fail(without_null(wire_key(value, "S3Configuration")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3configuration(value: Dynamic.Dynamic) -> Types.S3configuration fails InvalidWire {
+  {
+    Types.S3configuration(
+      bucket_name: Types.S3bucketName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "BucketName")), InvalidWire),
+        ),
+      ),
+      object_key_prefix: Option.map(
+        without_null(wire_key(value, "ObjectKeyPrefix")),
+        |item| Types.S3objectKeyPrefix(value: Dynamic.string(item)),
+      ),
+      encryption_option: Option.map(
+        without_null(wire_key(value, "EncryptionOption")),
+        |item| decode_s3encryption_option(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3encryption_option(value: Dynamic.Dynamic) -> Types.S3encryptionOption
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SSE_S3"  -> Types.S3encryptionOption.SseS3
+      "SSE_KMS" -> Types.S3encryptionOption.SseKms
+      raw       -> Types.S3encryptionOption.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query_run_summary(value: Dynamic.Dynamic) -> Types.ScheduledQueryRunSummary
+  fails InvalidWire {
+  {
+    Types.ScheduledQueryRunSummary(
+      invocation_time: Option.map(
+        without_null(wire_key(value, "InvocationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      trigger_time: Option.map(
+        without_null(wire_key(value, "TriggerTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      run_status: Option.map(
+        without_null(wire_key(value, "RunStatus")),
+        |item| decode_scheduled_query_run_status(item),
+      ),
+      execution_stats: Option.map(
+        without_null(wire_key(value, "ExecutionStats")),
+        |item| decode_execution_stats(item),
+      ),
+      query_insights_response: Option.map(
+        without_null(wire_key(value, "QueryInsightsResponse")),
+        |item| decode_scheduled_query_insights_response(item),
+      ),
+      error_report_location: Option.map(
+        without_null(wire_key(value, "ErrorReportLocation")),
+        |item| decode_error_report_location(item),
+      ),
+      failure_reason: Option.map(
+        without_null(wire_key(value, "FailureReason")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query_run_status(value: Dynamic.Dynamic) -> Types.ScheduledQueryRunStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AUTO_TRIGGER_SUCCESS"   -> Types.ScheduledQueryRunStatus.AutoTriggerSuccess
+      "AUTO_TRIGGER_FAILURE"   -> Types.ScheduledQueryRunStatus.AutoTriggerFailure
+      "MANUAL_TRIGGER_SUCCESS" -> Types.ScheduledQueryRunStatus.ManualTriggerSuccess
+      "MANUAL_TRIGGER_FAILURE" -> Types.ScheduledQueryRunStatus.ManualTriggerFailure
+      raw                      -> Types.ScheduledQueryRunStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_stats(value: Dynamic.Dynamic) -> Types.ExecutionStats fails InvalidWire {
+  {
+    Types.ExecutionStats(
+      execution_time_in_millis: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "ExecutionTimeInMillis")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      data_writes: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "DataWrites")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      bytes_metered: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "BytesMetered")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      cumulative_bytes_scanned: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "CumulativeBytesScanned")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      records_ingested: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "RecordsIngested")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      query_result_rows: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "QueryResultRows")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query_insights_response(
+  value: Dynamic.Dynamic,
+) -> Types.ScheduledQueryInsightsResponse fails InvalidWire {
+  {
+    Types.ScheduledQueryInsightsResponse(
+      query_spatial_coverage: Option.map(
+        without_null(wire_key(value, "QuerySpatialCoverage")),
+        |item| decode_query_spatial_coverage(item),
+      ),
+      query_temporal_range: Option.map(
+        without_null(wire_key(value, "QueryTemporalRange")),
+        |item| decode_query_temporal_range(item),
+      ),
+      query_table_count: Option.map(
+        without_null(wire_key(value, "QueryTableCount")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      output_rows: Option.map(
+        without_null(wire_key(value, "OutputRows")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      output_bytes: Option.map(
+        without_null(wire_key(value, "OutputBytes")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_spatial_coverage(value: Dynamic.Dynamic) -> Types.QuerySpatialCoverage
+  fails InvalidWire {
+  {
+    Types.QuerySpatialCoverage(
+      max: Option.map(
+        without_null(wire_key(value, "Max")),
+        |item| decode_query_spatial_coverage_max(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_spatial_coverage_max(value: Dynamic.Dynamic) -> Types.QuerySpatialCoverageMax
+  fails InvalidWire {
+  {
+    Types.QuerySpatialCoverageMax(
+      value: Types.Double(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Value")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      table_arn: Option.map(
+        without_null(wire_key(value, "TableArn")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+      partition_key: Option.map(
+        without_null(wire_key(value, "PartitionKey")),
+        |item| List.map(wire_items(item), |x| Types.PartitionKey(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_temporal_range(value: Dynamic.Dynamic) -> Types.QueryTemporalRange
+  fails InvalidWire {
+  {
+    Types.QueryTemporalRange(
+      max: Option.map(
+        without_null(wire_key(value, "Max")),
+        |item| decode_query_temporal_range_max(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_temporal_range_max(value: Dynamic.Dynamic) -> Types.QueryTemporalRangeMax
+  fails InvalidWire {
+  {
+    Types.QueryTemporalRangeMax(
+      value: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Value")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      table_arn: Option.map(
+        without_null(wire_key(value, "TableArn")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_error_report_location(value: Dynamic.Dynamic) -> Types.ErrorReportLocation
+  fails InvalidWire {
+  {
+    Types.ErrorReportLocation(
+      s3report_location: Option.map(
+        without_null(wire_key(value, "S3ReportLocation")),
+        |item| decode_s3report_location(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3report_location(value: Dynamic.Dynamic) -> Types.S3reportLocation fails InvalidWire {
+  {
+    Types.S3reportLocation(
+      bucket_name: Option.map(
+        without_null(wire_key(value, "BucketName")),
+        |item| Types.S3bucketName(value: Dynamic.string(item)),
+      ),
+      object_key: Option.map(
+        without_null(wire_key(value, "ObjectKey")),
+        |item| Types.S3objectKey(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_scheduled_queries_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListScheduledQueriesResponse fails InvalidWire {
+  {
+    Types.ListScheduledQueriesResponse(
+      scheduled_queries: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "ScheduledQueries")), InvalidWire)),
+        |x| decode_scheduled_query(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextScheduledQueriesResultsToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_query(value: Dynamic.Dynamic) -> Types.ScheduledQuery fails InvalidWire {
+  {
+    Types.ScheduledQuery(
+      arn: Types.AmazonResourceName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+      name: Types.ScheduledQueryName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      state: decode_scheduled_query_state(
+        Option.or_fail(without_null(wire_key(value, "State")), InvalidWire),
+      ),
+      previous_invocation_time: Option.map(
+        without_null(wire_key(value, "PreviousInvocationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      next_invocation_time: Option.map(
+        without_null(wire_key(value, "NextInvocationTime")),
+        |item| Types.Time(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      error_report_configuration: Option.map(
+        without_null(wire_key(value, "ErrorReportConfiguration")),
+        |item| decode_error_report_configuration(item),
+      ),
+      target_destination: Option.map(
+        without_null(wire_key(value, "TargetDestination")),
+        |item| decode_target_destination(item),
+      ),
+      last_run_status: Option.map(
+        without_null(wire_key(value, "LastRunStatus")),
+        |item| decode_scheduled_query_run_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_destination(value: Dynamic.Dynamic) -> Types.TargetDestination fails InvalidWire {
+  {
+    Types.TargetDestination(
+      timestream_destination: Option.map(
+        without_null(wire_key(value, "TimestreamDestination")),
+        |item| decode_timestream_destination(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_timestream_destination(value: Dynamic.Dynamic) -> Types.TimestreamDestination
+  fails InvalidWire {
+  {
+    Types.TimestreamDestination(
+      database_name: Option.map(
+        without_null(wire_key(value, "DatabaseName")),
+        |item| Types.ResourceName(value: Dynamic.string(item)),
+      ),
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.ResourceName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Tags")), InvalidWire)),
+        |x| decode_tag(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextTagsForResourceResultsToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_prepare_query_response(value: Dynamic.Dynamic) -> Types.PrepareQueryResponse
+  fails InvalidWire {
+  {
+    Types.PrepareQueryResponse(
+      query_string: Types.QueryString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueryString")), InvalidWire),
+        ),
+      ),
+      columns: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Columns")), InvalidWire)),
+        |x| decode_select_column(x),
+      ),
+      parameters: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Parameters")), InvalidWire)),
+        |x| decode_parameter_mapping(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_select_column(value: Dynamic.Dynamic) -> Types.SelectColumn fails InvalidWire {
+  {
+    Types.SelectColumn(
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      type_value: Option.map(without_null(wire_key(value, "Type")), |item| decode_type(item)),
+      database_name: Option.map(
+        without_null(wire_key(value, "DatabaseName")),
+        |item| Types.ResourceName(value: Dynamic.string(item)),
+      ),
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.ResourceName(value: Dynamic.string(item)),
+      ),
+      aliased: Option.map(
+        without_null(wire_key(value, "Aliased")),
+        |item| Types.NullableBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_type(value: Dynamic.Dynamic) -> Types.Type fails InvalidWire {
+  {
+    Types.Type(
+      scalar_type: Option.map(
+        without_null(wire_key(value, "ScalarType")),
+        |item| decode_scalar_type(item),
+      ),
+      array_column_info: Option.map(
+        without_null(wire_key(value, "ArrayColumnInfo")),
+        |item| decode_column_info(item),
+      ),
+      time_series_measure_value_column_info: Option.map(
+        without_null(wire_key(value, "TimeSeriesMeasureValueColumnInfo")),
+        |item| decode_column_info(item),
+      ),
+      row_column_info: Option.map(
+        without_null(wire_key(value, "RowColumnInfo")),
+        |item| List.map(wire_items(item), |x| decode_column_info(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scalar_type(value: Dynamic.Dynamic) -> Types.ScalarType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "VARCHAR"                -> Types.ScalarType.Varchar
+      "BOOLEAN"                -> Types.ScalarType.Boolean
+      "BIGINT"                 -> Types.ScalarType.Bigint
+      "DOUBLE"                 -> Types.ScalarType.ScalarTypeDouble
+      "TIMESTAMP"              -> Types.ScalarType.ScalarTypeTimestamp
+      "DATE"                   -> Types.ScalarType.Date
+      "TIME"                   -> Types.ScalarType.ScalarTypeTime
+      "INTERVAL_DAY_TO_SECOND" -> Types.ScalarType.IntervalDayToSecond
+      "INTERVAL_YEAR_TO_MONTH" -> Types.ScalarType.IntervalYearToMonth
+      "UNKNOWN"                -> Types.ScalarType.Unknown
+      "INTEGER"                -> Types.ScalarType.Integer
+      raw                      -> Types.ScalarType.Unknown2(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_column_info(value: Dynamic.Dynamic) -> Types.ColumnInfo fails InvalidWire {
+  {
+    Types.ColumnInfo(
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      type_value: decode_type(Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameter_mapping(value: Dynamic.Dynamic) -> Types.ParameterMapping fails InvalidWire {
+  {
+    Types.ParameterMapping(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      type_value: decode_type(Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_response(value: Dynamic.Dynamic) -> Types.QueryResponse fails InvalidWire {
+  {
+    Types.QueryResponse(
+      query_id: Types.QueryId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueryId")), InvalidWire),
+        ),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.PaginationToken(value: Dynamic.string(item)),
+      ),
+      rows: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Rows")), InvalidWire)),
+        |x| decode_row(x),
+      ),
+      column_info: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "ColumnInfo")), InvalidWire)),
+        |x| decode_column_info(x),
+      ),
+      query_status: Option.map(
+        without_null(wire_key(value, "QueryStatus")),
+        |item| decode_query_status(item),
+      ),
+      query_insights_response: Option.map(
+        without_null(wire_key(value, "QueryInsightsResponse")),
+        |item| decode_query_insights_response(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_row(value: Dynamic.Dynamic) -> Types.Row fails InvalidWire {
+  {
+    Types.Row(
+      data: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Data")), InvalidWire)),
+        |x| decode_datum(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_datum(value: Dynamic.Dynamic) -> Types.Datum fails InvalidWire {
+  {
+    Types.Datum(
+      scalar_value: Option.map(
+        without_null(wire_key(value, "ScalarValue")),
+        |item| Types.ScalarValue(value: Dynamic.string(item)),
+      ),
+      time_series_value: Option.map(
+        without_null(wire_key(value, "TimeSeriesValue")),
+        |item| List.map(wire_items(item), |x| decode_time_series_data_point(x)),
+      ),
+      array_value: Option.map(
+        without_null(wire_key(value, "ArrayValue")),
+        |item| List.map(wire_items(item), |x| decode_datum(x)),
+      ),
+      row_value: Option.map(without_null(wire_key(value, "RowValue")), |item| decode_row(item)),
+      null_value: Option.map(
+        without_null(wire_key(value, "NullValue")),
+        |item| Types.NullableBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_time_series_data_point(value: Dynamic.Dynamic) -> Types.TimeSeriesDataPoint
+  fails InvalidWire {
+  {
+    Types.TimeSeriesDataPoint(
+      time: Types.Timestamp(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Time")), InvalidWire)),
+      ),
+      value: decode_datum(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_status(value: Dynamic.Dynamic) -> Types.QueryStatus fails InvalidWire {
+  {
+    Types.QueryStatus(
+      progress_percentage: Types.Double(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ProgressPercentage")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      cumulative_bytes_scanned: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "CumulativeBytesScanned")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      cumulative_bytes_metered: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "CumulativeBytesMetered")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_insights_response(value: Dynamic.Dynamic) -> Types.QueryInsightsResponse
+  fails InvalidWire {
+  {
+    Types.QueryInsightsResponse(
+      query_spatial_coverage: Option.map(
+        without_null(wire_key(value, "QuerySpatialCoverage")),
+        |item| decode_query_spatial_coverage(item),
+      ),
+      query_temporal_range: Option.map(
+        without_null(wire_key(value, "QueryTemporalRange")),
+        |item| decode_query_temporal_range(item),
+      ),
+      query_table_count: Option.map(
+        without_null(wire_key(value, "QueryTableCount")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      output_rows: Option.map(
+        without_null(wire_key(value, "OutputRows")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      output_bytes: Option.map(
+        without_null(wire_key(value, "OutputBytes")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      unload_partition_count: Option.map(
+        without_null(wire_key(value, "UnloadPartitionCount")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      unload_written_rows: Option.map(
+        without_null(wire_key(value, "UnloadWrittenRows")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+      unload_written_bytes: Option.map(
+        without_null(wire_key(value, "UnloadWrittenBytes")),
+        |item| Types.Long(value: Dynamic.int64(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_execution_exception(value: Dynamic.Dynamic) -> Types.QueryExecutionException
+  fails InvalidWire {
+  {
+    Types.QueryExecutionException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_account_settings_response(
+  value: Dynamic.Dynamic,
+) -> Types.UpdateAccountSettingsResponse fails InvalidWire {
+  {
+    Types.UpdateAccountSettingsResponse(
+      max_query_tcu: Option.map(
+        without_null(wire_key(value, "MaxQueryTCU")),
+        |item| Types.MaxQueryCapacity(value: Dynamic.int(item)),
+      ),
+      query_pricing_model: Option.map(
+        without_null(wire_key(value, "QueryPricingModel")),
+        |item| decode_query_pricing_model(item),
+      ),
+      query_compute: Option.map(
+        without_null(wire_key(value, "QueryCompute")),
+        |item| decode_query_compute_response(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_cancel_query(endpoint: String, input: Types.CancelQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "CancelQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_cancel_query_request(input)),
+  )
+}
+
+fn request_create_scheduled_query(endpoint: String, input: Types.CreateScheduledQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "CreateScheduledQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_create_scheduled_query_request(input)),
+  )
+}
+
+fn request_delete_scheduled_query(endpoint: String, input: Types.DeleteScheduledQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "DeleteScheduledQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_scheduled_query_request(input)),
+  )
+}
+
+fn request_describe_account_settings(
+  endpoint: String,
+  input: Types.DescribeAccountSettingsRequest,
+) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "DescribeAccountSettings", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_account_settings_request(input)),
+  )
+}
+
+fn request_describe_endpoints(endpoint: String, input: Types.DescribeEndpointsRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "DescribeEndpoints", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_endpoints_request(input)),
+  )
+}
+
+fn request_describe_scheduled_query(endpoint: String, input: Types.DescribeScheduledQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "DescribeScheduledQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_scheduled_query_request(input)),
+  )
+}
+
+fn request_execute_scheduled_query(endpoint: String, input: Types.ExecuteScheduledQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "ExecuteScheduledQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_execute_scheduled_query_request(input)),
+  )
+}
+
+fn request_list_scheduled_queries(endpoint: String, input: Types.ListScheduledQueriesRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "ListScheduledQueries", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_scheduled_queries_request(input)),
+  )
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "ListTagsForResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tags_for_resource_request(input)),
+  )
+}
+
+fn request_prepare_query(endpoint: String, input: Types.PrepareQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "PrepareQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_prepare_query_request(input)),
+  )
+}
+
+fn request_query(endpoint: String, input: Types.QueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "Query", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_query_request(input)),
+  )
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "TagResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_tag_resource_request(input)),
+  )
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "UntagResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_untag_resource_request(input)),
+  )
+}
+
+fn request_update_account_settings(endpoint: String, input: Types.UpdateAccountSettingsRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "UpdateAccountSettings", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_update_account_settings_request(input)),
+  )
+}
+
+fn request_update_scheduled_query(endpoint: String, input: Types.UpdateScheduledQueryRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "Timestream_20181101", "UpdateScheduledQuery", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_update_scheduled_query_request(input)),
+  )
+}
+
+pub opaque type Timestream20181101ClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> Timestream20181101ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  Timestream20181101ClientConfig(region:, credentials:)
+}
+
+pub handler Timestream20181101Client(config: Timestream20181101ClientConfig): Timestream20181101 {
+  init(config: Timestream20181101ClientConfig) { Self(config: config) }
+
+  suspend fn cancel_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CancelQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_cancel_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CancelQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CancelQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CancelQuery", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CancelQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_cancel_query_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CancelQuery",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CancelQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CancelQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_scheduled_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_scheduled_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateScheduledQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateScheduledQuery", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateScheduledQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_scheduled_query_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CreateScheduledQuery",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateScheduledQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_scheduled_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_scheduled_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteScheduledQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledQuery", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteScheduledQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteScheduledQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_account_settings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeAccountSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_account_settings(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeAccountSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeAccountSettings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeAccountSettings", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeAccountSettings",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_account_settings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeAccountSettings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeAccountSettings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_endpoints(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeEndpoints", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_endpoints(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeEndpoints", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeEndpoints",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeEndpoints", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeEndpoints", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_endpoints_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeEndpoints",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeEndpoints",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeEndpoints",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeEndpoints",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeEndpoints",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_scheduled_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_scheduled_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeScheduledQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledQuery", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeScheduledQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_scheduled_query_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScheduledQuery",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeScheduledQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn execute_scheduled_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ExecuteScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_execute_scheduled_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ExecuteScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ExecuteScheduledQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ExecuteScheduledQuery", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ExecuteScheduledQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ExecuteScheduledQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_scheduled_queries(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListScheduledQueries", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_scheduled_queries(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListScheduledQueries", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListScheduledQueries",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListScheduledQueries", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListScheduledQueries", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_scheduled_queries_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListScheduledQueries",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListScheduledQueries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListScheduledQueries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListScheduledQueries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListScheduledQueries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListScheduledQueries",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListScheduledQueries",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn prepare_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PrepareQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_prepare_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PrepareQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PrepareQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "PrepareQuery", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PrepareQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_prepare_query_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "PrepareQuery",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PrepareQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PrepareQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PrepareQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PrepareQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PrepareQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PrepareQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "Query", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "Query", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "Query",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "Query", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "Query", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_query_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "Query",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryExecutionException") -> {
+          modeled = decode_query_execution_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "Query",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "Query",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_account_settings(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateAccountSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_account_settings(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateAccountSettings", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateAccountSettings",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateAccountSettings", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateAccountSettings", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_account_settings_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "UpdateAccountSettings",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateAccountSettings",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateAccountSettings",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_scheduled_query(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_scheduled_query(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateScheduledQuery", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateScheduledQuery",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateScheduledQuery", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateScheduledQuery", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointException") -> {
+          modeled = decode_invalid_endpoint_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateScheduledQuery",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateScheduledQuery",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

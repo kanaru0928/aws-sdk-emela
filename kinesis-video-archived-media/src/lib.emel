@@ -1,0 +1,1782 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSAcuityReader {
+  suspend fn get_clip(input: Types.GetClipInput) -> Types.GetClipOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.InvalidCodecPrivateDataException | Types.InvalidMediaFrameException | Types.MissingCodecPrivateDataException | Types.NoDataRetentionException | Types.NotAuthorizedException | Types.ResourceNotFoundException | Types.UnsupportedStreamMediaTypeException | ClientError
+  suspend fn get_dash_streaming_session_url(
+    input: Types.GetDashStreamingSessionUrlInput,
+  ) -> Types.GetDashStreamingSessionUrlOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.InvalidCodecPrivateDataException | Types.MissingCodecPrivateDataException | Types.NoDataRetentionException | Types.NotAuthorizedException | Types.ResourceNotFoundException | Types.UnsupportedStreamMediaTypeException | ClientError
+  suspend fn get_hls_streaming_session_url(
+    input: Types.GetHlsStreamingSessionUrlInput,
+  ) -> Types.GetHlsStreamingSessionUrlOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.InvalidCodecPrivateDataException | Types.MissingCodecPrivateDataException | Types.NoDataRetentionException | Types.NotAuthorizedException | Types.ResourceNotFoundException | Types.UnsupportedStreamMediaTypeException | ClientError
+  suspend fn get_images(input: Types.GetImagesInput) -> Types.GetImagesOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.NoDataRetentionException | Types.NotAuthorizedException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_media_for_fragment_list(
+    input: Types.GetMediaForFragmentListInput,
+  ) -> Types.GetMediaForFragmentListOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.NotAuthorizedException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_fragments(input: Types.ListFragmentsInput) -> Types.ListFragmentsOutput
+    fails Types.ClientLimitExceededException | Types.InvalidArgumentException | Types.NotAuthorizedException | Types.ResourceNotFoundException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://kinesisvideo-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://kinesisvideo-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://kinesisvideo.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://kinesisvideo.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "kinesisvideo",
+    region,
+    parameters,
+  )
+}
+
+fn encode_clip_fragment_selector(value: Types.ClipFragmentSelector) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "FragmentSelectorType",
+              encode_clip_fragment_selector_type(value.fragment_selector_type),
+            ),
+          ),
+          Some(("TimestampRange", encode_clip_timestamp_range(value.timestamp_range))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_clip_fragment_selector_type(value: Types.ClipFragmentSelectorType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ClipFragmentSelectorType.ProducerTimestamp -> Dynamic.Text("PRODUCER_TIMESTAMP")
+    Types.ClipFragmentSelectorType.ServerTimestamp   -> Dynamic.Text("SERVER_TIMESTAMP")
+    Types.ClipFragmentSelectorType.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_clip_timestamp_range(value: Types.ClipTimestampRange) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "StartTimestamp",
+              Dynamic.Number(
+                Number.parse(
+                  Scalar.format_timestamp(value.start_timestamp.value, Scalar.EpochSeconds),
+                ),
+              ),
+            ),
+          ),
+          Some(
+            (
+              "EndTimestamp",
+              Dynamic.Number(
+                Number.parse(
+                  Scalar.format_timestamp(value.end_timestamp.value, Scalar.EpochSeconds),
+                ),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dash_fragment_selector(value: Types.DashFragmentSelector) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.fragment_selector_type,
+            |item| ("FragmentSelectorType", encode_dash_fragment_selector_type(item)),
+          ),
+          Option.map(
+            value.timestamp_range,
+            |item| ("TimestampRange", encode_dash_timestamp_range(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dash_fragment_selector_type(value: Types.DashFragmentSelectorType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DashFragmentSelectorType.ProducerTimestamp -> Dynamic.Text("PRODUCER_TIMESTAMP")
+    Types.DashFragmentSelectorType.ServerTimestamp   -> Dynamic.Text("SERVER_TIMESTAMP")
+    Types.DashFragmentSelectorType.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_dash_timestamp_range(value: Types.DashTimestampRange) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.start_timestamp,
+            |item| (
+              "StartTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.end_timestamp,
+            |item| (
+              "EndTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dash_display_fragment_number(value: Types.DashDisplayFragmentNumber) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DashDisplayFragmentNumber.Always       -> Dynamic.Text("ALWAYS")
+    Types.DashDisplayFragmentNumber.Never        -> Dynamic.Text("NEVER")
+    Types.DashDisplayFragmentNumber.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_dash_display_fragment_timestamp(
+  value: Types.DashDisplayFragmentTimestamp,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DashDisplayFragmentTimestamp.Always       -> Dynamic.Text("ALWAYS")
+    Types.DashDisplayFragmentTimestamp.Never        -> Dynamic.Text("NEVER")
+    Types.DashDisplayFragmentTimestamp.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_dash_playback_mode(value: Types.DashPlaybackMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.DashPlaybackMode.Live         -> Dynamic.Text("LIVE")
+    Types.DashPlaybackMode.LiveReplay   -> Dynamic.Text("LIVE_REPLAY")
+    Types.DashPlaybackMode.OnDemand     -> Dynamic.Text("ON_DEMAND")
+    Types.DashPlaybackMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_container_format(value: Types.ContainerFormat) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ContainerFormat.FragmentedMp4 -> Dynamic.Text("FRAGMENTED_MP4")
+    Types.ContainerFormat.MpegTs        -> Dynamic.Text("MPEG_TS")
+    Types.ContainerFormat.Unknown(raw)  -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_hls_discontinuity_mode(value: Types.HlsDiscontinuityMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.HlsDiscontinuityMode.Always          -> Dynamic.Text("ALWAYS")
+    Types.HlsDiscontinuityMode.Never           -> Dynamic.Text("NEVER")
+    Types.HlsDiscontinuityMode.OnDiscontinuity -> Dynamic.Text("ON_DISCONTINUITY")
+    Types.HlsDiscontinuityMode.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_hls_display_fragment_timestamp(
+  value: Types.HlsDisplayFragmentTimestamp,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.HlsDisplayFragmentTimestamp.Always       -> Dynamic.Text("ALWAYS")
+    Types.HlsDisplayFragmentTimestamp.Never        -> Dynamic.Text("NEVER")
+    Types.HlsDisplayFragmentTimestamp.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_hls_fragment_selector(value: Types.HlsFragmentSelector) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.fragment_selector_type,
+            |item| ("FragmentSelectorType", encode_hls_fragment_selector_type(item)),
+          ),
+          Option.map(
+            value.timestamp_range,
+            |item| ("TimestampRange", encode_hls_timestamp_range(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_hls_fragment_selector_type(value: Types.HlsFragmentSelectorType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.HlsFragmentSelectorType.ProducerTimestamp -> Dynamic.Text("PRODUCER_TIMESTAMP")
+    Types.HlsFragmentSelectorType.ServerTimestamp   -> Dynamic.Text("SERVER_TIMESTAMP")
+    Types.HlsFragmentSelectorType.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_hls_timestamp_range(value: Types.HlsTimestampRange) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.start_timestamp,
+            |item| (
+              "StartTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.end_timestamp,
+            |item| (
+              "EndTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_hls_playback_mode(value: Types.HlsPlaybackMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.HlsPlaybackMode.Live         -> Dynamic.Text("LIVE")
+    Types.HlsPlaybackMode.LiveReplay   -> Dynamic.Text("LIVE_REPLAY")
+    Types.HlsPlaybackMode.OnDemand     -> Dynamic.Text("ON_DEMAND")
+    Types.HlsPlaybackMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_format(value: Types.Format) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Format.Jpeg         -> Dynamic.Text("JPEG")
+    Types.Format.Png          -> Dynamic.Text("PNG")
+    Types.Format.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_image_selector_type(value: Types.ImageSelectorType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ImageSelectorType.ProducerTimestamp -> Dynamic.Text("PRODUCER_TIMESTAMP")
+    Types.ImageSelectorType.ServerTimestamp   -> Dynamic.Text("SERVER_TIMESTAMP")
+    Types.ImageSelectorType.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_fragment_selector(value: Types.FragmentSelector) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            ("FragmentSelectorType", encode_fragment_selector_type(value.fragment_selector_type)),
+          ),
+          Some(("TimestampRange", encode_timestamp_range(value.timestamp_range))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_fragment_selector_type(value: Types.FragmentSelectorType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.FragmentSelectorType.ProducerTimestamp -> Dynamic.Text("PRODUCER_TIMESTAMP")
+    Types.FragmentSelectorType.ServerTimestamp   -> Dynamic.Text("SERVER_TIMESTAMP")
+    Types.FragmentSelectorType.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_timestamp_range(value: Types.TimestampRange) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "StartTimestamp",
+              Dynamic.Number(
+                Number.parse(
+                  Scalar.format_timestamp(value.start_timestamp.value, Scalar.EpochSeconds),
+                ),
+              ),
+            ),
+          ),
+          Some(
+            (
+              "EndTimestamp",
+              Dynamic.Number(
+                Number.parse(
+                  Scalar.format_timestamp(value.end_timestamp.value, Scalar.EpochSeconds),
+                ),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_client_limit_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ClientLimitExceededException fails InvalidWire {
+  {
+    Types.ClientLimitExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_argument_exception(value: Dynamic.Dynamic) -> Types.InvalidArgumentException
+  fails InvalidWire {
+  {
+    Types.InvalidArgumentException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_codec_private_data_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidCodecPrivateDataException fails InvalidWire {
+  {
+    Types.InvalidCodecPrivateDataException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_media_frame_exception(value: Dynamic.Dynamic) -> Types.InvalidMediaFrameException
+  fails InvalidWire {
+  {
+    Types.InvalidMediaFrameException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_missing_codec_private_data_exception(
+  value: Dynamic.Dynamic,
+) -> Types.MissingCodecPrivateDataException fails InvalidWire {
+  {
+    Types.MissingCodecPrivateDataException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_no_data_retention_exception(value: Dynamic.Dynamic) -> Types.NoDataRetentionException
+  fails InvalidWire {
+  {
+    Types.NoDataRetentionException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_not_authorized_exception(value: Dynamic.Dynamic) -> Types.NotAuthorizedException
+  fails InvalidWire {
+  {
+    Types.NotAuthorizedException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_unsupported_stream_media_type_exception(
+  value: Dynamic.Dynamic,
+) -> Types.UnsupportedStreamMediaTypeException fails InvalidWire {
+  {
+    Types.UnsupportedStreamMediaTypeException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_dash_streaming_session_url_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetDashStreamingSessionUrlOutput fails InvalidWire {
+  {
+    Types.GetDashStreamingSessionUrlOutput(
+      dash_streaming_session_url: Option.map(
+        without_null(wire_key(value, "DASHStreamingSessionURL")),
+        |item| Types.DashStreamingSessionUrl(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_hls_streaming_session_url_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetHlsStreamingSessionUrlOutput fails InvalidWire {
+  {
+    Types.GetHlsStreamingSessionUrlOutput(
+      hls_streaming_session_url: Option.map(
+        without_null(wire_key(value, "HLSStreamingSessionURL")),
+        |item| Types.HlsStreamingSessionUrl(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_images_output(value: Dynamic.Dynamic) -> Types.GetImagesOutput fails InvalidWire {
+  {
+    Types.GetImagesOutput(
+      images: Option.map(
+        without_null(wire_key(value, "Images")),
+        |item| List.map(wire_items(item), |x| decode_image(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_image(value: Dynamic.Dynamic) -> Types.Image fails InvalidWire {
+  {
+    Types.Image(
+      time_stamp: Option.map(
+        without_null(wire_key(value, "TimeStamp")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      error_value: Option.map(
+        without_null(wire_key(value, "Error")),
+        |item| decode_image_error(item),
+      ),
+      image_content: Option.map(
+        without_null(wire_key(value, "ImageContent")),
+        |item| Types.ImageContent(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_image_error(value: Dynamic.Dynamic) -> Types.ImageError fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NO_MEDIA"    -> Types.ImageError.NoMedia
+      "MEDIA_ERROR" -> Types.ImageError.MediaError
+      raw           -> Types.ImageError.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_fragments_output(value: Dynamic.Dynamic) -> Types.ListFragmentsOutput
+  fails InvalidWire {
+  {
+    Types.ListFragmentsOutput(
+      fragments: Option.map(
+        without_null(wire_key(value, "Fragments")),
+        |item| List.map(wire_items(item), |x| decode_fragment(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_fragment(value: Dynamic.Dynamic) -> Types.Fragment fails InvalidWire {
+  {
+    Types.Fragment(
+      fragment_number: Option.map(
+        without_null(wire_key(value, "FragmentNumber")),
+        |item| Types.FragmentNumberString(value: Dynamic.string(item)),
+      ),
+      fragment_size_in_bytes: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "FragmentSizeInBytes")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      producer_timestamp: Option.map(
+        without_null(wire_key(value, "ProducerTimestamp")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      server_timestamp: Option.map(
+        without_null(wire_key(value, "ServerTimestamp")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      fragment_length_in_milliseconds: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(
+                without_null(wire_key(value, "FragmentLengthInMilliseconds")),
+                Json.parse("0"),
+              ),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_clip(endpoint: String, input: Types.GetClipInput) {
+  url = wire_url(endpoint, "/getClip", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.clip_fragment_selector,
+              |item| ("ClipFragmentSelector", encode_clip_fragment_selector(item)),
+            ),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_dash_streaming_session_url(
+  endpoint: String,
+  input: Types.GetDashStreamingSessionUrlInput,
+) {
+  url = wire_url(endpoint, "/getDASHStreamingSessionURL", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.dash_fragment_selector,
+              |item| ("DASHFragmentSelector", encode_dash_fragment_selector(item)),
+            ),
+            Option.map(
+              input.display_fragment_number,
+              |item| ("DisplayFragmentNumber", encode_dash_display_fragment_number(item)),
+            ),
+            Option.map(
+              input.display_fragment_timestamp,
+              |item| ("DisplayFragmentTimestamp", encode_dash_display_fragment_timestamp(item)),
+            ),
+            Option.map(
+              input.expires,
+              |item| ("Expires", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.max_manifest_fragment_results,
+              |item| ("MaxManifestFragmentResults", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(
+              input.playback_mode,
+              |item| ("PlaybackMode", encode_dash_playback_mode(item)),
+            ),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_hls_streaming_session_url(
+  endpoint: String,
+  input: Types.GetHlsStreamingSessionUrlInput,
+) {
+  url = wire_url(endpoint, "/getHLSStreamingSessionURL", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.container_format,
+              |item| ("ContainerFormat", encode_container_format(item)),
+            ),
+            Option.map(
+              input.discontinuity_mode,
+              |item| ("DiscontinuityMode", encode_hls_discontinuity_mode(item)),
+            ),
+            Option.map(
+              input.display_fragment_timestamp,
+              |item| ("DisplayFragmentTimestamp", encode_hls_display_fragment_timestamp(item)),
+            ),
+            Option.map(
+              input.expires,
+              |item| ("Expires", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.hls_fragment_selector,
+              |item| ("HLSFragmentSelector", encode_hls_fragment_selector(item)),
+            ),
+            Option.map(
+              input.max_media_playlist_fragment_results,
+              |item| (
+                "MaxMediaPlaylistFragmentResults",
+                Dynamic.Number(Number.from_int64(item.value)),
+              ),
+            ),
+            Option.map(
+              input.playback_mode,
+              |item| ("PlaybackMode", encode_hls_playback_mode(item)),
+            ),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_images(endpoint: String, input: Types.GetImagesInput) {
+  url = wire_url(endpoint, "/getImages", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.end_timestamp,
+              |item| (
+                "EndTimestamp",
+                Dynamic.Number(
+                  Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+                ),
+              ),
+            ),
+            Option.map(input.format, |item| ("Format", encode_format(item))),
+            Option.map(
+              input.format_config,
+              |item| (
+                "FormatConfig",
+                Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+              ),
+            ),
+            Option.map(
+              input.height_pixels,
+              |item| ("HeightPixels", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.image_selector_type,
+              |item| ("ImageSelectorType", encode_image_selector_type(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.sampling_interval,
+              |item| ("SamplingInterval", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.start_timestamp,
+              |item| (
+                "StartTimestamp",
+                Dynamic.Number(
+                  Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+                ),
+              ),
+            ),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+            Option.map(
+              input.width_pixels,
+              |item| ("WidthPixels", Dynamic.Number(Number.from_int(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_media_for_fragment_list(
+  endpoint: String,
+  input: Types.GetMediaForFragmentListInput,
+) {
+  url = wire_url(endpoint, "/getMediaForFragmentList", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.fragments,
+              |item| ("Fragments", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_fragments(endpoint: String, input: Types.ListFragmentsInput) {
+  url = wire_url(endpoint, "/listFragments", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.fragment_selector,
+              |item| ("FragmentSelector", encode_fragment_selector(item)),
+            ),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.stream_arn, |item| ("StreamARN", Dynamic.Text(item.value))),
+            Option.map(input.stream_name, |item| ("StreamName", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AWSAcuityReaderClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSAcuityReaderClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSAcuityReaderClientConfig(region:, credentials:)
+}
+
+pub handler AWSAcuityReaderClient(config: AWSAcuityReaderClientConfig): AWSAcuityReader {
+  init(config: AWSAcuityReaderClientConfig) { Self(config: config) }
+
+  suspend fn get_clip(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetClip", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_clip(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetClip", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetClip",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetClip", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetClip", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetClipOutput(
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Types.ContentType(value: Dynamic.string(item)),
+        ),
+        payload: Types.Payload(
+          value: Dynamic.bytes(
+            Option.or_fail(
+              Some(
+                Option.or(without_null(Some(Dynamic.Binary(response.body))), Json.parse("\"\"")),
+              ),
+              InvalidWire,
+            ),
+          ),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetClip",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCodecPrivateDataException") -> {
+          modeled = decode_invalid_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidMediaFrameException") -> {
+          modeled = decode_invalid_media_frame_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingCodecPrivateDataException") -> {
+          modeled = decode_missing_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoDataRetentionException") -> {
+          modeled = decode_no_data_retention_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedStreamMediaTypeException") -> {
+          modeled = decode_unsupported_stream_media_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetClip",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetClip",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_dash_streaming_session_url(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_dash_streaming_session_url(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetDASHStreamingSessionURL",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_dash_streaming_session_url_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCodecPrivateDataException") -> {
+          modeled = decode_invalid_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingCodecPrivateDataException") -> {
+          modeled = decode_missing_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoDataRetentionException") -> {
+          modeled = decode_no_data_retention_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedStreamMediaTypeException") -> {
+          modeled = decode_unsupported_stream_media_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDASHStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetDASHStreamingSessionURL",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_hls_streaming_session_url(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetHLSStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_hls_streaming_session_url(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetHLSStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetHLSStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetHLSStreamingSessionURL", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetHLSStreamingSessionURL",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_hls_streaming_session_url_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetHLSStreamingSessionURL",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCodecPrivateDataException") -> {
+          modeled = decode_invalid_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MissingCodecPrivateDataException") -> {
+          modeled = decode_missing_codec_private_data_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoDataRetentionException") -> {
+          modeled = decode_no_data_retention_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedStreamMediaTypeException") -> {
+          modeled = decode_unsupported_stream_media_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetHLSStreamingSessionURL",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetHLSStreamingSessionURL",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_images(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetImages", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_images(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetImages", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetImages",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetImages", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetImages", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_images_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetImages",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetImages",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetImages",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NoDataRetentionException") -> {
+          modeled = decode_no_data_retention_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetImages",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetImages",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetImages",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetImages",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_media_for_fragment_list(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetMediaForFragmentList", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_media_for_fragment_list(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetMediaForFragmentList", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetMediaForFragmentList",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetMediaForFragmentList", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetMediaForFragmentList",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetMediaForFragmentListOutput(
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Types.ContentType(value: Dynamic.string(item)),
+        ),
+        payload: Types.Payload(
+          value: Dynamic.bytes(
+            Option.or_fail(
+              Some(
+                Option.or(without_null(Some(Dynamic.Binary(response.body))), Json.parse("\"\"")),
+              ),
+              InvalidWire,
+            ),
+          ),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetMediaForFragmentList",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetMediaForFragmentList",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetMediaForFragmentList",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetMediaForFragmentList",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetMediaForFragmentList",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetMediaForFragmentList",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_fragments(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListFragments", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_fragments(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListFragments", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListFragments",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListFragments", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListFragments", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_fragments_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListFragments",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ClientLimitExceededException") -> {
+          modeled = decode_client_limit_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListFragments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidArgumentException") -> {
+          modeled = decode_invalid_argument_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListFragments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotAuthorizedException") -> {
+          modeled = decode_not_authorized_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListFragments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListFragments",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListFragments",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

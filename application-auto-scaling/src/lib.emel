@@ -1,0 +1,4116 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AnyScaleFrontendService {
+  suspend fn delete_scaling_policy(
+    input: Types.DeleteScalingPolicyRequest,
+  ) -> Types.DeleteScalingPolicyResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.ObjectNotFoundException | Types.ValidationException | ClientError
+  suspend fn delete_scheduled_action(
+    input: Types.DeleteScheduledActionRequest,
+  ) -> Types.DeleteScheduledActionResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.ObjectNotFoundException | Types.ValidationException | ClientError
+  suspend fn deregister_scalable_target(
+    input: Types.DeregisterScalableTargetRequest,
+  ) -> Types.DeregisterScalableTargetResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.ObjectNotFoundException | Types.ValidationException | ClientError
+  suspend fn describe_scalable_targets(
+    input: Types.DescribeScalableTargetsRequest,
+  ) -> Types.DescribeScalableTargetsResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.InvalidNextTokenException | Types.ValidationException | ClientError
+  suspend fn describe_scaling_activities(
+    input: Types.DescribeScalingActivitiesRequest,
+  ) -> Types.DescribeScalingActivitiesResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.InvalidNextTokenException | Types.ValidationException | ClientError
+  suspend fn describe_scaling_policies(
+    input: Types.DescribeScalingPoliciesRequest,
+  ) -> Types.DescribeScalingPoliciesResponse
+    fails Types.ConcurrentUpdateException | Types.FailedResourceAccessException | Types.InternalServiceException | Types.InvalidNextTokenException | Types.ValidationException | ClientError
+  suspend fn describe_scheduled_actions(
+    input: Types.DescribeScheduledActionsRequest,
+  ) -> Types.DescribeScheduledActionsResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.InvalidNextTokenException | Types.ValidationException | ClientError
+  suspend fn get_predictive_scaling_forecast(
+    input: Types.GetPredictiveScalingForecastRequest,
+  ) -> Types.GetPredictiveScalingForecastResponse
+    fails Types.InternalServiceException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.ResourceNotFoundException | ClientError
+  suspend fn put_scaling_policy(
+    input: Types.PutScalingPolicyRequest,
+  ) -> Types.PutScalingPolicyResponse
+    fails Types.ConcurrentUpdateException | Types.FailedResourceAccessException | Types.InternalServiceException | Types.LimitExceededException | Types.ObjectNotFoundException | Types.ValidationException | ClientError
+  suspend fn put_scheduled_action(
+    input: Types.PutScheduledActionRequest,
+  ) -> Types.PutScheduledActionResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.LimitExceededException | Types.ObjectNotFoundException | Types.ValidationException | ClientError
+  suspend fn register_scalable_target(
+    input: Types.RegisterScalableTargetRequest,
+  ) -> Types.RegisterScalableTargetResponse
+    fails Types.ConcurrentUpdateException | Types.InternalServiceException | Types.LimitExceededException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.ResourceNotFoundException | Types.TooManyTagsException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.ResourceNotFoundException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://application-autoscaling-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://application-autoscaling.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://application-autoscaling-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://application-autoscaling.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://application-autoscaling.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "application-autoscaling",
+    region,
+    parameters,
+  )
+}
+
+fn encode_delete_scaling_policy_request(value: Types.DeleteScalingPolicyRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.policy_name, |item| ("PolicyName", Dynamic.Text(item.value))),
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_service_namespace(value: Types.ServiceNamespace) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ServiceNamespace.Ecs            -> Dynamic.Text("ecs")
+    Types.ServiceNamespace.Emr            -> Dynamic.Text("elasticmapreduce")
+    Types.ServiceNamespace.Ec2            -> Dynamic.Text("ec2")
+    Types.ServiceNamespace.Appstream      -> Dynamic.Text("appstream")
+    Types.ServiceNamespace.Dynamodb       -> Dynamic.Text("dynamodb")
+    Types.ServiceNamespace.Rds            -> Dynamic.Text("rds")
+    Types.ServiceNamespace.Sagemaker      -> Dynamic.Text("sagemaker")
+    Types.ServiceNamespace.CustomResource -> Dynamic.Text("custom-resource")
+    Types.ServiceNamespace.Comprehend     -> Dynamic.Text("comprehend")
+    Types.ServiceNamespace.Lambda         -> Dynamic.Text("lambda")
+    Types.ServiceNamespace.Cassandra      -> Dynamic.Text("cassandra")
+    Types.ServiceNamespace.Kafka          -> Dynamic.Text("kafka")
+    Types.ServiceNamespace.Elasticache    -> Dynamic.Text("elasticache")
+    Types.ServiceNamespace.Neptune        -> Dynamic.Text("neptune")
+    Types.ServiceNamespace.Workspaces     -> Dynamic.Text("workspaces")
+    Types.ServiceNamespace.Unknown(raw)   -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_scalable_dimension(value: Types.ScalableDimension) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ScalableDimension.EcsServiceDesiredCount -> Dynamic.Text("ecs:service:DesiredCount")
+    Types.ScalableDimension.Ec2spotFleetRequestTargetCapacity -> Dynamic.Text(
+      "ec2:spot-fleet-request:TargetCapacity",
+    )
+    Types.ScalableDimension.EmrInstanceGroupInstanceCount -> Dynamic.Text(
+      "elasticmapreduce:instancegroup:InstanceCount",
+    )
+    Types.ScalableDimension.AppstreamFleetDesiredCapacity -> Dynamic.Text(
+      "appstream:fleet:DesiredCapacity",
+    )
+    Types.ScalableDimension.DynamoDbTableReadCapacityUnits -> Dynamic.Text(
+      "dynamodb:table:ReadCapacityUnits",
+    )
+    Types.ScalableDimension.DynamoDbTableWriteCapacityUnits -> Dynamic.Text(
+      "dynamodb:table:WriteCapacityUnits",
+    )
+    Types.ScalableDimension.DynamoDbIndexReadCapacityUnits -> Dynamic.Text(
+      "dynamodb:index:ReadCapacityUnits",
+    )
+    Types.ScalableDimension.DynamoDbIndexWriteCapacityUnits -> Dynamic.Text(
+      "dynamodb:index:WriteCapacityUnits",
+    )
+    Types.ScalableDimension.RdsClusterReadReplicaCount -> Dynamic.Text(
+      "rds:cluster:ReadReplicaCount",
+    )
+    Types.ScalableDimension.SageMakerVariantDesiredInstanceCount -> Dynamic.Text(
+      "sagemaker:variant:DesiredInstanceCount",
+    )
+    Types.ScalableDimension.CustomResourceScalableDimension -> Dynamic.Text(
+      "custom-resource:ResourceType:Property",
+    )
+    Types.ScalableDimension.ComprehendDocClassifierEndpointInferenceUnits -> Dynamic.Text(
+      "comprehend:document-classifier-endpoint:DesiredInferenceUnits",
+    )
+    Types.ScalableDimension.ComprehendEntityRecognizerEndpointInferenceUnits -> Dynamic.Text(
+      "comprehend:entity-recognizer-endpoint:DesiredInferenceUnits",
+    )
+    Types.ScalableDimension.LambdaFunctionProvisionedConcurrency -> Dynamic.Text(
+      "lambda:function:ProvisionedConcurrency",
+    )
+    Types.ScalableDimension.CassandraTableReadCapacityUnits -> Dynamic.Text(
+      "cassandra:table:ReadCapacityUnits",
+    )
+    Types.ScalableDimension.CassandraTableWriteCapacityUnits -> Dynamic.Text(
+      "cassandra:table:WriteCapacityUnits",
+    )
+    Types.ScalableDimension.KafkaBrokerStorageVolumeSize -> Dynamic.Text(
+      "kafka:broker-storage:VolumeSize",
+    )
+    Types.ScalableDimension.ElastiCacheCacheClusterNodes -> Dynamic.Text(
+      "elasticache:cache-cluster:Nodes",
+    )
+    Types.ScalableDimension.ElastiCacheReplicationGroupNodeGroups -> Dynamic.Text(
+      "elasticache:replication-group:NodeGroups",
+    )
+    Types.ScalableDimension.ElastiCacheReplicationGroupReplicas -> Dynamic.Text(
+      "elasticache:replication-group:Replicas",
+    )
+    Types.ScalableDimension.NeptuneClusterReadReplicaCount -> Dynamic.Text(
+      "neptune:cluster:ReadReplicaCount",
+    )
+    Types.ScalableDimension.SageMakerVariantDesiredProvisionedConcurrency -> Dynamic.Text(
+      "sagemaker:variant:DesiredProvisionedConcurrency",
+    )
+    Types.ScalableDimension.SageMakerInferenceComponentDesiredCopyCount -> Dynamic.Text(
+      "sagemaker:inference-component:DesiredCopyCount",
+    )
+    Types.ScalableDimension.WorkSpacesWorkSpacesPoolDesiredUserSessions -> Dynamic.Text(
+      "workspaces:workspacespool:DesiredUserSessions",
+    )
+    Types.ScalableDimension.Unknown(raw)           -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_delete_scheduled_action_request(
+  value: Types.DeleteScheduledActionRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(
+          value.scheduled_action_name,
+          |item| ("ScheduledActionName", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_deregister_scalable_target_request(
+  value: Types.DeregisterScalableTargetRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_scalable_targets_request(
+  value: Types.DescribeScalableTargetsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(
+          value.resource_ids,
+          |item| ("ResourceIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_scaling_activities_request(
+  value: Types.DescribeScalingActivitiesRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.include_not_scaled_activities,
+          |item| ("IncludeNotScaledActivities", Dynamic.Bool(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_scaling_policies_request(
+  value: Types.DescribeScalingPoliciesRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.policy_names,
+          |item| ("PolicyNames", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_scheduled_actions_request(
+  value: Types.DescribeScheduledActionsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.scheduled_action_names,
+          |item| ("ScheduledActionNames", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.service_namespace,
+          |item| ("ServiceNamespace", encode_service_namespace(item)),
+        ),
+        Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+        Option.map(
+          value.scalable_dimension,
+          |item| ("ScalableDimension", encode_scalable_dimension(item)),
+        ),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_predictive_scaling_forecast_request(
+  value: Types.GetPredictiveScalingForecastRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.service_namespace,
+            |item| ("ServiceNamespace", encode_service_namespace(item)),
+          ),
+          Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+          Option.map(
+            value.scalable_dimension,
+            |item| ("ScalableDimension", encode_scalable_dimension(item)),
+          ),
+          Option.map(value.policy_name, |item| ("PolicyName", Dynamic.Text(item.value))),
+          Option.map(
+            value.start_time,
+            |item| (
+              "StartTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.end_time,
+            |item| (
+              "EndTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_list_tags_for_resource_request(value: Types.ListTagsForResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_put_scaling_policy_request(value: Types.PutScalingPolicyRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.policy_name, |item| ("PolicyName", Dynamic.Text(item.value))),
+          Option.map(
+            value.service_namespace,
+            |item| ("ServiceNamespace", encode_service_namespace(item)),
+          ),
+          Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+          Option.map(
+            value.scalable_dimension,
+            |item| ("ScalableDimension", encode_scalable_dimension(item)),
+          ),
+          Option.map(value.policy_type, |item| ("PolicyType", encode_policy_type(item))),
+          Option.map(
+            value.step_scaling_policy_configuration,
+            |item| (
+              "StepScalingPolicyConfiguration",
+              encode_step_scaling_policy_configuration(item),
+            ),
+          ),
+          Option.map(
+            value.target_tracking_scaling_policy_configuration,
+            |item| (
+              "TargetTrackingScalingPolicyConfiguration",
+              encode_target_tracking_scaling_policy_configuration(item),
+            ),
+          ),
+          Option.map(
+            value.predictive_scaling_policy_configuration,
+            |item| (
+              "PredictiveScalingPolicyConfiguration",
+              encode_predictive_scaling_policy_configuration(item),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_policy_type(value: Types.PolicyType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PolicyType.StepScaling           -> Dynamic.Text("StepScaling")
+    Types.PolicyType.TargetTrackingScaling -> Dynamic.Text("TargetTrackingScaling")
+    Types.PolicyType.PredictiveScaling     -> Dynamic.Text("PredictiveScaling")
+    Types.PolicyType.Unknown(raw)          -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_step_scaling_policy_configuration(
+  value: Types.StepScalingPolicyConfiguration,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.adjustment_type,
+            |item| ("AdjustmentType", encode_adjustment_type(item)),
+          ),
+          Option.map(
+            value.step_adjustments,
+            |item| (
+              "StepAdjustments",
+              Dynamic.Items(List.map(item, |x| encode_step_adjustment(x))),
+            ),
+          ),
+          Option.map(
+            value.min_adjustment_magnitude,
+            |item| ("MinAdjustmentMagnitude", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.cooldown,
+            |item| ("Cooldown", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.metric_aggregation_type,
+            |item| ("MetricAggregationType", encode_metric_aggregation_type(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_adjustment_type(value: Types.AdjustmentType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AdjustmentType.ChangeInCapacity        -> Dynamic.Text("ChangeInCapacity")
+    Types.AdjustmentType.PercentChangeInCapacity -> Dynamic.Text("PercentChangeInCapacity")
+    Types.AdjustmentType.ExactCapacity           -> Dynamic.Text("ExactCapacity")
+    Types.AdjustmentType.Unknown(raw)            -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_step_adjustment(value: Types.StepAdjustment) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.metric_interval_lower_bound,
+          |item| ("MetricIntervalLowerBound", Scalar.encode_float(item.value)),
+        ),
+        Option.map(
+          value.metric_interval_upper_bound,
+          |item| ("MetricIntervalUpperBound", Scalar.encode_float(item.value)),
+        ),
+        Some(
+          ("ScalingAdjustment", Dynamic.Number(Number.from_int(value.scaling_adjustment.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_metric_aggregation_type(value: Types.MetricAggregationType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.MetricAggregationType.Average      -> Dynamic.Text("Average")
+    Types.MetricAggregationType.Minimum      -> Dynamic.Text("Minimum")
+    Types.MetricAggregationType.Maximum      -> Dynamic.Text("Maximum")
+    Types.MetricAggregationType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_target_tracking_scaling_policy_configuration(
+  value: Types.TargetTrackingScalingPolicyConfiguration,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TargetValue", Scalar.encode_float(value.target_value.value))),
+          Option.map(
+            value.predefined_metric_specification,
+            |item| ("PredefinedMetricSpecification", encode_predefined_metric_specification(item)),
+          ),
+          Option.map(
+            value.customized_metric_specification,
+            |item| ("CustomizedMetricSpecification", encode_customized_metric_specification(item)),
+          ),
+          Option.map(
+            value.scale_out_cooldown,
+            |item| ("ScaleOutCooldown", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.scale_in_cooldown,
+            |item| ("ScaleInCooldown", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.disable_scale_in, |item| ("DisableScaleIn", Dynamic.Bool(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predefined_metric_specification(
+  value: Types.PredefinedMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PredefinedMetricType", encode_metric_type(value.predefined_metric_type))),
+        Option.map(value.resource_label, |item| ("ResourceLabel", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_metric_type(value: Types.MetricType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MetricType.DynamoDbReadCapacityUtilization -> Dynamic.Text(
+      "DynamoDBReadCapacityUtilization",
+    )
+    Types.MetricType.DynamoDbWriteCapacityUtilization -> Dynamic.Text(
+      "DynamoDBWriteCapacityUtilization",
+    )
+    Types.MetricType.AlbRequestCountPerTarget      -> Dynamic.Text("ALBRequestCountPerTarget")
+    Types.MetricType.RdsReaderAverageCpuUtilization -> Dynamic.Text(
+      "RDSReaderAverageCPUUtilization",
+    )
+    Types.MetricType.RdsReaderAverageDatabaseConnections -> Dynamic.Text(
+      "RDSReaderAverageDatabaseConnections",
+    )
+    Types.MetricType.Ec2spotFleetRequestAverageCpuUtilization -> Dynamic.Text(
+      "EC2SpotFleetRequestAverageCPUUtilization",
+    )
+    Types.MetricType.Ec2spotFleetRequestAverageNetworkIn -> Dynamic.Text(
+      "EC2SpotFleetRequestAverageNetworkIn",
+    )
+    Types.MetricType.Ec2spotFleetRequestAverageNetworkOut -> Dynamic.Text(
+      "EC2SpotFleetRequestAverageNetworkOut",
+    )
+    Types.MetricType.SageMakerVariantInvocationsPerInstance -> Dynamic.Text(
+      "SageMakerVariantInvocationsPerInstance",
+    )
+    Types.MetricType.EcsServiceAverageCpuUtilization -> Dynamic.Text(
+      "ECSServiceAverageCPUUtilization",
+    )
+    Types.MetricType.EcsServiceAverageMemoryUtilization -> Dynamic.Text(
+      "ECSServiceAverageMemoryUtilization",
+    )
+    Types.MetricType.AppStreamAverageCapacityUtilization -> Dynamic.Text(
+      "AppStreamAverageCapacityUtilization",
+    )
+    Types.MetricType.ComprehendInferenceUtilization -> Dynamic.Text(
+      "ComprehendInferenceUtilization",
+    )
+    Types.MetricType.LambdaProvisionedConcurrencyUtilization -> Dynamic.Text(
+      "LambdaProvisionedConcurrencyUtilization",
+    )
+    Types.MetricType.CassandraReadCapacityUtilization -> Dynamic.Text(
+      "CassandraReadCapacityUtilization",
+    )
+    Types.MetricType.CassandraWriteCapacityUtilization -> Dynamic.Text(
+      "CassandraWriteCapacityUtilization",
+    )
+    Types.MetricType.KafkaBrokerStorageUtilization -> Dynamic.Text("KafkaBrokerStorageUtilization")
+    Types.MetricType.ElastiCacheEngineCpuUtilization -> Dynamic.Text(
+      "ElastiCacheEngineCPUUtilization",
+    )
+    Types.MetricType.ElastiCacheDatabaseMemoryUsagePercentage -> Dynamic.Text(
+      "ElastiCacheDatabaseMemoryUsagePercentage",
+    )
+    Types.MetricType.ElastiCachePrimaryEngineCpuUtilization -> Dynamic.Text(
+      "ElastiCachePrimaryEngineCPUUtilization",
+    )
+    Types.MetricType.ElastiCacheReplicaEngineCpuUtilization -> Dynamic.Text(
+      "ElastiCacheReplicaEngineCPUUtilization",
+    )
+    Types.MetricType.ElastiCacheDatabaseMemoryUsageCountedForEvictPercentage -> Dynamic.Text(
+      "ElastiCacheDatabaseMemoryUsageCountedForEvictPercentage",
+    )
+    Types.MetricType.NeptuneReaderAverageCpuUtilization -> Dynamic.Text(
+      "NeptuneReaderAverageCPUUtilization",
+    )
+    Types.MetricType.SageMakerVariantProvisionedConcurrencyUtilization -> Dynamic.Text(
+      "SageMakerVariantProvisionedConcurrencyUtilization",
+    )
+    Types.MetricType.ElastiCacheDatabaseCapacityUsageCountedForEvictPercentage -> Dynamic.Text(
+      "ElastiCacheDatabaseCapacityUsageCountedForEvictPercentage",
+    )
+    Types.MetricType.SageMakerInferenceComponentInvocationsPerCopy -> Dynamic.Text(
+      "SageMakerInferenceComponentInvocationsPerCopy",
+    )
+    Types.MetricType.WorkSpacesAverageUserSessionsCapacityUtilization -> Dynamic.Text(
+      "WorkSpacesAverageUserSessionsCapacityUtilization",
+    )
+    Types.MetricType.SageMakerInferenceComponentConcurrentRequestsPerCopyHighResolution -> Dynamic.Text(
+      "SageMakerInferenceComponentConcurrentRequestsPerCopyHighResolution",
+    )
+    Types.MetricType.SageMakerVariantConcurrentRequestsPerModelHighResolution -> Dynamic.Text(
+      "SageMakerVariantConcurrentRequestsPerModelHighResolution",
+    )
+    Types.MetricType.EcsServiceAverageCpuUtilizationHighResolution -> Dynamic.Text(
+      "ECSServiceAverageCPUUtilizationHighResolution",
+    )
+    Types.MetricType.EcsServiceAverageMemoryUtilizationHighResolution -> Dynamic.Text(
+      "ECSServiceAverageMemoryUtilizationHighResolution",
+    )
+    Types.MetricType.Unknown(raw)                  -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_customized_metric_specification(
+  value: Types.CustomizedMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.metric_name, |item| ("MetricName", Dynamic.Text(item.value))),
+          Option.map(value.namespace, |item| ("Namespace", Dynamic.Text(item.value))),
+          Option.map(
+            value.dimensions,
+            |item| ("Dimensions", Dynamic.Items(List.map(item, |x| encode_metric_dimension(x)))),
+          ),
+          Option.map(value.statistic, |item| ("Statistic", encode_metric_statistic(item))),
+          Option.map(value.unit, |item| ("Unit", Dynamic.Text(item.value))),
+          Option.map(
+            value.metrics,
+            |item| (
+              "Metrics",
+              Dynamic.Items(List.map(item, |x| encode_target_tracking_metric_data_query(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_metric_dimension(value: Types.MetricDimension) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Name", Dynamic.Text(value.name.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_metric_statistic(value: Types.MetricStatistic) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MetricStatistic.Average      -> Dynamic.Text("Average")
+    Types.MetricStatistic.Minimum      -> Dynamic.Text("Minimum")
+    Types.MetricStatistic.Maximum      -> Dynamic.Text("Maximum")
+    Types.MetricStatistic.SampleCount  -> Dynamic.Text("SampleCount")
+    Types.MetricStatistic.Sum          -> Dynamic.Text("Sum")
+    Types.MetricStatistic.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_target_tracking_metric_data_query(
+  value: Types.TargetTrackingMetricDataQuery,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.expression, |item| ("Expression", Dynamic.Text(item.value))),
+          Some(("Id", Dynamic.Text(value.id.value))),
+          Option.map(value.label, |item| ("Label", Dynamic.Text(item.value))),
+          Option.map(
+            value.metric_stat,
+            |item| ("MetricStat", encode_target_tracking_metric_stat(item)),
+          ),
+          Option.map(value.return_data, |item| ("ReturnData", Dynamic.Bool(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_target_tracking_metric_stat(value: Types.TargetTrackingMetricStat) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Metric", encode_target_tracking_metric(value.metric))),
+          Some(("Stat", Dynamic.Text(value.stat.value))),
+          Option.map(value.unit, |item| ("Unit", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_target_tracking_metric(value: Types.TargetTrackingMetric) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.dimensions,
+            |item| (
+              "Dimensions",
+              Dynamic.Items(List.map(item, |x| encode_target_tracking_metric_dimension(x))),
+            ),
+          ),
+          Option.map(value.metric_name, |item| ("MetricName", Dynamic.Text(item.value))),
+          Option.map(value.namespace, |item| ("Namespace", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_target_tracking_metric_dimension(
+  value: Types.TargetTrackingMetricDimension,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Name", Dynamic.Text(value.name.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_predictive_scaling_policy_configuration(
+  value: Types.PredictiveScalingPolicyConfiguration,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "MetricSpecifications",
+              Dynamic.Items(
+                List.map(
+                  value.metric_specifications,
+                  |x| encode_predictive_scaling_metric_specification(x),
+                ),
+              ),
+            ),
+          ),
+          Option.map(value.mode, |item| ("Mode", encode_predictive_scaling_mode(item))),
+          Option.map(
+            value.scheduling_buffer_time,
+            |item| ("SchedulingBufferTime", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.max_capacity_breach_behavior,
+            |item| (
+              "MaxCapacityBreachBehavior",
+              encode_predictive_scaling_max_capacity_breach_behavior(item),
+            ),
+          ),
+          Option.map(
+            value.max_capacity_buffer,
+            |item| ("MaxCapacityBuffer", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_metric_specification(
+  value: Types.PredictiveScalingMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TargetValue", Scalar.encode_float(value.target_value.value))),
+          Option.map(
+            value.predefined_metric_pair_specification,
+            |item| (
+              "PredefinedMetricPairSpecification",
+              encode_predictive_scaling_predefined_metric_pair_specification(item),
+            ),
+          ),
+          Option.map(
+            value.predefined_scaling_metric_specification,
+            |item| (
+              "PredefinedScalingMetricSpecification",
+              encode_predictive_scaling_predefined_scaling_metric_specification(item),
+            ),
+          ),
+          Option.map(
+            value.predefined_load_metric_specification,
+            |item| (
+              "PredefinedLoadMetricSpecification",
+              encode_predictive_scaling_predefined_load_metric_specification(item),
+            ),
+          ),
+          Option.map(
+            value.customized_scaling_metric_specification,
+            |item| (
+              "CustomizedScalingMetricSpecification",
+              encode_predictive_scaling_customized_metric_specification(item),
+            ),
+          ),
+          Option.map(
+            value.customized_load_metric_specification,
+            |item| (
+              "CustomizedLoadMetricSpecification",
+              encode_predictive_scaling_customized_metric_specification(item),
+            ),
+          ),
+          Option.map(
+            value.customized_capacity_metric_specification,
+            |item| (
+              "CustomizedCapacityMetricSpecification",
+              encode_predictive_scaling_customized_metric_specification(item),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_predefined_metric_pair_specification(
+  value: Types.PredictiveScalingPredefinedMetricPairSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PredefinedMetricType", Dynamic.Text(value.predefined_metric_type.value))),
+        Option.map(value.resource_label, |item| ("ResourceLabel", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_predictive_scaling_predefined_scaling_metric_specification(
+  value: Types.PredictiveScalingPredefinedScalingMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PredefinedMetricType", Dynamic.Text(value.predefined_metric_type.value))),
+        Option.map(value.resource_label, |item| ("ResourceLabel", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_predictive_scaling_predefined_load_metric_specification(
+  value: Types.PredictiveScalingPredefinedLoadMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("PredefinedMetricType", Dynamic.Text(value.predefined_metric_type.value))),
+        Option.map(value.resource_label, |item| ("ResourceLabel", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_predictive_scaling_customized_metric_specification(
+  value: Types.PredictiveScalingCustomizedMetricSpecification,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "MetricDataQueries",
+              Dynamic.Items(
+                List.map(
+                  value.metric_data_queries,
+                  |x| encode_predictive_scaling_metric_data_query(x),
+                ),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_metric_data_query(
+  value: Types.PredictiveScalingMetricDataQuery,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Id", Dynamic.Text(value.id.value))),
+          Option.map(value.expression, |item| ("Expression", Dynamic.Text(item.value))),
+          Option.map(
+            value.metric_stat,
+            |item| ("MetricStat", encode_predictive_scaling_metric_stat(item)),
+          ),
+          Option.map(value.label, |item| ("Label", Dynamic.Text(item.value))),
+          Option.map(value.return_data, |item| ("ReturnData", Dynamic.Bool(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_metric_stat(
+  value: Types.PredictiveScalingMetricStat,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Metric", encode_predictive_scaling_metric(value.metric))),
+          Some(("Stat", Dynamic.Text(value.stat.value))),
+          Option.map(value.unit, |item| ("Unit", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_metric(value: Types.PredictiveScalingMetric) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.dimensions,
+            |item| (
+              "Dimensions",
+              Dynamic.Items(List.map(item, |x| encode_predictive_scaling_metric_dimension(x))),
+            ),
+          ),
+          Option.map(value.metric_name, |item| ("MetricName", Dynamic.Text(item.value))),
+          Option.map(value.namespace, |item| ("Namespace", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_predictive_scaling_metric_dimension(
+  value: Types.PredictiveScalingMetricDimension,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Name", Dynamic.Text(value.name.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_predictive_scaling_mode(value: Types.PredictiveScalingMode) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.PredictiveScalingMode.ForecastOnly     -> Dynamic.Text("ForecastOnly")
+    Types.PredictiveScalingMode.ForecastAndScale -> Dynamic.Text("ForecastAndScale")
+    Types.PredictiveScalingMode.Unknown(raw)     -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_predictive_scaling_max_capacity_breach_behavior(
+  value: Types.PredictiveScalingMaxCapacityBreachBehavior,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PredictiveScalingMaxCapacityBreachBehavior.HonorMaxCapacity -> Dynamic.Text(
+      "HonorMaxCapacity",
+    )
+    Types.PredictiveScalingMaxCapacityBreachBehavior.IncreaseMaxCapacity -> Dynamic.Text(
+      "IncreaseMaxCapacity",
+    )
+    Types.PredictiveScalingMaxCapacityBreachBehavior.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_put_scheduled_action_request(value: Types.PutScheduledActionRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.service_namespace,
+            |item| ("ServiceNamespace", encode_service_namespace(item)),
+          ),
+          Option.map(value.schedule, |item| ("Schedule", Dynamic.Text(item.value))),
+          Option.map(value.timezone, |item| ("Timezone", Dynamic.Text(item.value))),
+          Option.map(
+            value.scheduled_action_name,
+            |item| ("ScheduledActionName", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+          Option.map(
+            value.scalable_dimension,
+            |item| ("ScalableDimension", encode_scalable_dimension(item)),
+          ),
+          Option.map(
+            value.start_time,
+            |item| (
+              "StartTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.end_time,
+            |item| (
+              "EndTime",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(
+            value.scalable_target_action,
+            |item| ("ScalableTargetAction", encode_scalable_target_action(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_scalable_target_action(value: Types.ScalableTargetAction) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.min_capacity,
+          |item| ("MinCapacity", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.max_capacity,
+          |item| ("MaxCapacity", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_register_scalable_target_request(
+  value: Types.RegisterScalableTargetRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.service_namespace,
+            |item| ("ServiceNamespace", encode_service_namespace(item)),
+          ),
+          Option.map(value.resource_id, |item| ("ResourceId", Dynamic.Text(item.value))),
+          Option.map(
+            value.scalable_dimension,
+            |item| ("ScalableDimension", encode_scalable_dimension(item)),
+          ),
+          Option.map(
+            value.min_capacity,
+            |item| ("MinCapacity", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.max_capacity,
+            |item| ("MaxCapacity", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.role_arn, |item| ("RoleARN", Dynamic.Text(item.value))),
+          Option.map(
+            value.suspended_state,
+            |item| ("SuspendedState", encode_suspended_state(item)),
+          ),
+          Option.map(
+            value.tags,
+            |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_suspended_state(value: Types.SuspendedState) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.dynamic_scaling_in_suspended,
+          |item| ("DynamicScalingInSuspended", Dynamic.Bool(item.value)),
+        ),
+        Option.map(
+          value.dynamic_scaling_out_suspended,
+          |item| ("DynamicScalingOutSuspended", Dynamic.Bool(item.value)),
+        ),
+        Option.map(
+          value.scheduled_scaling_suspended,
+          |item| ("ScheduledScalingSuspended", Dynamic.Bool(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag_resource_request(value: Types.TagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value))),
+        Option.map(
+          value.tags,
+          |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_untag_resource_request(value: Types.UntagResourceRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.resource_arn, |item| ("ResourceARN", Dynamic.Text(item.value))),
+        Option.map(
+          value.tag_keys,
+          |item| ("TagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_concurrent_update_exception(value: Dynamic.Dynamic) -> Types.ConcurrentUpdateException
+  fails InvalidWire {
+  {
+    Types.ConcurrentUpdateException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_exception(value: Dynamic.Dynamic) -> Types.InternalServiceException
+  fails InvalidWire {
+  {
+    Types.InternalServiceException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_object_not_found_exception(value: Dynamic.Dynamic) -> Types.ObjectNotFoundException
+  fails InvalidWire {
+  {
+    Types.ObjectNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_scalable_targets_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeScalableTargetsResponse fails InvalidWire {
+  {
+    Types.DescribeScalableTargetsResponse(
+      scalable_targets: Option.map(
+        without_null(wire_key(value, "ScalableTargets")),
+        |item| List.map(wire_items(item), |x| decode_scalable_target(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scalable_target(value: Dynamic.Dynamic) -> Types.ScalableTarget fails InvalidWire {
+  {
+    Types.ScalableTarget(
+      service_namespace: decode_service_namespace(
+        Option.or_fail(without_null(wire_key(value, "ServiceNamespace")), InvalidWire),
+      ),
+      resource_id: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+        ),
+      ),
+      scalable_dimension: decode_scalable_dimension(
+        Option.or_fail(without_null(wire_key(value, "ScalableDimension")), InvalidWire),
+      ),
+      min_capacity: Types.ResourceCapacity(
+        value: Dynamic.int(
+          Option.or_fail(without_null(wire_key(value, "MinCapacity")), InvalidWire),
+        ),
+      ),
+      max_capacity: Types.ResourceCapacity(
+        value: Dynamic.int(
+          Option.or_fail(without_null(wire_key(value, "MaxCapacity")), InvalidWire),
+        ),
+      ),
+      predicted_capacity: Option.map(
+        without_null(wire_key(value, "PredictedCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+      role_arn: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "RoleARN")), InvalidWire),
+        ),
+      ),
+      creation_time: Types.TimestampType(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "CreationTime")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      suspended_state: Option.map(
+        without_null(wire_key(value, "SuspendedState")),
+        |item| decode_suspended_state(item),
+      ),
+      scalable_target_arn: Option.map(
+        without_null(wire_key(value, "ScalableTargetARN")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_namespace(value: Dynamic.Dynamic) -> Types.ServiceNamespace fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ecs"              -> Types.ServiceNamespace.Ecs
+      "elasticmapreduce" -> Types.ServiceNamespace.Emr
+      "ec2"              -> Types.ServiceNamespace.Ec2
+      "appstream"        -> Types.ServiceNamespace.Appstream
+      "dynamodb"         -> Types.ServiceNamespace.Dynamodb
+      "rds"              -> Types.ServiceNamespace.Rds
+      "sagemaker"        -> Types.ServiceNamespace.Sagemaker
+      "custom-resource"  -> Types.ServiceNamespace.CustomResource
+      "comprehend"       -> Types.ServiceNamespace.Comprehend
+      "lambda"           -> Types.ServiceNamespace.Lambda
+      "cassandra"        -> Types.ServiceNamespace.Cassandra
+      "kafka"            -> Types.ServiceNamespace.Kafka
+      "elasticache"      -> Types.ServiceNamespace.Elasticache
+      "neptune"          -> Types.ServiceNamespace.Neptune
+      "workspaces"       -> Types.ServiceNamespace.Workspaces
+      raw                -> Types.ServiceNamespace.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scalable_dimension(value: Dynamic.Dynamic) -> Types.ScalableDimension fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ecs:service:DesiredCount"          -> Types.ScalableDimension.EcsServiceDesiredCount
+      "ec2:spot-fleet-request:TargetCapacity" -> Types.ScalableDimension.Ec2spotFleetRequestTargetCapacity
+      "elasticmapreduce:instancegroup:InstanceCount" -> Types.ScalableDimension.EmrInstanceGroupInstanceCount
+      "appstream:fleet:DesiredCapacity"   -> Types.ScalableDimension.AppstreamFleetDesiredCapacity
+      "dynamodb:table:ReadCapacityUnits"  -> Types.ScalableDimension.DynamoDbTableReadCapacityUnits
+      "dynamodb:table:WriteCapacityUnits" -> Types.ScalableDimension.DynamoDbTableWriteCapacityUnits
+      "dynamodb:index:ReadCapacityUnits"  -> Types.ScalableDimension.DynamoDbIndexReadCapacityUnits
+      "dynamodb:index:WriteCapacityUnits" -> Types.ScalableDimension.DynamoDbIndexWriteCapacityUnits
+      "rds:cluster:ReadReplicaCount"      -> Types.ScalableDimension.RdsClusterReadReplicaCount
+      "sagemaker:variant:DesiredInstanceCount" -> Types.ScalableDimension.SageMakerVariantDesiredInstanceCount
+      "custom-resource:ResourceType:Property" -> Types.ScalableDimension.CustomResourceScalableDimension
+      "comprehend:document-classifier-endpoint:DesiredInferenceUnits" -> Types.ScalableDimension.ComprehendDocClassifierEndpointInferenceUnits
+      "comprehend:entity-recognizer-endpoint:DesiredInferenceUnits" -> Types.ScalableDimension.ComprehendEntityRecognizerEndpointInferenceUnits
+      "lambda:function:ProvisionedConcurrency" -> Types.ScalableDimension.LambdaFunctionProvisionedConcurrency
+      "cassandra:table:ReadCapacityUnits" -> Types.ScalableDimension.CassandraTableReadCapacityUnits
+      "cassandra:table:WriteCapacityUnits" -> Types.ScalableDimension.CassandraTableWriteCapacityUnits
+      "kafka:broker-storage:VolumeSize"   -> Types.ScalableDimension.KafkaBrokerStorageVolumeSize
+      "elasticache:cache-cluster:Nodes"   -> Types.ScalableDimension.ElastiCacheCacheClusterNodes
+      "elasticache:replication-group:NodeGroups" -> Types.ScalableDimension.ElastiCacheReplicationGroupNodeGroups
+      "elasticache:replication-group:Replicas" -> Types.ScalableDimension.ElastiCacheReplicationGroupReplicas
+      "neptune:cluster:ReadReplicaCount"  -> Types.ScalableDimension.NeptuneClusterReadReplicaCount
+      "sagemaker:variant:DesiredProvisionedConcurrency" -> Types.ScalableDimension.SageMakerVariantDesiredProvisionedConcurrency
+      "sagemaker:inference-component:DesiredCopyCount" -> Types.ScalableDimension.SageMakerInferenceComponentDesiredCopyCount
+      "workspaces:workspacespool:DesiredUserSessions" -> Types.ScalableDimension.WorkSpacesWorkSpacesPoolDesiredUserSessions
+      raw                                 -> Types.ScalableDimension.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_suspended_state(value: Dynamic.Dynamic) -> Types.SuspendedState fails InvalidWire {
+  {
+    Types.SuspendedState(
+      dynamic_scaling_in_suspended: Option.map(
+        without_null(wire_key(value, "DynamicScalingInSuspended")),
+        |item| Types.ScalingSuspended(value: Dynamic.bool(item)),
+      ),
+      dynamic_scaling_out_suspended: Option.map(
+        without_null(wire_key(value, "DynamicScalingOutSuspended")),
+        |item| Types.ScalingSuspended(value: Dynamic.bool(item)),
+      ),
+      scheduled_scaling_suspended: Option.map(
+        without_null(wire_key(value, "ScheduledScalingSuspended")),
+        |item| Types.ScalingSuspended(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_next_token_exception(value: Dynamic.Dynamic) -> Types.InvalidNextTokenException
+  fails InvalidWire {
+  {
+    Types.InvalidNextTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_scaling_activities_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeScalingActivitiesResponse fails InvalidWire {
+  {
+    Types.DescribeScalingActivitiesResponse(
+      scaling_activities: Option.map(
+        without_null(wire_key(value, "ScalingActivities")),
+        |item| List.map(wire_items(item), |x| decode_scaling_activity(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scaling_activity(value: Dynamic.Dynamic) -> Types.ScalingActivity fails InvalidWire {
+  {
+    Types.ScalingActivity(
+      activity_id: Types.ResourceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ActivityId")), InvalidWire),
+        ),
+      ),
+      service_namespace: decode_service_namespace(
+        Option.or_fail(without_null(wire_key(value, "ServiceNamespace")), InvalidWire),
+      ),
+      resource_id: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+        ),
+      ),
+      scalable_dimension: decode_scalable_dimension(
+        Option.or_fail(without_null(wire_key(value, "ScalableDimension")), InvalidWire),
+      ),
+      description: Types.XmlString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Description")), InvalidWire),
+        ),
+      ),
+      cause: Types.XmlString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Cause")), InvalidWire)),
+      ),
+      start_time: Types.TimestampType(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "StartTime")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      end_time: Option.map(
+        without_null(wire_key(value, "EndTime")),
+        |item| Types.TimestampType(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      status_code: decode_scaling_activity_status_code(
+        Option.or_fail(without_null(wire_key(value, "StatusCode")), InvalidWire),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+      details: Option.map(
+        without_null(wire_key(value, "Details")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+      not_scaled_reasons: Option.map(
+        without_null(wire_key(value, "NotScaledReasons")),
+        |item| List.map(wire_items(item), |x| decode_not_scaled_reason(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scaling_activity_status_code(value: Dynamic.Dynamic) -> Types.ScalingActivityStatusCode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Pending"     -> Types.ScalingActivityStatusCode.Pending
+      "InProgress"  -> Types.ScalingActivityStatusCode.InProgress
+      "Successful"  -> Types.ScalingActivityStatusCode.Successful
+      "Overridden"  -> Types.ScalingActivityStatusCode.Overridden
+      "Unfulfilled" -> Types.ScalingActivityStatusCode.Unfulfilled
+      "Failed"      -> Types.ScalingActivityStatusCode.Failed
+      raw           -> Types.ScalingActivityStatusCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_not_scaled_reason(value: Dynamic.Dynamic) -> Types.NotScaledReason fails InvalidWire {
+  {
+    Types.NotScaledReason(
+      code: Types.XmlString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Code")), InvalidWire)),
+      ),
+      max_capacity: Option.map(
+        without_null(wire_key(value, "MaxCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+      min_capacity: Option.map(
+        without_null(wire_key(value, "MinCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+      current_capacity: Option.map(
+        without_null(wire_key(value, "CurrentCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_scaling_policies_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeScalingPoliciesResponse fails InvalidWire {
+  {
+    Types.DescribeScalingPoliciesResponse(
+      scaling_policies: Option.map(
+        without_null(wire_key(value, "ScalingPolicies")),
+        |item| List.map(wire_items(item), |x| decode_scaling_policy(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scaling_policy(value: Dynamic.Dynamic) -> Types.ScalingPolicy fails InvalidWire {
+  {
+    Types.ScalingPolicy(
+      policy_arn: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PolicyARN")), InvalidWire),
+        ),
+      ),
+      policy_name: Types.PolicyName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PolicyName")), InvalidWire),
+        ),
+      ),
+      service_namespace: decode_service_namespace(
+        Option.or_fail(without_null(wire_key(value, "ServiceNamespace")), InvalidWire),
+      ),
+      resource_id: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+        ),
+      ),
+      scalable_dimension: decode_scalable_dimension(
+        Option.or_fail(without_null(wire_key(value, "ScalableDimension")), InvalidWire),
+      ),
+      policy_type: decode_policy_type(
+        Option.or_fail(without_null(wire_key(value, "PolicyType")), InvalidWire),
+      ),
+      step_scaling_policy_configuration: Option.map(
+        without_null(wire_key(value, "StepScalingPolicyConfiguration")),
+        |item| decode_step_scaling_policy_configuration(item),
+      ),
+      target_tracking_scaling_policy_configuration: Option.map(
+        without_null(wire_key(value, "TargetTrackingScalingPolicyConfiguration")),
+        |item| decode_target_tracking_scaling_policy_configuration(item),
+      ),
+      predictive_scaling_policy_configuration: Option.map(
+        without_null(wire_key(value, "PredictiveScalingPolicyConfiguration")),
+        |item| decode_predictive_scaling_policy_configuration(item),
+      ),
+      alarms: Option.map(
+        without_null(wire_key(value, "Alarms")),
+        |item| List.map(wire_items(item), |x| decode_alarm(x)),
+      ),
+      creation_time: Types.TimestampType(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "CreationTime")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_policy_type(value: Dynamic.Dynamic) -> Types.PolicyType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "StepScaling"           -> Types.PolicyType.StepScaling
+      "TargetTrackingScaling" -> Types.PolicyType.TargetTrackingScaling
+      "PredictiveScaling"     -> Types.PolicyType.PredictiveScaling
+      raw                     -> Types.PolicyType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_step_scaling_policy_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.StepScalingPolicyConfiguration fails InvalidWire {
+  {
+    Types.StepScalingPolicyConfiguration(
+      adjustment_type: Option.map(
+        without_null(wire_key(value, "AdjustmentType")),
+        |item| decode_adjustment_type(item),
+      ),
+      step_adjustments: Option.map(
+        without_null(wire_key(value, "StepAdjustments")),
+        |item| List.map(wire_items(item), |x| decode_step_adjustment(x)),
+      ),
+      min_adjustment_magnitude: Option.map(
+        without_null(wire_key(value, "MinAdjustmentMagnitude")),
+        |item| Types.MinAdjustmentMagnitude(value: Dynamic.int(item)),
+      ),
+      cooldown: Option.map(
+        without_null(wire_key(value, "Cooldown")),
+        |item| Types.Cooldown(value: Dynamic.int(item)),
+      ),
+      metric_aggregation_type: Option.map(
+        without_null(wire_key(value, "MetricAggregationType")),
+        |item| decode_metric_aggregation_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_adjustment_type(value: Dynamic.Dynamic) -> Types.AdjustmentType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ChangeInCapacity"        -> Types.AdjustmentType.ChangeInCapacity
+      "PercentChangeInCapacity" -> Types.AdjustmentType.PercentChangeInCapacity
+      "ExactCapacity"           -> Types.AdjustmentType.ExactCapacity
+      raw                       -> Types.AdjustmentType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_step_adjustment(value: Dynamic.Dynamic) -> Types.StepAdjustment fails InvalidWire {
+  {
+    Types.StepAdjustment(
+      metric_interval_lower_bound: Option.map(
+        without_null(wire_key(value, "MetricIntervalLowerBound")),
+        |item| Types.MetricScale(value: Scalar.decode_float(item)),
+      ),
+      metric_interval_upper_bound: Option.map(
+        without_null(wire_key(value, "MetricIntervalUpperBound")),
+        |item| Types.MetricScale(value: Scalar.decode_float(item)),
+      ),
+      scaling_adjustment: Types.ScalingAdjustment(
+        value: Dynamic.int(
+          Option.or_fail(without_null(wire_key(value, "ScalingAdjustment")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metric_aggregation_type(value: Dynamic.Dynamic) -> Types.MetricAggregationType
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Average" -> Types.MetricAggregationType.Average
+      "Minimum" -> Types.MetricAggregationType.Minimum
+      "Maximum" -> Types.MetricAggregationType.Maximum
+      raw       -> Types.MetricAggregationType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_tracking_scaling_policy_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.TargetTrackingScalingPolicyConfiguration fails InvalidWire {
+  {
+    Types.TargetTrackingScalingPolicyConfiguration(
+      target_value: Types.MetricScale(
+        value: Scalar.decode_float(
+          Option.or_fail(without_null(wire_key(value, "TargetValue")), InvalidWire),
+        ),
+      ),
+      predefined_metric_specification: Option.map(
+        without_null(wire_key(value, "PredefinedMetricSpecification")),
+        |item| decode_predefined_metric_specification(item),
+      ),
+      customized_metric_specification: Option.map(
+        without_null(wire_key(value, "CustomizedMetricSpecification")),
+        |item| decode_customized_metric_specification(item),
+      ),
+      scale_out_cooldown: Option.map(
+        without_null(wire_key(value, "ScaleOutCooldown")),
+        |item| Types.Cooldown(value: Dynamic.int(item)),
+      ),
+      scale_in_cooldown: Option.map(
+        without_null(wire_key(value, "ScaleInCooldown")),
+        |item| Types.Cooldown(value: Dynamic.int(item)),
+      ),
+      disable_scale_in: Option.map(
+        without_null(wire_key(value, "DisableScaleIn")),
+        |item| Types.DisableScaleIn(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predefined_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredefinedMetricSpecification fails InvalidWire {
+  {
+    Types.PredefinedMetricSpecification(
+      predefined_metric_type: decode_metric_type(
+        Option.or_fail(without_null(wire_key(value, "PredefinedMetricType")), InvalidWire),
+      ),
+      resource_label: Option.map(
+        without_null(wire_key(value, "ResourceLabel")),
+        |item| Types.ResourceLabel(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metric_type(value: Dynamic.Dynamic) -> Types.MetricType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DynamoDBReadCapacityUtilization"     -> Types.MetricType.DynamoDbReadCapacityUtilization
+      "DynamoDBWriteCapacityUtilization"    -> Types.MetricType.DynamoDbWriteCapacityUtilization
+      "ALBRequestCountPerTarget"            -> Types.MetricType.AlbRequestCountPerTarget
+      "RDSReaderAverageCPUUtilization"      -> Types.MetricType.RdsReaderAverageCpuUtilization
+      "RDSReaderAverageDatabaseConnections" -> Types.MetricType.RdsReaderAverageDatabaseConnections
+      "EC2SpotFleetRequestAverageCPUUtilization" -> Types.MetricType.Ec2spotFleetRequestAverageCpuUtilization
+      "EC2SpotFleetRequestAverageNetworkIn" -> Types.MetricType.Ec2spotFleetRequestAverageNetworkIn
+      "EC2SpotFleetRequestAverageNetworkOut" -> Types.MetricType.Ec2spotFleetRequestAverageNetworkOut
+      "SageMakerVariantInvocationsPerInstance" -> Types.MetricType.SageMakerVariantInvocationsPerInstance
+      "ECSServiceAverageCPUUtilization"     -> Types.MetricType.EcsServiceAverageCpuUtilization
+      "ECSServiceAverageMemoryUtilization"  -> Types.MetricType.EcsServiceAverageMemoryUtilization
+      "AppStreamAverageCapacityUtilization" -> Types.MetricType.AppStreamAverageCapacityUtilization
+      "ComprehendInferenceUtilization"      -> Types.MetricType.ComprehendInferenceUtilization
+      "LambdaProvisionedConcurrencyUtilization" -> Types.MetricType.LambdaProvisionedConcurrencyUtilization
+      "CassandraReadCapacityUtilization"    -> Types.MetricType.CassandraReadCapacityUtilization
+      "CassandraWriteCapacityUtilization"   -> Types.MetricType.CassandraWriteCapacityUtilization
+      "KafkaBrokerStorageUtilization"       -> Types.MetricType.KafkaBrokerStorageUtilization
+      "ElastiCacheEngineCPUUtilization"     -> Types.MetricType.ElastiCacheEngineCpuUtilization
+      "ElastiCacheDatabaseMemoryUsagePercentage" -> Types.MetricType.ElastiCacheDatabaseMemoryUsagePercentage
+      "ElastiCachePrimaryEngineCPUUtilization" -> Types.MetricType.ElastiCachePrimaryEngineCpuUtilization
+      "ElastiCacheReplicaEngineCPUUtilization" -> Types.MetricType.ElastiCacheReplicaEngineCpuUtilization
+      "ElastiCacheDatabaseMemoryUsageCountedForEvictPercentage" -> Types.MetricType.ElastiCacheDatabaseMemoryUsageCountedForEvictPercentage
+      "NeptuneReaderAverageCPUUtilization"  -> Types.MetricType.NeptuneReaderAverageCpuUtilization
+      "SageMakerVariantProvisionedConcurrencyUtilization" -> Types.MetricType.SageMakerVariantProvisionedConcurrencyUtilization
+      "ElastiCacheDatabaseCapacityUsageCountedForEvictPercentage" -> Types.MetricType.ElastiCacheDatabaseCapacityUsageCountedForEvictPercentage
+      "SageMakerInferenceComponentInvocationsPerCopy" -> Types.MetricType.SageMakerInferenceComponentInvocationsPerCopy
+      "WorkSpacesAverageUserSessionsCapacityUtilization" -> Types.MetricType.WorkSpacesAverageUserSessionsCapacityUtilization
+      "SageMakerInferenceComponentConcurrentRequestsPerCopyHighResolution" -> Types.MetricType.SageMakerInferenceComponentConcurrentRequestsPerCopyHighResolution
+      "SageMakerVariantConcurrentRequestsPerModelHighResolution" -> Types.MetricType.SageMakerVariantConcurrentRequestsPerModelHighResolution
+      "ECSServiceAverageCPUUtilizationHighResolution" -> Types.MetricType.EcsServiceAverageCpuUtilizationHighResolution
+      "ECSServiceAverageMemoryUtilizationHighResolution" -> Types.MetricType.EcsServiceAverageMemoryUtilizationHighResolution
+      raw                                   -> Types.MetricType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_customized_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.CustomizedMetricSpecification fails InvalidWire {
+  {
+    Types.CustomizedMetricSpecification(
+      metric_name: Option.map(
+        without_null(wire_key(value, "MetricName")),
+        |item| Types.MetricName(value: Dynamic.string(item)),
+      ),
+      namespace: Option.map(
+        without_null(wire_key(value, "Namespace")),
+        |item| Types.MetricNamespace(value: Dynamic.string(item)),
+      ),
+      dimensions: Option.map(
+        without_null(wire_key(value, "Dimensions")),
+        |item| List.map(wire_items(item), |x| decode_metric_dimension(x)),
+      ),
+      statistic: Option.map(
+        without_null(wire_key(value, "Statistic")),
+        |item| decode_metric_statistic(item),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "Unit")),
+        |item| Types.MetricUnit(value: Dynamic.string(item)),
+      ),
+      metrics: Option.map(
+        without_null(wire_key(value, "Metrics")),
+        |item| List.map(wire_items(item), |x| decode_target_tracking_metric_data_query(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metric_dimension(value: Dynamic.Dynamic) -> Types.MetricDimension fails InvalidWire {
+  {
+    Types.MetricDimension(
+      name: Types.MetricDimensionName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      value: Types.MetricDimensionValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metric_statistic(value: Dynamic.Dynamic) -> Types.MetricStatistic fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Average"     -> Types.MetricStatistic.Average
+      "Minimum"     -> Types.MetricStatistic.Minimum
+      "Maximum"     -> Types.MetricStatistic.Maximum
+      "SampleCount" -> Types.MetricStatistic.SampleCount
+      "Sum"         -> Types.MetricStatistic.Sum
+      raw           -> Types.MetricStatistic.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_tracking_metric_data_query(
+  value: Dynamic.Dynamic,
+) -> Types.TargetTrackingMetricDataQuery fails InvalidWire {
+  {
+    Types.TargetTrackingMetricDataQuery(
+      expression: Option.map(
+        without_null(wire_key(value, "Expression")),
+        |item| Types.Expression(value: Dynamic.string(item)),
+      ),
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+      metric_stat: Option.map(
+        without_null(wire_key(value, "MetricStat")),
+        |item| decode_target_tracking_metric_stat(item),
+      ),
+      return_data: Option.map(
+        without_null(wire_key(value, "ReturnData")),
+        |item| Types.ReturnData(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_tracking_metric_stat(value: Dynamic.Dynamic) -> Types.TargetTrackingMetricStat
+  fails InvalidWire {
+  {
+    Types.TargetTrackingMetricStat(
+      metric: decode_target_tracking_metric(
+        Option.or_fail(without_null(wire_key(value, "Metric")), InvalidWire),
+      ),
+      stat: Types.XmlString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Stat")), InvalidWire)),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "Unit")),
+        |item| Types.TargetTrackingMetricUnit(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_tracking_metric(value: Dynamic.Dynamic) -> Types.TargetTrackingMetric
+  fails InvalidWire {
+  {
+    Types.TargetTrackingMetric(
+      dimensions: Option.map(
+        without_null(wire_key(value, "Dimensions")),
+        |item| List.map(wire_items(item), |x| decode_target_tracking_metric_dimension(x)),
+      ),
+      metric_name: Option.map(
+        without_null(wire_key(value, "MetricName")),
+        |item| Types.TargetTrackingMetricName(value: Dynamic.string(item)),
+      ),
+      namespace: Option.map(
+        without_null(wire_key(value, "Namespace")),
+        |item| Types.TargetTrackingMetricNamespace(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_target_tracking_metric_dimension(
+  value: Dynamic.Dynamic,
+) -> Types.TargetTrackingMetricDimension fails InvalidWire {
+  {
+    Types.TargetTrackingMetricDimension(
+      name: Types.TargetTrackingMetricDimensionName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      value: Types.TargetTrackingMetricDimensionValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_policy_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingPolicyConfiguration fails InvalidWire {
+  {
+    Types.PredictiveScalingPolicyConfiguration(
+      metric_specifications: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "MetricSpecifications")), InvalidWire),
+        ),
+        |x| decode_predictive_scaling_metric_specification(x),
+      ),
+      mode: Option.map(
+        without_null(wire_key(value, "Mode")),
+        |item| decode_predictive_scaling_mode(item),
+      ),
+      scheduling_buffer_time: Option.map(
+        without_null(wire_key(value, "SchedulingBufferTime")),
+        |item| Types.PredictiveScalingSchedulingBufferTime(value: Dynamic.int(item)),
+      ),
+      max_capacity_breach_behavior: Option.map(
+        without_null(wire_key(value, "MaxCapacityBreachBehavior")),
+        |item| decode_predictive_scaling_max_capacity_breach_behavior(item),
+      ),
+      max_capacity_buffer: Option.map(
+        without_null(wire_key(value, "MaxCapacityBuffer")),
+        |item| Types.PredictiveScalingMaxCapacityBuffer(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingMetricSpecification fails InvalidWire {
+  {
+    Types.PredictiveScalingMetricSpecification(
+      target_value: Types.MetricScale(
+        value: Scalar.decode_float(
+          Option.or_fail(without_null(wire_key(value, "TargetValue")), InvalidWire),
+        ),
+      ),
+      predefined_metric_pair_specification: Option.map(
+        without_null(wire_key(value, "PredefinedMetricPairSpecification")),
+        |item| decode_predictive_scaling_predefined_metric_pair_specification(item),
+      ),
+      predefined_scaling_metric_specification: Option.map(
+        without_null(wire_key(value, "PredefinedScalingMetricSpecification")),
+        |item| decode_predictive_scaling_predefined_scaling_metric_specification(item),
+      ),
+      predefined_load_metric_specification: Option.map(
+        without_null(wire_key(value, "PredefinedLoadMetricSpecification")),
+        |item| decode_predictive_scaling_predefined_load_metric_specification(item),
+      ),
+      customized_scaling_metric_specification: Option.map(
+        without_null(wire_key(value, "CustomizedScalingMetricSpecification")),
+        |item| decode_predictive_scaling_customized_metric_specification(item),
+      ),
+      customized_load_metric_specification: Option.map(
+        without_null(wire_key(value, "CustomizedLoadMetricSpecification")),
+        |item| decode_predictive_scaling_customized_metric_specification(item),
+      ),
+      customized_capacity_metric_specification: Option.map(
+        without_null(wire_key(value, "CustomizedCapacityMetricSpecification")),
+        |item| decode_predictive_scaling_customized_metric_specification(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_predefined_metric_pair_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingPredefinedMetricPairSpecification fails InvalidWire {
+  {
+    Types.PredictiveScalingPredefinedMetricPairSpecification(
+      predefined_metric_type: Types.PredictiveScalingMetricType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PredefinedMetricType")), InvalidWire),
+        ),
+      ),
+      resource_label: Option.map(
+        without_null(wire_key(value, "ResourceLabel")),
+        |item| Types.ResourceLabel(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_predefined_scaling_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingPredefinedScalingMetricSpecification fails InvalidWire {
+  {
+    Types.PredictiveScalingPredefinedScalingMetricSpecification(
+      predefined_metric_type: Types.PredictiveScalingMetricType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PredefinedMetricType")), InvalidWire),
+        ),
+      ),
+      resource_label: Option.map(
+        without_null(wire_key(value, "ResourceLabel")),
+        |item| Types.ResourceLabel(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_predefined_load_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingPredefinedLoadMetricSpecification fails InvalidWire {
+  {
+    Types.PredictiveScalingPredefinedLoadMetricSpecification(
+      predefined_metric_type: Types.PredictiveScalingMetricType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PredefinedMetricType")), InvalidWire),
+        ),
+      ),
+      resource_label: Option.map(
+        without_null(wire_key(value, "ResourceLabel")),
+        |item| Types.ResourceLabel(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_customized_metric_specification(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingCustomizedMetricSpecification fails InvalidWire {
+  {
+    Types.PredictiveScalingCustomizedMetricSpecification(
+      metric_data_queries: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "MetricDataQueries")), InvalidWire)),
+        |x| decode_predictive_scaling_metric_data_query(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_metric_data_query(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingMetricDataQuery fails InvalidWire {
+  {
+    Types.PredictiveScalingMetricDataQuery(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      expression: Option.map(
+        without_null(wire_key(value, "Expression")),
+        |item| Types.Expression(value: Dynamic.string(item)),
+      ),
+      metric_stat: Option.map(
+        without_null(wire_key(value, "MetricStat")),
+        |item| decode_predictive_scaling_metric_stat(item),
+      ),
+      label: Option.map(
+        without_null(wire_key(value, "Label")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+      return_data: Option.map(
+        without_null(wire_key(value, "ReturnData")),
+        |item| Types.ReturnData(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_metric_stat(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingMetricStat fails InvalidWire {
+  {
+    Types.PredictiveScalingMetricStat(
+      metric: decode_predictive_scaling_metric(
+        Option.or_fail(without_null(wire_key(value, "Metric")), InvalidWire),
+      ),
+      stat: Types.XmlString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Stat")), InvalidWire)),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "Unit")),
+        |item| Types.PredictiveScalingMetricUnit(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_metric(value: Dynamic.Dynamic) -> Types.PredictiveScalingMetric
+  fails InvalidWire {
+  {
+    Types.PredictiveScalingMetric(
+      dimensions: Option.map(
+        without_null(wire_key(value, "Dimensions")),
+        |item| List.map(wire_items(item), |x| decode_predictive_scaling_metric_dimension(x)),
+      ),
+      metric_name: Option.map(
+        without_null(wire_key(value, "MetricName")),
+        |item| Types.PredictiveScalingMetricName(value: Dynamic.string(item)),
+      ),
+      namespace: Option.map(
+        without_null(wire_key(value, "Namespace")),
+        |item| Types.PredictiveScalingMetricNamespace(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_metric_dimension(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingMetricDimension fails InvalidWire {
+  {
+    Types.PredictiveScalingMetricDimension(
+      name: Types.PredictiveScalingMetricDimensionName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      value: Types.PredictiveScalingMetricDimensionValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_mode(value: Dynamic.Dynamic) -> Types.PredictiveScalingMode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ForecastOnly"     -> Types.PredictiveScalingMode.ForecastOnly
+      "ForecastAndScale" -> Types.PredictiveScalingMode.ForecastAndScale
+      raw                -> Types.PredictiveScalingMode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_predictive_scaling_max_capacity_breach_behavior(
+  value: Dynamic.Dynamic,
+) -> Types.PredictiveScalingMaxCapacityBreachBehavior fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HonorMaxCapacity"    -> Types.PredictiveScalingMaxCapacityBreachBehavior.HonorMaxCapacity
+      "IncreaseMaxCapacity" -> Types.PredictiveScalingMaxCapacityBreachBehavior.IncreaseMaxCapacity
+      raw                   -> Types.PredictiveScalingMaxCapacityBreachBehavior.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_alarm(value: Dynamic.Dynamic) -> Types.Alarm fails InvalidWire {
+  {
+    Types.Alarm(
+      alarm_name: Types.ResourceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AlarmName")), InvalidWire),
+        ),
+      ),
+      alarm_arn: Types.ResourceId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AlarmARN")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_failed_resource_access_exception(
+  value: Dynamic.Dynamic,
+) -> Types.FailedResourceAccessException fails InvalidWire {
+  {
+    Types.FailedResourceAccessException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_scheduled_actions_response(
+  value: Dynamic.Dynamic,
+) -> Types.DescribeScheduledActionsResponse fails InvalidWire {
+  {
+    Types.DescribeScheduledActionsResponse(
+      scheduled_actions: Option.map(
+        without_null(wire_key(value, "ScheduledActions")),
+        |item| List.map(wire_items(item), |x| decode_scheduled_action(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scheduled_action(value: Dynamic.Dynamic) -> Types.ScheduledAction fails InvalidWire {
+  {
+    Types.ScheduledAction(
+      scheduled_action_name: Types.ScheduledActionName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ScheduledActionName")), InvalidWire),
+        ),
+      ),
+      scheduled_action_arn: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ScheduledActionARN")), InvalidWire),
+        ),
+      ),
+      service_namespace: decode_service_namespace(
+        Option.or_fail(without_null(wire_key(value, "ServiceNamespace")), InvalidWire),
+      ),
+      schedule: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Schedule")), InvalidWire),
+        ),
+      ),
+      timezone: Option.map(
+        without_null(wire_key(value, "Timezone")),
+        |item| Types.ResourceIdMaxLen1600(value: Dynamic.string(item)),
+      ),
+      resource_id: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+        ),
+      ),
+      scalable_dimension: Option.map(
+        without_null(wire_key(value, "ScalableDimension")),
+        |item| decode_scalable_dimension(item),
+      ),
+      start_time: Option.map(
+        without_null(wire_key(value, "StartTime")),
+        |item| Types.TimestampType(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      end_time: Option.map(
+        without_null(wire_key(value, "EndTime")),
+        |item| Types.TimestampType(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      scalable_target_action: Option.map(
+        without_null(wire_key(value, "ScalableTargetAction")),
+        |item| decode_scalable_target_action(item),
+      ),
+      creation_time: Types.TimestampType(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "CreationTime")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scalable_target_action(value: Dynamic.Dynamic) -> Types.ScalableTargetAction
+  fails InvalidWire {
+  {
+    Types.ScalableTargetAction(
+      min_capacity: Option.map(
+        without_null(wire_key(value, "MinCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+      max_capacity: Option.map(
+        without_null(wire_key(value, "MaxCapacity")),
+        |item| Types.ResourceCapacity(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_predictive_scaling_forecast_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetPredictiveScalingForecastResponse fails InvalidWire {
+  {
+    Types.GetPredictiveScalingForecastResponse(
+      load_forecast: Option.map(
+        without_null(wire_key(value, "LoadForecast")),
+        |item| List.map(wire_items(item), |x| decode_load_forecast(x)),
+      ),
+      capacity_forecast: Option.map(
+        without_null(wire_key(value, "CapacityForecast")),
+        |item| decode_capacity_forecast(item),
+      ),
+      update_time: Option.map(
+        without_null(wire_key(value, "UpdateTime")),
+        |item| Types.TimestampType(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_load_forecast(value: Dynamic.Dynamic) -> Types.LoadForecast fails InvalidWire {
+  {
+    Types.LoadForecast(
+      timestamps: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Timestamps")), InvalidWire)),
+        |x| Types.TimestampType(value: Scalar.parse_timestamp(epoch_text(x), Scalar.EpochSeconds)),
+      ),
+      values: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Values")), InvalidWire)),
+        |x| Types.MetricScale(value: Scalar.decode_float(x)),
+      ),
+      metric_specification: decode_predictive_scaling_metric_specification(
+        Option.or_fail(without_null(wire_key(value, "MetricSpecification")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_capacity_forecast(value: Dynamic.Dynamic) -> Types.CapacityForecast fails InvalidWire {
+  {
+    Types.CapacityForecast(
+      timestamps: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Timestamps")), InvalidWire)),
+        |x| Types.TimestampType(value: Scalar.parse_timestamp(epoch_text(x), Scalar.EpochSeconds)),
+      ),
+      values: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Values")), InvalidWire)),
+        |x| Types.MetricScale(value: Scalar.decode_float(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      resource_name: Option.map(
+        without_null(wire_key(value, "ResourceName")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_put_scaling_policy_response(value: Dynamic.Dynamic) -> Types.PutScalingPolicyResponse
+  fails InvalidWire {
+  {
+    Types.PutScalingPolicyResponse(
+      policy_arn: Types.ResourceIdMaxLen1600(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PolicyARN")), InvalidWire),
+        ),
+      ),
+      alarms: Option.map(
+        without_null(wire_key(value, "Alarms")),
+        |item| List.map(wire_items(item), |x| decode_alarm(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_limit_exceeded_exception(value: Dynamic.Dynamic) -> Types.LimitExceededException
+  fails InvalidWire {
+  {
+    Types.LimitExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_register_scalable_target_response(
+  value: Dynamic.Dynamic,
+) -> Types.RegisterScalableTargetResponse fails InvalidWire {
+  {
+    Types.RegisterScalableTargetResponse(
+      scalable_target_arn: Option.map(
+        without_null(wire_key(value, "ScalableTargetARN")),
+        |item| Types.XmlString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_too_many_tags_exception(value: Dynamic.Dynamic) -> Types.TooManyTagsException
+  fails InvalidWire {
+  {
+    Types.TooManyTagsException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ExceptionMessage(value: Dynamic.string(item)),
+      ),
+      resource_name: Option.map(
+        without_null(wire_key(value, "ResourceName")),
+        |item| Types.AmazonResourceName(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_delete_scaling_policy(endpoint: String, input: Types.DeleteScalingPolicyRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "DeleteScalingPolicy", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_scaling_policy_request(input)),
+  )
+}
+
+fn request_delete_scheduled_action(endpoint: String, input: Types.DeleteScheduledActionRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DeleteScheduledAction",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_scheduled_action_request(input)),
+  )
+}
+
+fn request_deregister_scalable_target(
+  endpoint: String,
+  input: Types.DeregisterScalableTargetRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DeregisterScalableTarget",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_deregister_scalable_target_request(input)),
+  )
+}
+
+fn request_describe_scalable_targets(
+  endpoint: String,
+  input: Types.DescribeScalableTargetsRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DescribeScalableTargets",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_scalable_targets_request(input)),
+  )
+}
+
+fn request_describe_scaling_activities(
+  endpoint: String,
+  input: Types.DescribeScalingActivitiesRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DescribeScalingActivities",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_scaling_activities_request(input)),
+  )
+}
+
+fn request_describe_scaling_policies(
+  endpoint: String,
+  input: Types.DescribeScalingPoliciesRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DescribeScalingPolicies",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_scaling_policies_request(input)),
+  )
+}
+
+fn request_describe_scheduled_actions(
+  endpoint: String,
+  input: Types.DescribeScheduledActionsRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "DescribeScheduledActions",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_scheduled_actions_request(input)),
+  )
+}
+
+fn request_get_predictive_scaling_forecast(
+  endpoint: String,
+  input: Types.GetPredictiveScalingForecastRequest,
+) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "GetPredictiveScalingForecast",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_predictive_scaling_forecast_request(input)),
+  )
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "ListTagsForResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tags_for_resource_request(input)),
+  )
+}
+
+fn request_put_scaling_policy(endpoint: String, input: Types.PutScalingPolicyRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "PutScalingPolicy", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_put_scaling_policy_request(input)),
+  )
+}
+
+fn request_put_scheduled_action(endpoint: String, input: Types.PutScheduledActionRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "PutScheduledAction", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_put_scheduled_action_request(input)),
+  )
+}
+
+fn request_register_scalable_target(endpoint: String, input: Types.RegisterScalableTargetRequest) {
+  headers = AwsJson.headers(
+    AwsJson.Json11,
+    "AnyScaleFrontendService",
+    "RegisterScalableTarget",
+    False,
+  )
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_register_scalable_target_request(input)),
+  )
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "TagResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_tag_resource_request(input)),
+  )
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AnyScaleFrontendService", "UntagResource", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_untag_resource_request(input)),
+  )
+}
+
+pub opaque type AnyScaleFrontendServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AnyScaleFrontendServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AnyScaleFrontendServiceClientConfig(region:, credentials:)
+}
+
+pub handler AnyScaleFrontendServiceClient(
+  config: AnyScaleFrontendServiceClientConfig,
+): AnyScaleFrontendService {
+  init(config: AnyScaleFrontendServiceClientConfig) { Self(config: config) }
+
+  suspend fn delete_scaling_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteScalingPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_scaling_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteScalingPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteScalingPolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteScalingPolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteScalingPolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteScalingPolicyResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ObjectNotFoundException") -> {
+          modeled = decode_object_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteScalingPolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_scheduled_action(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledAction", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_scheduled_action(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledAction", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteScheduledAction",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteScheduledAction", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteScheduledAction", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteScheduledActionResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ObjectNotFoundException") -> {
+          modeled = decode_object_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteScheduledAction",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn deregister_scalable_target(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeregisterScalableTarget", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_deregister_scalable_target(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeregisterScalableTarget", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeregisterScalableTarget",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeregisterScalableTarget", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DeregisterScalableTarget",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeregisterScalableTargetResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ObjectNotFoundException") -> {
+          modeled = decode_object_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeregisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeregisterScalableTarget",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_scalable_targets(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeScalableTargets", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_scalable_targets(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeScalableTargets", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeScalableTargets",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeScalableTargets", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeScalableTargets",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_scalable_targets_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScalableTargets",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalableTargets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalableTargets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidNextTokenException") -> {
+          modeled = decode_invalid_next_token_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalableTargets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalableTargets",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeScalableTargets",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_scaling_activities(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScalingActivities",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_describe_scaling_activities(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScalingActivities",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeScalingActivities",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeScalingActivities", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeScalingActivities",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_scaling_activities_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScalingActivities",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidNextTokenException") -> {
+          modeled = decode_invalid_next_token_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeScalingActivities",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_scaling_policies(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeScalingPolicies", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_scaling_policies(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeScalingPolicies", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeScalingPolicies",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeScalingPolicies", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeScalingPolicies",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_scaling_policies_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScalingPolicies",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingPolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("FailedResourceAccessException") -> {
+          modeled = decode_failed_resource_access_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingPolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingPolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidNextTokenException") -> {
+          modeled = decode_invalid_next_token_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingPolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScalingPolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeScalingPolicies",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_scheduled_actions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledActions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_scheduled_actions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledActions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeScheduledActions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeScheduledActions", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DescribeScheduledActions",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_scheduled_actions_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DescribeScheduledActions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidNextTokenException") -> {
+          modeled = decode_invalid_next_token_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeScheduledActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeScheduledActions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_predictive_scaling_forecast(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_get_predictive_scaling_forecast(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetPredictiveScalingForecast",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_predictive_scaling_forecast_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPredictiveScalingForecast",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPredictiveScalingForecast",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetPredictiveScalingForecast",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_scaling_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutScalingPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_scaling_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutScalingPolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutScalingPolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "PutScalingPolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutScalingPolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_put_scaling_policy_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "PutScalingPolicy",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("FailedResourceAccessException") -> {
+          modeled = decode_failed_resource_access_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ObjectNotFoundException") -> {
+          modeled = decode_object_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutScalingPolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutScalingPolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_scheduled_action(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutScheduledAction", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_scheduled_action(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutScheduledAction", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutScheduledAction",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "PutScheduledAction", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutScheduledAction", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.PutScheduledActionResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ObjectNotFoundException") -> {
+          modeled = decode_object_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutScheduledAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutScheduledAction",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn register_scalable_target(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "RegisterScalableTarget", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_register_scalable_target(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "RegisterScalableTarget", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "RegisterScalableTarget",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "RegisterScalableTarget", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "RegisterScalableTarget", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_register_scalable_target_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "RegisterScalableTarget",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConcurrentUpdateException") -> {
+          modeled = decode_concurrent_update_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceException") -> {
+          modeled = decode_internal_service_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterScalableTarget",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RegisterScalableTarget",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TooManyTagsException") -> {
+          modeled = decode_too_many_tags_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

@@ -1,0 +1,2368 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AmazonConnectParticipantServiceLambda {
+  suspend fn cancel_participant_authentication(
+    input: Types.CancelParticipantAuthenticationRequest,
+  ) -> Types.CancelParticipantAuthenticationResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn complete_attachment_upload(
+    input: Types.CompleteAttachmentUploadRequest,
+  ) -> Types.CompleteAttachmentUploadResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn create_participant_connection(
+    input: Types.CreateParticipantConnectionRequest,
+  ) -> Types.CreateParticipantConnectionResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn describe_view(input: Types.DescribeViewRequest) -> Types.DescribeViewResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn disconnect_participant(
+    input: Types.DisconnectParticipantRequest,
+  ) -> Types.DisconnectParticipantResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_attachment(input: Types.GetAttachmentRequest) -> Types.GetAttachmentResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_authentication_url(
+    input: Types.GetAuthenticationUrlRequest,
+  ) -> Types.GetAuthenticationUrlResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_transcript(input: Types.GetTranscriptRequest) -> Types.GetTranscriptResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn send_event(input: Types.SendEventRequest) -> Types.SendEventResponse
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn send_message(input: Types.SendMessageRequest) -> Types.SendMessageResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn start_attachment_upload(
+    input: Types.StartAttachmentUploadRequest,
+  ) -> Types.StartAttachmentUploadResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://participant.connect-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://participant.connect.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://participant.connect-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://participant.connect.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://participant.connect.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "execute-api",
+    region,
+    parameters,
+  )
+}
+
+fn encode_connection_type(value: Types.ConnectionType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ConnectionType.ConnectionTypeWebsocket -> Dynamic.Text("WEBSOCKET")
+    Types.ConnectionType.ConnectionTypeConnectionCredentials -> Dynamic.Text(
+      "CONNECTION_CREDENTIALS",
+    )
+    Types.ConnectionType.WebrtcConnection        -> Dynamic.Text("WEBRTC_CONNECTION")
+    Types.ConnectionType.Unknown(raw)            -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_content_disposition(value: Types.ContentDisposition) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ContentDisposition.Inline       -> Dynamic.Text("INLINE")
+    Types.ContentDisposition.Attachment   -> Dynamic.Text("ATTACHMENT")
+    Types.ContentDisposition.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_scan_direction(value: Types.ScanDirection) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ScanDirection.Forward      -> Dynamic.Text("FORWARD")
+    Types.ScanDirection.Backward     -> Dynamic.Text("BACKWARD")
+    Types.ScanDirection.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_sort_key(value: Types.SortKey) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SortKey.Descending   -> Dynamic.Text("DESCENDING")
+    Types.SortKey.Ascending    -> Dynamic.Text("ASCENDING")
+    Types.SortKey.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_start_position(value: Types.StartPosition) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.id, |item| ("Id", Dynamic.Text(item.value))),
+        Option.map(value.absolute_time, |item| ("AbsoluteTime", Dynamic.Text(item.value))),
+        Some(("MostRecent", Dynamic.Number(Number.from_int(value.most_recent.value)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Types.Message(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Types.Message(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Types.Message(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Types.Reason(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Types.Reason(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Types.Message(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_participant_connection_response(
+  value: Dynamic.Dynamic,
+) -> Types.CreateParticipantConnectionResponse fails InvalidWire {
+  {
+    Types.CreateParticipantConnectionResponse(
+      websocket: Option.map(
+        without_null(wire_key(value, "Websocket")),
+        |item| decode_websocket(item),
+      ),
+      connection_credentials: Option.map(
+        without_null(wire_key(value, "ConnectionCredentials")),
+        |item| decode_connection_credentials(item),
+      ),
+      web_rtc_connection: Option.map(
+        without_null(wire_key(value, "WebRTCConnection")),
+        |item| decode_web_rtc_connection(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_websocket(value: Dynamic.Dynamic) -> Types.Websocket fails InvalidWire {
+  {
+    Types.Websocket(
+      url: Option.map(
+        without_null(wire_key(value, "Url")),
+        |item| Types.PreSignedConnectionUrl(value: Dynamic.string(item)),
+      ),
+      connection_expiry: Option.map(
+        without_null(wire_key(value, "ConnectionExpiry")),
+        |item| Types.Iso8601datetime(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_connection_credentials(value: Dynamic.Dynamic) -> Types.ConnectionCredentials
+  fails InvalidWire {
+  {
+    Types.ConnectionCredentials(
+      connection_token: Option.map(
+        without_null(wire_key(value, "ConnectionToken")),
+        |item| Types.ParticipantToken(value: Dynamic.string(item)),
+      ),
+      expiry: Option.map(
+        without_null(wire_key(value, "Expiry")),
+        |item| Types.Iso8601datetime(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_web_rtc_connection(value: Dynamic.Dynamic) -> Types.WebRtcConnection fails InvalidWire {
+  {
+    Types.WebRtcConnection(
+      attendee: Option.map(without_null(wire_key(value, "Attendee")), |item| decode_attendee(item)),
+      meeting: Option.map(
+        without_null(wire_key(value, "Meeting")),
+        |item| decode_web_rtc_meeting(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_attendee(value: Dynamic.Dynamic) -> Types.Attendee fails InvalidWire {
+  {
+    Types.Attendee(
+      attendee_id: Option.map(
+        without_null(wire_key(value, "AttendeeId")),
+        |item| Types.AttendeeId(value: Dynamic.string(item)),
+      ),
+      join_token: Option.map(
+        without_null(wire_key(value, "JoinToken")),
+        |item| Types.JoinToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_web_rtc_meeting(value: Dynamic.Dynamic) -> Types.WebRtcMeeting fails InvalidWire {
+  {
+    Types.WebRtcMeeting(
+      media_placement: Option.map(
+        without_null(wire_key(value, "MediaPlacement")),
+        |item| decode_web_rtc_media_placement(item),
+      ),
+      meeting_features: Option.map(
+        without_null(wire_key(value, "MeetingFeatures")),
+        |item| decode_meeting_features_configuration(item),
+      ),
+      meeting_id: Option.map(
+        without_null(wire_key(value, "MeetingId")),
+        |item| Types.GuidString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_web_rtc_media_placement(value: Dynamic.Dynamic) -> Types.WebRtcMediaPlacement
+  fails InvalidWire {
+  {
+    Types.WebRtcMediaPlacement(
+      audio_host_url: Option.map(
+        without_null(wire_key(value, "AudioHostUrl")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      audio_fallback_url: Option.map(
+        without_null(wire_key(value, "AudioFallbackUrl")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      signaling_url: Option.map(
+        without_null(wire_key(value, "SignalingUrl")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      event_ingestion_url: Option.map(
+        without_null(wire_key(value, "EventIngestionUrl")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_meeting_features_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.MeetingFeaturesConfiguration fails InvalidWire {
+  {
+    Types.MeetingFeaturesConfiguration(
+      audio: Option.map(without_null(wire_key(value, "Audio")), |item| decode_audio_features(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_audio_features(value: Dynamic.Dynamic) -> Types.AudioFeatures fails InvalidWire {
+  {
+    Types.AudioFeatures(
+      echo_reduction: Option.map(
+        without_null(wire_key(value, "EchoReduction")),
+        |item| decode_meeting_feature_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_meeting_feature_status(value: Dynamic.Dynamic) -> Types.MeetingFeatureStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AVAILABLE"   -> Types.MeetingFeatureStatus.Available
+      "UNAVAILABLE" -> Types.MeetingFeatureStatus.Unavailable
+      raw           -> Types.MeetingFeatureStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_view_response(value: Dynamic.Dynamic) -> Types.DescribeViewResponse
+  fails InvalidWire {
+  {
+    Types.DescribeViewResponse(
+      view: Option.map(without_null(wire_key(value, "View")), |item| decode_view(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_view(value: Dynamic.Dynamic) -> Types.View fails InvalidWire {
+  {
+    Types.View(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.ViewId(value: Dynamic.string(item)),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.ViewName(value: Dynamic.string(item)),
+      ),
+      version: Option.map(
+        without_null(wire_key(value, "Version")),
+        |item| Types.ViewVersion(value: Dynamic.int(item)),
+      ),
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| decode_view_content(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_view_content(value: Dynamic.Dynamic) -> Types.ViewContent fails InvalidWire {
+  {
+    Types.ViewContent(
+      input_schema: Option.map(
+        without_null(wire_key(value, "InputSchema")),
+        |item| Types.ViewInputSchema(value: Dynamic.string(item)),
+      ),
+      template: Option.map(
+        without_null(wire_key(value, "Template")),
+        |item| Types.ViewTemplate(value: Dynamic.string(item)),
+      ),
+      actions: Option.map(
+        without_null(wire_key(value, "Actions")),
+        |item| List.map(wire_items(item), |x| Types.ViewAction(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.Message(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "ResourceId")),
+        |item| Types.ResourceId(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| decode_resource_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_type(value: Dynamic.Dynamic) -> Types.ResourceType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CONTACT"         -> Types.ResourceType.Contact
+      "CONTACT_FLOW"    -> Types.ResourceType.ContactFlow
+      "INSTANCE"        -> Types.ResourceType.Instance
+      "PARTICIPANT"     -> Types.ResourceType.Participant
+      "HIERARCHY_LEVEL" -> Types.ResourceType.HierarchyLevel
+      "HIERARCHY_GROUP" -> Types.ResourceType.HierarchyGroup
+      "USER"            -> Types.ResourceType.User
+      "PHONE_NUMBER"    -> Types.ResourceType.PhoneNumber
+      raw               -> Types.ResourceType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_attachment_response(value: Dynamic.Dynamic) -> Types.GetAttachmentResponse
+  fails InvalidWire {
+  {
+    Types.GetAttachmentResponse(
+      url: Option.map(
+        without_null(wire_key(value, "Url")),
+        |item| Types.PreSignedAttachmentUrl(value: Dynamic.string(item)),
+      ),
+      url_expiry: Option.map(
+        without_null(wire_key(value, "UrlExpiry")),
+        |item| Types.Iso8601datetime(value: Dynamic.string(item)),
+      ),
+      attachment_size_in_bytes: Types.AttachmentSizeInBytes(
+        value: Dynamic.int64(
+          Option.or_fail(without_null(wire_key(value, "AttachmentSizeInBytes")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_authentication_url_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetAuthenticationUrlResponse fails InvalidWire {
+  {
+    Types.GetAuthenticationUrlResponse(
+      authentication_url: Option.map(
+        without_null(wire_key(value, "AuthenticationUrl")),
+        |item| Types.AuthenticationUrl(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_transcript_response(value: Dynamic.Dynamic) -> Types.GetTranscriptResponse
+  fails InvalidWire {
+  {
+    Types.GetTranscriptResponse(
+      initial_contact_id: Option.map(
+        without_null(wire_key(value, "InitialContactId")),
+        |item| Types.ContactId(value: Dynamic.string(item)),
+      ),
+      transcript: Option.map(
+        without_null(wire_key(value, "Transcript")),
+        |item| List.map(wire_items(item), |x| decode_item(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_item(value: Dynamic.Dynamic) -> Types.Item fails InvalidWire {
+  {
+    Types.Item(
+      absolute_time: Option.map(
+        without_null(wire_key(value, "AbsoluteTime")),
+        |item| Types.Instant(value: Dynamic.string(item)),
+      ),
+      content: Option.map(
+        without_null(wire_key(value, "Content")),
+        |item| Types.ChatContent(value: Dynamic.string(item)),
+      ),
+      content_type: Option.map(
+        without_null(wire_key(value, "ContentType")),
+        |item| Types.ChatContentType(value: Dynamic.string(item)),
+      ),
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.ChatItemId(value: Dynamic.string(item)),
+      ),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| decode_chat_item_type(item),
+      ),
+      participant_id: Option.map(
+        without_null(wire_key(value, "ParticipantId")),
+        |item| Types.ParticipantId(value: Dynamic.string(item)),
+      ),
+      display_name: Option.map(
+        without_null(wire_key(value, "DisplayName")),
+        |item| Types.DisplayName(value: Dynamic.string(item)),
+      ),
+      participant_role: Option.map(
+        without_null(wire_key(value, "ParticipantRole")),
+        |item| decode_participant_role(item),
+      ),
+      attachments: Option.map(
+        without_null(wire_key(value, "Attachments")),
+        |item| List.map(wire_items(item), |x| decode_attachment_item(x)),
+      ),
+      message_metadata: Option.map(
+        without_null(wire_key(value, "MessageMetadata")),
+        |item| decode_message_metadata(item),
+      ),
+      related_contact_id: Option.map(
+        without_null(wire_key(value, "RelatedContactId")),
+        |item| Types.ContactId(value: Dynamic.string(item)),
+      ),
+      contact_id: Option.map(
+        without_null(wire_key(value, "ContactId")),
+        |item| Types.ContactId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_chat_item_type(value: Dynamic.Dynamic) -> Types.ChatItemType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "TYPING"             -> Types.ChatItemType.Typing
+      "PARTICIPANT_JOINED" -> Types.ChatItemType.ParticipantJoined
+      "PARTICIPANT_LEFT"   -> Types.ChatItemType.ParticipantLeft
+      "CHAT_ENDED"         -> Types.ChatItemType.ChatEnded
+      "TRANSFER_SUCCEEDED" -> Types.ChatItemType.TransferSucceeded
+      "TRANSFER_FAILED"    -> Types.ChatItemType.TransferFailed
+      "MESSAGE"            -> Types.ChatItemType.ChatItemTypeMessage
+      "EVENT"              -> Types.ChatItemType.Event
+      "ATTACHMENT"         -> Types.ChatItemType.Attachment
+      "CONNECTION_ACK"     -> Types.ChatItemType.ConnectionAck
+      "MESSAGE_DELIVERED"  -> Types.ChatItemType.MessageDelivered
+      "MESSAGE_READ"       -> Types.ChatItemType.MessageRead
+      raw                  -> Types.ChatItemType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_participant_role(value: Dynamic.Dynamic) -> Types.ParticipantRole fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AGENT"      -> Types.ParticipantRole.Agent
+      "CUSTOMER"   -> Types.ParticipantRole.Customer
+      "SYSTEM"     -> Types.ParticipantRole.System
+      "CUSTOM_BOT" -> Types.ParticipantRole.CustomBot
+      "SUPERVISOR" -> Types.ParticipantRole.Supervisor
+      raw          -> Types.ParticipantRole.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_attachment_item(value: Dynamic.Dynamic) -> Types.AttachmentItem fails InvalidWire {
+  {
+    Types.AttachmentItem(
+      content_type: Option.map(
+        without_null(wire_key(value, "ContentType")),
+        |item| Types.ContentType(value: Dynamic.string(item)),
+      ),
+      attachment_id: Option.map(
+        without_null(wire_key(value, "AttachmentId")),
+        |item| Types.ArtifactId(value: Dynamic.string(item)),
+      ),
+      attachment_name: Option.map(
+        without_null(wire_key(value, "AttachmentName")),
+        |item| Types.AttachmentName(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_artifact_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_artifact_status(value: Dynamic.Dynamic) -> Types.ArtifactStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "APPROVED"    -> Types.ArtifactStatus.Approved
+      "REJECTED"    -> Types.ArtifactStatus.Rejected
+      "IN_PROGRESS" -> Types.ArtifactStatus.InProgress
+      raw           -> Types.ArtifactStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_message_metadata(value: Dynamic.Dynamic) -> Types.MessageMetadata fails InvalidWire {
+  {
+    Types.MessageMetadata(
+      message_id: Option.map(
+        without_null(wire_key(value, "MessageId")),
+        |item| Types.ChatItemId(value: Dynamic.string(item)),
+      ),
+      receipts: Option.map(
+        without_null(wire_key(value, "Receipts")),
+        |item| List.map(wire_items(item), |x| decode_receipt(x)),
+      ),
+      message_processing_status: Option.map(
+        without_null(wire_key(value, "MessageProcessingStatus")),
+        |item| decode_message_processing_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_receipt(value: Dynamic.Dynamic) -> Types.Receipt fails InvalidWire {
+  {
+    Types.Receipt(
+      delivered_timestamp: Option.map(
+        without_null(wire_key(value, "DeliveredTimestamp")),
+        |item| Types.Instant(value: Dynamic.string(item)),
+      ),
+      read_timestamp: Option.map(
+        without_null(wire_key(value, "ReadTimestamp")),
+        |item| Types.Instant(value: Dynamic.string(item)),
+      ),
+      recipient_participant_id: Option.map(
+        without_null(wire_key(value, "RecipientParticipantId")),
+        |item| Types.ParticipantId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_message_processing_status(value: Dynamic.Dynamic) -> Types.MessageProcessingStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PROCESSING" -> Types.MessageProcessingStatus.Processing
+      "FAILED"     -> Types.MessageProcessingStatus.Failed
+      "REJECTED"   -> Types.MessageProcessingStatus.Rejected
+      raw          -> Types.MessageProcessingStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_send_event_response(value: Dynamic.Dynamic) -> Types.SendEventResponse fails InvalidWire {
+  {
+    Types.SendEventResponse(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.ChatItemId(value: Dynamic.string(item)),
+      ),
+      absolute_time: Option.map(
+        without_null(wire_key(value, "AbsoluteTime")),
+        |item| Types.Instant(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_send_message_response(value: Dynamic.Dynamic) -> Types.SendMessageResponse
+  fails InvalidWire {
+  {
+    Types.SendMessageResponse(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.ChatItemId(value: Dynamic.string(item)),
+      ),
+      absolute_time: Option.map(
+        without_null(wire_key(value, "AbsoluteTime")),
+        |item| Types.Instant(value: Dynamic.string(item)),
+      ),
+      message_metadata: Option.map(
+        without_null(wire_key(value, "MessageMetadata")),
+        |item| decode_message_processing_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_message_processing_metadata(value: Dynamic.Dynamic) -> Types.MessageProcessingMetadata
+  fails InvalidWire {
+  {
+    Types.MessageProcessingMetadata(
+      message_processing_status: Option.map(
+        without_null(wire_key(value, "MessageProcessingStatus")),
+        |item| decode_message_processing_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_attachment_upload_response(
+  value: Dynamic.Dynamic,
+) -> Types.StartAttachmentUploadResponse fails InvalidWire {
+  {
+    Types.StartAttachmentUploadResponse(
+      attachment_id: Option.map(
+        without_null(wire_key(value, "AttachmentId")),
+        |item| Types.ArtifactId(value: Dynamic.string(item)),
+      ),
+      upload_metadata: Option.map(
+        without_null(wire_key(value, "UploadMetadata")),
+        |item| decode_upload_metadata(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upload_metadata(value: Dynamic.Dynamic) -> Types.UploadMetadata fails InvalidWire {
+  {
+    Types.UploadMetadata(
+      url: Option.map(
+        without_null(wire_key(value, "Url")),
+        |item| Types.MetadataUrl(value: Dynamic.string(item)),
+      ),
+      url_expiry: Option.map(
+        without_null(wire_key(value, "UrlExpiry")),
+        |item| Types.Iso8601datetime(value: Dynamic.string(item)),
+      ),
+      headers_to_include: Option.map(
+        without_null(wire_key(value, "HeadersToInclude")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.UrlMetadataSignedHeadersValue(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_cancel_participant_authentication(
+  endpoint: String,
+  input: Types.CancelParticipantAuthenticationRequest,
+) {
+  url = wire_url(endpoint, "/participant/cancel-authentication", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.session_id, |item| ("SessionId", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_complete_attachment_upload(
+  endpoint: String,
+  input: Types.CompleteAttachmentUploadRequest,
+) {
+  url = wire_url(endpoint, "/participant/complete-attachment-upload", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.attachment_ids,
+              |item| ("AttachmentIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_create_participant_connection(
+  endpoint: String,
+  input: Types.CreateParticipantConnectionRequest,
+) {
+  url = wire_url(endpoint, "/participant/connection", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.connect_participant,
+              |item| ("ConnectParticipant", Dynamic.Bool(item)),
+            ),
+            Option.map(
+              input.type_value,
+              |item| ("Type", Dynamic.Items(List.map(item, |x| encode_connection_type(x)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.participant_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_describe_view(endpoint: String, input: Types.DescribeViewRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.view_token, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/participant/views/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(
+    method: Request.Get,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_disconnect_participant(endpoint: String, input: Types.DisconnectParticipantRequest) {
+  url = wire_url(endpoint, "/participant/disconnect", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Option.map(input.client_token, |item| ("ClientToken", Dynamic.Text(item.value)))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_get_attachment(endpoint: String, input: Types.GetAttachmentRequest) {
+  url = wire_url(endpoint, "/participant/attachment", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.attachment_id, |item| ("AttachmentId", Dynamic.Text(item.value))),
+            Option.map(
+              input.url_content_disposition,
+              |item| ("UrlContentDisposition", encode_content_disposition(item)),
+            ),
+            Option.map(
+              input.url_expiry_in_seconds,
+              |item| ("UrlExpiryInSeconds", Dynamic.Number(Number.from_int(item.value))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_get_authentication_url(endpoint: String, input: Types.GetAuthenticationUrlRequest) {
+  url = wire_url(endpoint, "/participant/authentication-url", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.redirect_uri, |item| ("RedirectUri", Dynamic.Text(item.value))),
+            Option.map(input.session_id, |item| ("SessionId", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_get_transcript(endpoint: String, input: Types.GetTranscriptRequest) {
+  url = wire_url(endpoint, "/participant/transcript", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.contact_id, |item| ("ContactId", Dynamic.Text(item.value))),
+            Option.map(
+              input.max_results,
+              |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("NextToken", Dynamic.Text(item.value))),
+            Option.map(input.scan_direction, |item| ("ScanDirection", encode_scan_direction(item))),
+            Option.map(input.sort_order, |item| ("SortOrder", encode_sort_key(item))),
+            Option.map(input.start_position, |item| ("StartPosition", encode_start_position(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_send_event(endpoint: String, input: Types.SendEventRequest) {
+  url = wire_url(endpoint, "/participant/event", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+            Option.map(input.content, |item| ("Content", Dynamic.Text(item.value))),
+            Option.map(input.content_type, |item| ("ContentType", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_send_message(endpoint: String, input: Types.SendMessageRequest) {
+  url = wire_url(endpoint, "/participant/message", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+            Option.map(input.content, |item| ("Content", Dynamic.Text(item.value))),
+            Option.map(input.content_type, |item| ("ContentType", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+fn request_start_attachment_upload(endpoint: String, input: Types.StartAttachmentUploadRequest) {
+  url = wire_url(endpoint, "/participant/start-attachment-upload", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.attachment_name, |item| ("AttachmentName", Dynamic.Text(item.value))),
+            Option.map(
+              input.attachment_size_in_bytes,
+              |item| ("AttachmentSizeInBytes", Dynamic.Number(Number.from_int64(item.value))),
+            ),
+            Option.map(input.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+            Option.map(input.content_type, |item| ("ContentType", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(
+    method: Request.Post,
+    url:,
+    headers: wire_headers(
+      List.filter_map(
+        [
+          Option.map(
+            Option.map(input.connection_token, |item| Dynamic.Text(item.value)),
+            |v| ("X-Amz-Bearer", wire_header(v)),
+          ),
+        ],
+        |p| p,
+      ),
+      media,
+    ),
+    body:,
+  )
+}
+
+pub opaque type AmazonConnectParticipantServiceLambdaClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AmazonConnectParticipantServiceLambdaClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AmazonConnectParticipantServiceLambdaClientConfig(region:, credentials:)
+}
+
+pub handler AmazonConnectParticipantServiceLambdaClient(
+  config: AmazonConnectParticipantServiceLambdaClientConfig,
+): AmazonConnectParticipantServiceLambda {
+  init(config: AmazonConnectParticipantServiceLambdaClientConfig) { Self(config: config) }
+
+  suspend fn cancel_participant_authentication(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "CancelParticipantAuthentication",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_cancel_participant_authentication(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "CancelParticipantAuthentication",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CancelParticipantAuthentication",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CancelParticipantAuthentication",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "CancelParticipantAuthentication",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.CancelParticipantAuthenticationResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelParticipantAuthentication",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelParticipantAuthentication",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelParticipantAuthentication",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelParticipantAuthentication",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CancelParticipantAuthentication",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn complete_attachment_upload(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CompleteAttachmentUpload", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_complete_attachment_upload(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CompleteAttachmentUpload", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CompleteAttachmentUpload",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CompleteAttachmentUpload", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "CompleteAttachmentUpload",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.CompleteAttachmentUploadResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CompleteAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CompleteAttachmentUpload",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_participant_connection(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_create_participant_connection(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "CreateParticipantConnection",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_participant_connection_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateParticipantConnection",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateParticipantConnection",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateParticipantConnection",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateParticipantConnection",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateParticipantConnection",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_view(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeView", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_view(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeView", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeView",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DescribeView", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeView", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_view_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeView",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeView",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeView",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeView",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeView",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeView",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeView",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn disconnect_participant(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DisconnectParticipant", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_disconnect_participant(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DisconnectParticipant", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DisconnectParticipant",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DisconnectParticipant", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DisconnectParticipant", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DisconnectParticipantResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DisconnectParticipant",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DisconnectParticipant",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DisconnectParticipant",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DisconnectParticipant",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DisconnectParticipant",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_attachment(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAttachment", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_attachment(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAttachment", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAttachment",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetAttachment", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAttachment", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_attachment_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetAttachment",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAttachment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAttachment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAttachment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAttachment",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAttachment",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_authentication_url(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAuthenticationUrl", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_authentication_url(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAuthenticationUrl", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAuthenticationUrl",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAuthenticationUrl", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAuthenticationUrl", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_authentication_url_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetAuthenticationUrl",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAuthenticationUrl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAuthenticationUrl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAuthenticationUrl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAuthenticationUrl",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAuthenticationUrl",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_transcript(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTranscript", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_transcript(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTranscript", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTranscript",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTranscript", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTranscript", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_transcript_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetTranscript",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTranscript",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTranscript",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTranscript",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTranscript",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTranscript",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn send_event(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SendEvent", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_send_event(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SendEvent", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SendEvent",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SendEvent", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SendEvent", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_send_event_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "SendEvent",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendEvent",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendEvent",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendEvent",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendEvent",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendEvent",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SendEvent",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn send_message(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SendMessage", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_send_message(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SendMessage", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SendMessage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SendMessage", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SendMessage", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_send_message_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "SendMessage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendMessage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendMessage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendMessage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SendMessage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SendMessage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_attachment_upload(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartAttachmentUpload", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_attachment_upload(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartAttachmentUpload", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartAttachmentUpload",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "StartAttachmentUpload", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartAttachmentUpload", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_attachment_upload_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "StartAttachmentUpload",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartAttachmentUpload",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartAttachmentUpload",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

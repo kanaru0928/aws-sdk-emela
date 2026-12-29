@@ -1,0 +1,1230 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSFreeTierService {
+  suspend fn get_account_activity(
+    input: Types.GetAccountActivityRequest,
+  ) -> Types.GetAccountActivityResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_account_plan_state(
+    input: Types.GetAccountPlanStateRequest,
+  ) -> Types.GetAccountPlanStateResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_free_tier_usage(
+    input: Types.GetFreeTierUsageRequest,
+  ) -> Types.GetFreeTierUsageResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_account_activities(
+    input: Types.ListAccountActivitiesRequest,
+  ) -> Types.ListAccountActivitiesResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn upgrade_account_plan(
+    input: Types.UpgradeAccountPlanRequest,
+  ) -> Types.UpgradeAccountPlanResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier-fips.{Region}.api.aws\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier.us-east-1.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"freetier\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"aws-cn-global\"]}],\"endpoint\":{\"url\":\"https://freetier.cn-northwest-1.api.amazonwebservices.com.cn\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"freetier\",\"signingRegion\":\"cn-northwest-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"aws-cn-global\"]}],\"endpoint\":{\"url\":\"https://freetier.cn-northwest-1.api.amazonwebservices.com.cn\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"freetier\",\"signingRegion\":\"cn-northwest-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://freetier.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "freetier",
+    region,
+    parameters,
+  )
+}
+
+fn encode_get_account_activity_request(value: Types.GetAccountActivityRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.activity_id, |item| ("activityId", Dynamic.Text(item.value))),
+        Option.map(value.language_code, |item| ("languageCode", encode_language_code(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_language_code(value: Types.LanguageCode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.LanguageCode.EnUs         -> Dynamic.Text("en-US")
+    Types.LanguageCode.EnGb         -> Dynamic.Text("en-GB")
+    Types.LanguageCode.IdId         -> Dynamic.Text("id-ID")
+    Types.LanguageCode.DeDe         -> Dynamic.Text("de-DE")
+    Types.LanguageCode.EsEs         -> Dynamic.Text("es-ES")
+    Types.LanguageCode.FrFr         -> Dynamic.Text("fr-FR")
+    Types.LanguageCode.JaJp         -> Dynamic.Text("ja-JP")
+    Types.LanguageCode.ItIt         -> Dynamic.Text("it-IT")
+    Types.LanguageCode.PtPt         -> Dynamic.Text("pt-PT")
+    Types.LanguageCode.KoKr         -> Dynamic.Text("ko-KR")
+    Types.LanguageCode.ZhCn         -> Dynamic.Text("zh-CN")
+    Types.LanguageCode.ZhTw         -> Dynamic.Text("zh-TW")
+    Types.LanguageCode.TrTr         -> Dynamic.Text("tr-TR")
+    Types.LanguageCode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_account_plan_state_request(value: Types.GetAccountPlanStateRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_get_free_tier_usage_request(value: Types.GetFreeTierUsageRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.filter, |item| ("filter", encode_expression(item))),
+          Option.map(
+            value.max_results,
+            |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_expression(value: Types.Expression) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.or,
+            |item| ("Or", Dynamic.Items(List.map(item, |x| encode_expression(x)))),
+          ),
+          Option.map(
+            value.and,
+            |item| ("And", Dynamic.Items(List.map(item, |x| encode_expression(x)))),
+          ),
+          Option.map(value.not, |item| ("Not", encode_expression(item))),
+          Option.map(value.dimensions, |item| ("Dimensions", encode_dimension_values(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dimension_values(value: Types.DimensionValues) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", encode_dimension(value.key))),
+        Some(("Values", Dynamic.Items(List.map(value.values, |x| Dynamic.Text(x.value))))),
+        Some(
+          (
+            "MatchOptions",
+            Dynamic.Items(List.map(value.match_options, |x| encode_match_option(x))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_dimension(value: Types.Dimension) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Dimension.Service         -> Dynamic.Text("SERVICE")
+    Types.Dimension.Operation       -> Dynamic.Text("OPERATION")
+    Types.Dimension.UsageType       -> Dynamic.Text("USAGE_TYPE")
+    Types.Dimension.Region          -> Dynamic.Text("REGION")
+    Types.Dimension.FreeTierType    -> Dynamic.Text("FREE_TIER_TYPE")
+    Types.Dimension.Description     -> Dynamic.Text("DESCRIPTION")
+    Types.Dimension.UsagePercentage -> Dynamic.Text("USAGE_PERCENTAGE")
+    Types.Dimension.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_match_option(value: Types.MatchOption) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MatchOption.Equals             -> Dynamic.Text("EQUALS")
+    Types.MatchOption.StartsWith         -> Dynamic.Text("STARTS_WITH")
+    Types.MatchOption.EndsWith           -> Dynamic.Text("ENDS_WITH")
+    Types.MatchOption.Contains           -> Dynamic.Text("CONTAINS")
+    Types.MatchOption.GreaterThanOrEqual -> Dynamic.Text("GREATER_THAN_OR_EQUAL")
+    Types.MatchOption.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_list_account_activities_request(
+  value: Types.ListAccountActivitiesRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.filter_activity_statuses,
+          |item| (
+            "filterActivityStatuses",
+            Dynamic.Items(List.map(item, |x| encode_activity_status(x))),
+          ),
+        ),
+        Option.map(value.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+        Option.map(
+          value.max_results,
+          |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.language_code, |item| ("languageCode", encode_language_code(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_activity_status(value: Types.ActivityStatus) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ActivityStatus.NotStarted   -> Dynamic.Text("NOT_STARTED")
+    Types.ActivityStatus.InProgress   -> Dynamic.Text("IN_PROGRESS")
+    Types.ActivityStatus.Completed    -> Dynamic.Text("COMPLETED")
+    Types.ActivityStatus.Expiring     -> Dynamic.Text("EXPIRING")
+    Types.ActivityStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_upgrade_account_plan_request(value: Types.UpgradeAccountPlanRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.account_plan_type,
+          |item| ("accountPlanType", encode_account_plan_type(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_account_plan_type(value: Types.AccountPlanType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.AccountPlanType.Free         -> Dynamic.Text("FREE")
+    Types.AccountPlanType.Paid         -> Dynamic.Text("PAID")
+    Types.AccountPlanType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_get_account_activity_response(value: Dynamic.Dynamic) -> Types.GetAccountActivityResponse
+  fails InvalidWire {
+  {
+    Types.GetAccountActivityResponse(
+      activity_id: Types.ActivityId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "activityId")), InvalidWire),
+        ),
+      ),
+      title: Types.GenericString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "title")), InvalidWire)),
+      ),
+      description: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "description")), InvalidWire),
+        ),
+      ),
+      status: decode_activity_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      instructions_url: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "instructionsUrl")), InvalidWire),
+        ),
+      ),
+      reward: decode_activity_reward(
+        Option.or_fail(without_null(wire_key(value, "reward")), InvalidWire),
+      ),
+      estimated_time_to_complete_in_minutes: Option.map(
+        without_null(wire_key(value, "estimatedTimeToCompleteInMinutes")),
+        |item| Dynamic.int(item),
+      ),
+      expires_at: Option.map(
+        without_null(wire_key(value, "expiresAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      started_at: Option.map(
+        without_null(wire_key(value, "startedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+      completed_at: Option.map(
+        without_null(wire_key(value, "completedAt")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_activity_status(value: Dynamic.Dynamic) -> Types.ActivityStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NOT_STARTED" -> Types.ActivityStatus.NotStarted
+      "IN_PROGRESS" -> Types.ActivityStatus.InProgress
+      "COMPLETED"   -> Types.ActivityStatus.Completed
+      "EXPIRING"    -> Types.ActivityStatus.Expiring
+      raw           -> Types.ActivityStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_activity_reward(value: Dynamic.Dynamic) -> Types.ActivityReward fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("credit", item) -> Types.ActivityReward.Credit(decode_monetary_amount(item))
+      (tag, item)      -> Types.ActivityReward.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_monetary_amount(value: Dynamic.Dynamic) -> Types.MonetaryAmount fails InvalidWire {
+  {
+    Types.MonetaryAmount(
+      amount: Types.GenericDouble(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "amount")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      unit: decode_currency_code(
+        Option.or_fail(without_null(wire_key(value, "unit")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_currency_code(value: Dynamic.Dynamic) -> Types.CurrencyCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "USD" -> Types.CurrencyCode.Usd
+      raw   -> Types.CurrencyCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_account_plan_state_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetAccountPlanStateResponse fails InvalidWire {
+  {
+    Types.GetAccountPlanStateResponse(
+      account_id: Types.AccountId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "accountId")), InvalidWire),
+        ),
+      ),
+      account_plan_type: decode_account_plan_type(
+        Option.or_fail(without_null(wire_key(value, "accountPlanType")), InvalidWire),
+      ),
+      account_plan_status: decode_account_plan_status(
+        Option.or_fail(without_null(wire_key(value, "accountPlanStatus")), InvalidWire),
+      ),
+      account_plan_remaining_credits: Option.map(
+        without_null(wire_key(value, "accountPlanRemainingCredits")),
+        |item| decode_monetary_amount(item),
+      ),
+      account_plan_expiration_date: Option.map(
+        without_null(wire_key(value, "accountPlanExpirationDate")),
+        |item| Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_account_plan_type(value: Dynamic.Dynamic) -> Types.AccountPlanType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "FREE" -> Types.AccountPlanType.Free
+      "PAID" -> Types.AccountPlanType.Paid
+      raw    -> Types.AccountPlanType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_account_plan_status(value: Dynamic.Dynamic) -> Types.AccountPlanStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NOT_STARTED" -> Types.AccountPlanStatus.NotStarted
+      "ACTIVE"      -> Types.AccountPlanStatus.Active
+      "EXPIRED"     -> Types.AccountPlanStatus.Expired
+      raw           -> Types.AccountPlanStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Types.GenericString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_free_tier_usage_response(value: Dynamic.Dynamic) -> Types.GetFreeTierUsageResponse
+  fails InvalidWire {
+  {
+    Types.GetFreeTierUsageResponse(
+      free_tier_usages: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "freeTierUsages")), InvalidWire)),
+        |x| decode_free_tier_usage(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_free_tier_usage(value: Dynamic.Dynamic) -> Types.FreeTierUsage fails InvalidWire {
+  {
+    Types.FreeTierUsage(
+      service: Option.map(
+        without_null(wire_key(value, "service")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      operation: Option.map(
+        without_null(wire_key(value, "operation")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      usage_type: Option.map(
+        without_null(wire_key(value, "usageType")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "region")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      actual_usage_amount: Types.GenericDouble(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "actualUsageAmount")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      forecasted_usage_amount: Types.GenericDouble(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "forecastedUsageAmount")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      limit: Types.GenericDouble(
+        value: Scalar.decode_float(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "limit")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      unit: Option.map(
+        without_null(wire_key(value, "unit")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+      free_tier_type: Option.map(
+        without_null(wire_key(value, "freeTierType")),
+        |item| Types.GenericString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_account_activities_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListAccountActivitiesResponse fails InvalidWire {
+  {
+    Types.ListAccountActivitiesResponse(
+      activities: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "activities")), InvalidWire)),
+        |x| decode_activity_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextPageToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_activity_summary(value: Dynamic.Dynamic) -> Types.ActivitySummary fails InvalidWire {
+  {
+    Types.ActivitySummary(
+      activity_id: Types.ActivityId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "activityId")), InvalidWire),
+        ),
+      ),
+      title: Types.GenericString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "title")), InvalidWire)),
+      ),
+      reward: decode_activity_reward(
+        Option.or_fail(without_null(wire_key(value, "reward")), InvalidWire),
+      ),
+      status: decode_activity_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_upgrade_account_plan_response(value: Dynamic.Dynamic) -> Types.UpgradeAccountPlanResponse
+  fails InvalidWire {
+  {
+    Types.UpgradeAccountPlanResponse(
+      account_id: Types.AccountId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "accountId")), InvalidWire),
+        ),
+      ),
+      account_plan_type: decode_account_plan_type(
+        Option.or_fail(without_null(wire_key(value, "accountPlanType")), InvalidWire),
+      ),
+      account_plan_status: decode_account_plan_status(
+        Option.or_fail(without_null(wire_key(value, "accountPlanStatus")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_account_activity(endpoint: String, input: Types.GetAccountActivityRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSFreeTierService", "GetAccountActivity", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_account_activity_request(input)),
+  )
+}
+
+fn request_get_account_plan_state(endpoint: String, input: Types.GetAccountPlanStateRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSFreeTierService", "GetAccountPlanState", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_account_plan_state_request(input)),
+  )
+}
+
+fn request_get_free_tier_usage(endpoint: String, input: Types.GetFreeTierUsageRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSFreeTierService", "GetFreeTierUsage", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_free_tier_usage_request(input)),
+  )
+}
+
+fn request_list_account_activities(endpoint: String, input: Types.ListAccountActivitiesRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSFreeTierService", "ListAccountActivities", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_account_activities_request(input)),
+  )
+}
+
+fn request_upgrade_account_plan(endpoint: String, input: Types.UpgradeAccountPlanRequest) {
+  headers = AwsJson.headers(AwsJson.Json10, "AWSFreeTierService", "UpgradeAccountPlan", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_upgrade_account_plan_request(input)),
+  )
+}
+
+pub opaque type AWSFreeTierServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSFreeTierServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSFreeTierServiceClientConfig(region:, credentials:)
+}
+
+pub handler AWSFreeTierServiceClient(config: AWSFreeTierServiceClientConfig): AWSFreeTierService {
+  init(config: AWSFreeTierServiceClientConfig) { Self(config: config) }
+
+  suspend fn get_account_activity(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAccountActivity", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_account_activity(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAccountActivity", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAccountActivity",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAccountActivity", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAccountActivity", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_account_activity_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetAccountActivity",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountActivity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountActivity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountActivity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountActivity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAccountActivity",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_account_plan_state(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAccountPlanState", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_account_plan_state(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAccountPlanState", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAccountPlanState",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAccountPlanState", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAccountPlanState", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_account_plan_state_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetAccountPlanState",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountPlanState",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountPlanState",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountPlanState",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountPlanState",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAccountPlanState",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAccountPlanState",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_free_tier_usage(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetFreeTierUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_free_tier_usage(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetFreeTierUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetFreeTierUsage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetFreeTierUsage", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetFreeTierUsage", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_free_tier_usage_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetFreeTierUsage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFreeTierUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFreeTierUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetFreeTierUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetFreeTierUsage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_account_activities(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListAccountActivities", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_account_activities(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListAccountActivities", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListAccountActivities",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListAccountActivities", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListAccountActivities", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_account_activities_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListAccountActivities",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListAccountActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListAccountActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListAccountActivities",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListAccountActivities",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn upgrade_account_plan(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpgradeAccountPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_upgrade_account_plan(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpgradeAccountPlan", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpgradeAccountPlan",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpgradeAccountPlan", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpgradeAccountPlan", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_upgrade_account_plan_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "UpgradeAccountPlan",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpgradeAccountPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpgradeAccountPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpgradeAccountPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpgradeAccountPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpgradeAccountPlan",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpgradeAccountPlan",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

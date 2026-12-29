@@ -1,0 +1,3118 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect DataPipeline {
+  suspend fn activate_pipeline(input: Types.ActivatePipelineInput) -> Types.ActivatePipelineOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn add_tags(input: Types.AddTagsInput) -> Types.AddTagsOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn create_pipeline(input: Types.CreatePipelineInput) -> Types.CreatePipelineOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | ClientError
+  suspend fn deactivate_pipeline(
+    input: Types.DeactivatePipelineInput,
+  ) -> Types.DeactivatePipelineOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn delete_pipeline(input: Types.DeletePipelineInput) -> ()
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineNotFoundException | ClientError
+  suspend fn describe_objects(input: Types.DescribeObjectsInput) -> Types.DescribeObjectsOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn describe_pipelines(
+    input: Types.DescribePipelinesInput,
+  ) -> Types.DescribePipelinesOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn evaluate_expression(
+    input: Types.EvaluateExpressionInput,
+  ) -> Types.EvaluateExpressionOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | Types.TaskNotFoundException | ClientError
+  suspend fn get_pipeline_definition(
+    input: Types.GetPipelineDefinitionInput,
+  ) -> Types.GetPipelineDefinitionOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn list_pipelines(input: Types.ListPipelinesInput) -> Types.ListPipelinesOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | ClientError
+  suspend fn poll_for_task(input: Types.PollForTaskInput) -> Types.PollForTaskOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.TaskNotFoundException | ClientError
+  suspend fn put_pipeline_definition(
+    input: Types.PutPipelineDefinitionInput,
+  ) -> Types.PutPipelineDefinitionOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn query_objects(input: Types.QueryObjectsInput) -> Types.QueryObjectsOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn remove_tags(input: Types.RemoveTagsInput) -> Types.RemoveTagsOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn report_task_progress(
+    input: Types.ReportTaskProgressInput,
+  ) -> Types.ReportTaskProgressOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | Types.TaskNotFoundException | ClientError
+  suspend fn report_task_runner_heartbeat(
+    input: Types.ReportTaskRunnerHeartbeatInput,
+  ) -> Types.ReportTaskRunnerHeartbeatOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | ClientError
+  suspend fn set_status(input: Types.SetStatusInput) -> ()
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+  suspend fn set_task_status(input: Types.SetTaskStatusInput) -> Types.SetTaskStatusOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | Types.TaskNotFoundException | ClientError
+  suspend fn validate_pipeline_definition(
+    input: Types.ValidatePipelineDefinitionInput,
+  ) -> Types.ValidatePipelineDefinitionOutput
+    fails Types.InternalServiceError | Types.InvalidRequestException | Types.PipelineDeletedException | Types.PipelineNotFoundException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://datapipeline-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://datapipeline-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://datapipeline.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://datapipeline.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "datapipeline",
+    region,
+    parameters,
+  )
+}
+
+fn encode_activate_pipeline_input(value: Types.ActivatePipelineInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+          Option.map(
+            value.parameter_values,
+            |item| (
+              "parameterValues",
+              Dynamic.Items(List.map(item, |x| encode_parameter_value(x))),
+            ),
+          ),
+          Option.map(
+            value.start_timestamp,
+            |item| (
+              "startTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_parameter_value(value: Types.ParameterValue) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("id", Dynamic.Text(value.id.value))),
+        Some(("stringValue", Dynamic.Text(value.string_value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_add_tags_input(value: Types.AddTagsInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+          Option.map(value.tags, |item| ("tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("key", Dynamic.Text(value.key.value))),
+        Some(("value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_create_pipeline_input(value: Types.CreatePipelineInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.name, |item| ("name", Dynamic.Text(item.value))),
+          Option.map(value.unique_id, |item| ("uniqueId", Dynamic.Text(item.value))),
+          Option.map(value.description, |item| ("description", Dynamic.Text(item))),
+          Option.map(value.tags, |item| ("tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_deactivate_pipeline_input(value: Types.DeactivatePipelineInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(value.cancel_active, |item| ("cancelActive", Dynamic.Bool(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_delete_pipeline_input(value: Types.DeletePipelineInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_objects_input(value: Types.DescribeObjectsInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(
+          value.object_ids,
+          |item| ("objectIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.evaluate_expressions,
+          |item| ("evaluateExpressions", Dynamic.Bool(item.value)),
+        ),
+        Option.map(value.marker, |item| ("marker", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_pipelines_input(value: Types.DescribePipelinesInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.pipeline_ids,
+          |item| ("pipelineIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_evaluate_expression_input(value: Types.EvaluateExpressionInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(value.object_id, |item| ("objectId", Dynamic.Text(item.value))),
+        Option.map(value.expression, |item| ("expression", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_pipeline_definition_input(value: Types.GetPipelineDefinitionInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(value.version, |item| ("version", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_pipelines_input(value: Types.ListPipelinesInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.marker, |item| ("marker", Dynamic.Text(item)))], |pair| pair),
+  )
+}
+
+fn encode_poll_for_task_input(value: Types.PollForTaskInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.worker_group, |item| ("workerGroup", Dynamic.Text(item))),
+          Option.map(value.hostname, |item| ("hostname", Dynamic.Text(item.value))),
+          Option.map(
+            value.instance_identity,
+            |item| ("instanceIdentity", encode_instance_identity(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_instance_identity(value: Types.InstanceIdentity) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.document, |item| ("document", Dynamic.Text(item))),
+        Option.map(value.signature, |item| ("signature", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_put_pipeline_definition_input(value: Types.PutPipelineDefinitionInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+          Option.map(
+            value.pipeline_objects,
+            |item| (
+              "pipelineObjects",
+              Dynamic.Items(List.map(item, |x| encode_pipeline_object(x))),
+            ),
+          ),
+          Option.map(
+            value.parameter_objects,
+            |item| (
+              "parameterObjects",
+              Dynamic.Items(List.map(item, |x| encode_parameter_object(x))),
+            ),
+          ),
+          Option.map(
+            value.parameter_values,
+            |item| (
+              "parameterValues",
+              Dynamic.Items(List.map(item, |x| encode_parameter_value(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_pipeline_object(value: Types.PipelineObject) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("id", Dynamic.Text(value.id.value))),
+          Some(("name", Dynamic.Text(value.name.value))),
+          Some(("fields", Dynamic.Items(List.map(value.fields, |x| encode_field(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_field(value: Types.Field) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("key", Dynamic.Text(value.key.value))),
+        Option.map(value.string_value, |item| ("stringValue", Dynamic.Text(item.value))),
+        Option.map(value.ref_value, |item| ("refValue", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_parameter_object(value: Types.ParameterObject) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("id", Dynamic.Text(value.id.value))),
+          Some(
+            (
+              "attributes",
+              Dynamic.Items(List.map(value.attributes, |x| encode_parameter_attribute(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_parameter_attribute(value: Types.ParameterAttribute) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("key", Dynamic.Text(value.key.value))),
+        Some(("stringValue", Dynamic.Text(value.string_value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_query_objects_input(value: Types.QueryObjectsInput) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+          Option.map(value.query, |item| ("query", encode_query(item))),
+          Option.map(value.sphere, |item| ("sphere", Dynamic.Text(item))),
+          Option.map(value.marker, |item| ("marker", Dynamic.Text(item))),
+          Option.map(value.limit, |item| ("limit", Dynamic.Number(Number.from_int(item)))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_query(value: Types.Query) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.selectors,
+            |item| ("selectors", Dynamic.Items(List.map(item, |x| encode_selector(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_selector(value: Types.Selector) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.field_name, |item| ("fieldName", Dynamic.Text(item))),
+          Option.map(value.operator, |item| ("operator", encode_operator(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_operator(value: Types.Operator) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.type_value, |item| ("type", encode_operator_type(item))),
+        Option.map(
+          value.values,
+          |item| ("values", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_operator_type(value: Types.OperatorType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.OperatorType.EqualValue         -> Dynamic.Text("EQ")
+    Types.OperatorType.ReferenceEqual     -> Dynamic.Text("REF_EQ")
+    Types.OperatorType.LessThanOrEqual    -> Dynamic.Text("LE")
+    Types.OperatorType.GreaterThanOrEqual -> Dynamic.Text("GE")
+    Types.OperatorType.Between            -> Dynamic.Text("BETWEEN")
+    Types.OperatorType.Unknown(raw)       -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_remove_tags_input(value: Types.RemoveTagsInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(
+          value.tag_keys,
+          |item| ("tagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_report_task_progress_input(value: Types.ReportTaskProgressInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.task_id, |item| ("taskId", Dynamic.Text(item.value))),
+          Option.map(
+            value.fields,
+            |item| ("fields", Dynamic.Items(List.map(item, |x| encode_field(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_report_task_runner_heartbeat_input(
+  value: Types.ReportTaskRunnerHeartbeatInput,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.taskrunner_id, |item| ("taskrunnerId", Dynamic.Text(item.value))),
+        Option.map(value.worker_group, |item| ("workerGroup", Dynamic.Text(item))),
+        Option.map(value.hostname, |item| ("hostname", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_set_status_input(value: Types.SetStatusInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+        Option.map(
+          value.object_ids,
+          |item| ("objectIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(value.status, |item| ("status", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_set_task_status_input(value: Types.SetTaskStatusInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.task_id, |item| ("taskId", Dynamic.Text(item.value))),
+        Option.map(value.task_status, |item| ("taskStatus", encode_task_status(item))),
+        Option.map(value.error_id, |item| ("errorId", Dynamic.Text(item))),
+        Option.map(value.error_message, |item| ("errorMessage", Dynamic.Text(item.value))),
+        Option.map(value.error_stack_trace, |item| ("errorStackTrace", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_task_status(value: Types.TaskStatus) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TaskStatus.Finished     -> Dynamic.Text("FINISHED")
+    Types.TaskStatus.Failed       -> Dynamic.Text("FAILED")
+    Types.TaskStatus.FalseValue   -> Dynamic.Text("FALSE")
+    Types.TaskStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_validate_pipeline_definition_input(
+  value: Types.ValidatePipelineDefinitionInput,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.pipeline_id, |item| ("pipelineId", Dynamic.Text(item.value))),
+          Option.map(
+            value.pipeline_objects,
+            |item| (
+              "pipelineObjects",
+              Dynamic.Items(List.map(item, |x| encode_pipeline_object(x))),
+            ),
+          ),
+          Option.map(
+            value.parameter_objects,
+            |item| (
+              "parameterObjects",
+              Dynamic.Items(List.map(item, |x| encode_parameter_object(x))),
+            ),
+          ),
+          Option.map(
+            value.parameter_values,
+            |item| (
+              "parameterValues",
+              Dynamic.Items(List.map(item, |x| encode_parameter_value(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_error(value: Dynamic.Dynamic) -> Types.InternalServiceError
+  fails InvalidWire {
+  {
+    Types.InternalServiceError(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipeline_deleted_exception(value: Dynamic.Dynamic) -> Types.PipelineDeletedException
+  fails InvalidWire {
+  {
+    Types.PipelineDeletedException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipeline_not_found_exception(value: Dynamic.Dynamic) -> Types.PipelineNotFoundException
+  fails InvalidWire {
+  {
+    Types.PipelineNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_pipeline_output(value: Dynamic.Dynamic) -> Types.CreatePipelineOutput
+  fails InvalidWire {
+  {
+    Types.CreatePipelineOutput(
+      pipeline_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "pipelineId")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_objects_output(value: Dynamic.Dynamic) -> Types.DescribeObjectsOutput
+  fails InvalidWire {
+  {
+    Types.DescribeObjectsOutput(
+      pipeline_objects: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "pipelineObjects")), InvalidWire)),
+        |x| decode_pipeline_object(x),
+      ),
+      marker: Option.map(without_null(wire_key(value, "marker")), |item| Dynamic.string(item)),
+      has_more_results: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "hasMoreResults")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipeline_object(value: Dynamic.Dynamic) -> Types.PipelineObject fails InvalidWire {
+  {
+    Types.PipelineObject(
+      id: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      name: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      fields: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "fields")), InvalidWire)),
+        |x| decode_field(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_field(value: Dynamic.Dynamic) -> Types.Field fails InvalidWire {
+  {
+    Types.Field(
+      key: Types.FieldNameString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "key")), InvalidWire)),
+      ),
+      string_value: Option.map(
+        without_null(wire_key(value, "stringValue")),
+        |item| Types.FieldStringValue(value: Dynamic.string(item)),
+      ),
+      ref_value: Option.map(
+        without_null(wire_key(value, "refValue")),
+        |item| Types.FieldNameString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_pipelines_output(value: Dynamic.Dynamic) -> Types.DescribePipelinesOutput
+  fails InvalidWire {
+  {
+    Types.DescribePipelinesOutput(
+      pipeline_description_list: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "pipelineDescriptionList")), InvalidWire),
+        ),
+        |x| decode_pipeline_description(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipeline_description(value: Dynamic.Dynamic) -> Types.PipelineDescription
+  fails InvalidWire {
+  {
+    Types.PipelineDescription(
+      pipeline_id: Types.Id(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "pipelineId")), InvalidWire),
+        ),
+      ),
+      name: Types.Id(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      fields: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "fields")), InvalidWire)),
+        |x| decode_field(x),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Dynamic.string(item),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_evaluate_expression_output(value: Dynamic.Dynamic) -> Types.EvaluateExpressionOutput
+  fails InvalidWire {
+  {
+    Types.EvaluateExpressionOutput(
+      evaluated_expression: Types.LongString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "evaluatedExpression")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_task_not_found_exception(value: Dynamic.Dynamic) -> Types.TaskNotFoundException
+  fails InvalidWire {
+  {
+    Types.TaskNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_pipeline_definition_output(
+  value: Dynamic.Dynamic,
+) -> Types.GetPipelineDefinitionOutput fails InvalidWire {
+  {
+    Types.GetPipelineDefinitionOutput(
+      pipeline_objects: Option.map(
+        without_null(wire_key(value, "pipelineObjects")),
+        |item| List.map(wire_items(item), |x| decode_pipeline_object(x)),
+      ),
+      parameter_objects: Option.map(
+        without_null(wire_key(value, "parameterObjects")),
+        |item| List.map(wire_items(item), |x| decode_parameter_object(x)),
+      ),
+      parameter_values: Option.map(
+        without_null(wire_key(value, "parameterValues")),
+        |item| List.map(wire_items(item), |x| decode_parameter_value(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameter_object(value: Dynamic.Dynamic) -> Types.ParameterObject fails InvalidWire {
+  {
+    Types.ParameterObject(
+      id: Types.FieldNameString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      attributes: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "attributes")), InvalidWire)),
+        |x| decode_parameter_attribute(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameter_attribute(value: Dynamic.Dynamic) -> Types.ParameterAttribute
+  fails InvalidWire {
+  {
+    Types.ParameterAttribute(
+      key: Types.AttributeNameString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "key")), InvalidWire)),
+      ),
+      string_value: Types.AttributeValueString(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "stringValue")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameter_value(value: Dynamic.Dynamic) -> Types.ParameterValue fails InvalidWire {
+  {
+    Types.ParameterValue(
+      id: Types.FieldNameString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "id")), InvalidWire)),
+      ),
+      string_value: Types.FieldStringValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "stringValue")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_pipelines_output(value: Dynamic.Dynamic) -> Types.ListPipelinesOutput
+  fails InvalidWire {
+  {
+    Types.ListPipelinesOutput(
+      pipeline_id_list: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "pipelineIdList")), InvalidWire)),
+        |x| decode_pipeline_id_name(x),
+      ),
+      marker: Option.map(without_null(wire_key(value, "marker")), |item| Dynamic.string(item)),
+      has_more_results: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "hasMoreResults")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipeline_id_name(value: Dynamic.Dynamic) -> Types.PipelineIdName fails InvalidWire {
+  {
+    Types.PipelineIdName(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "name")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_poll_for_task_output(value: Dynamic.Dynamic) -> Types.PollForTaskOutput
+  fails InvalidWire {
+  {
+    Types.PollForTaskOutput(
+      task_object: Option.map(
+        without_null(wire_key(value, "taskObject")),
+        |item| decode_task_object(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_task_object(value: Dynamic.Dynamic) -> Types.TaskObject fails InvalidWire {
+  {
+    Types.TaskObject(
+      task_id: Option.map(
+        without_null(wire_key(value, "taskId")),
+        |item| Types.TaskId(value: Dynamic.string(item)),
+      ),
+      pipeline_id: Option.map(
+        without_null(wire_key(value, "pipelineId")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+      attempt_id: Option.map(
+        without_null(wire_key(value, "attemptId")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+      objects: Option.map(
+        without_null(wire_key(value, "objects")),
+        |item| Map.map_values(wire_fields(item), |x| decode_pipeline_object(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_put_pipeline_definition_output(
+  value: Dynamic.Dynamic,
+) -> Types.PutPipelineDefinitionOutput fails InvalidWire {
+  {
+    Types.PutPipelineDefinitionOutput(
+      validation_errors: Option.map(
+        without_null(wire_key(value, "validationErrors")),
+        |item| List.map(wire_items(item), |x| decode_validation_error(x)),
+      ),
+      validation_warnings: Option.map(
+        without_null(wire_key(value, "validationWarnings")),
+        |item| List.map(wire_items(item), |x| decode_validation_warning(x)),
+      ),
+      errored: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "errored")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_error(value: Dynamic.Dynamic) -> Types.ValidationError fails InvalidWire {
+  {
+    Types.ValidationError(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+      errors: Option.map(
+        without_null(wire_key(value, "errors")),
+        |item| List.map(wire_items(item), |x| Types.ValidationMessage(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_warning(value: Dynamic.Dynamic) -> Types.ValidationWarning fails InvalidWire {
+  {
+    Types.ValidationWarning(
+      id: Option.map(
+        without_null(wire_key(value, "id")),
+        |item| Types.Id(value: Dynamic.string(item)),
+      ),
+      warnings: Option.map(
+        without_null(wire_key(value, "warnings")),
+        |item| List.map(wire_items(item), |x| Types.ValidationMessage(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_objects_output(value: Dynamic.Dynamic) -> Types.QueryObjectsOutput
+  fails InvalidWire {
+  {
+    Types.QueryObjectsOutput(
+      ids: Option.map(
+        without_null(wire_key(value, "ids")),
+        |item| List.map(wire_items(item), |x| Types.Id(value: Dynamic.string(x))),
+      ),
+      marker: Option.map(without_null(wire_key(value, "marker")), |item| Dynamic.string(item)),
+      has_more_results: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "hasMoreResults")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_task_progress_output(value: Dynamic.Dynamic) -> Types.ReportTaskProgressOutput
+  fails InvalidWire {
+  {
+    Types.ReportTaskProgressOutput(
+      canceled: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "canceled")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_report_task_runner_heartbeat_output(
+  value: Dynamic.Dynamic,
+) -> Types.ReportTaskRunnerHeartbeatOutput fails InvalidWire {
+  {
+    Types.ReportTaskRunnerHeartbeatOutput(
+      terminate: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "terminate")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validate_pipeline_definition_output(
+  value: Dynamic.Dynamic,
+) -> Types.ValidatePipelineDefinitionOutput fails InvalidWire {
+  {
+    Types.ValidatePipelineDefinitionOutput(
+      validation_errors: Option.map(
+        without_null(wire_key(value, "validationErrors")),
+        |item| List.map(wire_items(item), |x| decode_validation_error(x)),
+      ),
+      validation_warnings: Option.map(
+        without_null(wire_key(value, "validationWarnings")),
+        |item| List.map(wire_items(item), |x| decode_validation_warning(x)),
+      ),
+      errored: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "errored")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_activate_pipeline(endpoint: String, input: Types.ActivatePipelineInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "ActivatePipeline", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_activate_pipeline_input(input)),
+  )
+}
+
+fn request_add_tags(endpoint: String, input: Types.AddTagsInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "AddTags", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_add_tags_input(input)),
+  )
+}
+
+fn request_create_pipeline(endpoint: String, input: Types.CreatePipelineInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "CreatePipeline", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_create_pipeline_input(input)),
+  )
+}
+
+fn request_deactivate_pipeline(endpoint: String, input: Types.DeactivatePipelineInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "DeactivatePipeline", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_deactivate_pipeline_input(input)),
+  )
+}
+
+fn request_delete_pipeline(endpoint: String, input: Types.DeletePipelineInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "DeletePipeline", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_delete_pipeline_input(input)),
+  )
+}
+
+fn request_describe_objects(endpoint: String, input: Types.DescribeObjectsInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "DescribeObjects", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_objects_input(input)),
+  )
+}
+
+fn request_describe_pipelines(endpoint: String, input: Types.DescribePipelinesInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "DescribePipelines", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_pipelines_input(input)),
+  )
+}
+
+fn request_evaluate_expression(endpoint: String, input: Types.EvaluateExpressionInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "EvaluateExpression", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_evaluate_expression_input(input)),
+  )
+}
+
+fn request_get_pipeline_definition(endpoint: String, input: Types.GetPipelineDefinitionInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "GetPipelineDefinition", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_pipeline_definition_input(input)),
+  )
+}
+
+fn request_list_pipelines(endpoint: String, input: Types.ListPipelinesInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "ListPipelines", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_pipelines_input(input)),
+  )
+}
+
+fn request_poll_for_task(endpoint: String, input: Types.PollForTaskInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "PollForTask", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_poll_for_task_input(input)),
+  )
+}
+
+fn request_put_pipeline_definition(endpoint: String, input: Types.PutPipelineDefinitionInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "PutPipelineDefinition", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_put_pipeline_definition_input(input)),
+  )
+}
+
+fn request_query_objects(endpoint: String, input: Types.QueryObjectsInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "QueryObjects", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_query_objects_input(input)),
+  )
+}
+
+fn request_remove_tags(endpoint: String, input: Types.RemoveTagsInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "RemoveTags", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_remove_tags_input(input)),
+  )
+}
+
+fn request_report_task_progress(endpoint: String, input: Types.ReportTaskProgressInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "ReportTaskProgress", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_report_task_progress_input(input)),
+  )
+}
+
+fn request_report_task_runner_heartbeat(
+  endpoint: String,
+  input: Types.ReportTaskRunnerHeartbeatInput,
+) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "ReportTaskRunnerHeartbeat", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_report_task_runner_heartbeat_input(input)),
+  )
+}
+
+fn request_set_status(endpoint: String, input: Types.SetStatusInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "SetStatus", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_set_status_input(input)),
+  )
+}
+
+fn request_set_task_status(endpoint: String, input: Types.SetTaskStatusInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "SetTaskStatus", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_set_task_status_input(input)),
+  )
+}
+
+fn request_validate_pipeline_definition(
+  endpoint: String,
+  input: Types.ValidatePipelineDefinitionInput,
+) {
+  headers = AwsJson.headers(AwsJson.Json11, "DataPipeline", "ValidatePipelineDefinition", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_validate_pipeline_definition_input(input)),
+  )
+}
+
+pub opaque type DataPipelineClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> DataPipelineClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  DataPipelineClientConfig(region:, credentials:)
+}
+
+pub handler DataPipelineClient(config: DataPipelineClientConfig): DataPipeline {
+  init(config: DataPipelineClientConfig) { Self(config: config) }
+
+  suspend fn activate_pipeline(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ActivatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_activate_pipeline(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ActivatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ActivatePipeline",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ActivatePipeline", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ActivatePipeline", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.ActivatePipelineOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ActivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ActivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ActivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ActivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ActivatePipeline",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn add_tags(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "AddTags", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_add_tags(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "AddTags", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "AddTags",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "AddTags", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "AddTags", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.AddTagsOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "AddTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "AddTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AddTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AddTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "AddTags",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_pipeline(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_pipeline(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreatePipeline",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreatePipeline", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreatePipeline", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_pipeline_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreatePipeline",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreatePipeline",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn deactivate_pipeline(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeactivatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_deactivate_pipeline(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeactivatePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeactivatePipeline",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeactivatePipeline", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeactivatePipeline", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeactivatePipelineOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeactivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeactivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeactivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeactivatePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeactivatePipeline",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_pipeline(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeletePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_pipeline(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeletePipeline", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeletePipeline",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeletePipeline", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeletePipeline", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipeline",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeletePipeline",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_objects(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeObjects", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_objects(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeObjects", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeObjects",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeObjects", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeObjects", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_objects_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeObjects",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeObjects",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_pipelines(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribePipelines", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_pipelines(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribePipelines", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribePipelines",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribePipelines", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribePipelines", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_pipelines_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribePipelines",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribePipelines",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn evaluate_expression(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "EvaluateExpression", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_evaluate_expression(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "EvaluateExpression", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "EvaluateExpression",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "EvaluateExpression", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "EvaluateExpression", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_evaluate_expression_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "EvaluateExpression",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EvaluateExpression",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EvaluateExpression",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "EvaluateExpression",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "EvaluateExpression",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TaskNotFoundException") -> {
+          modeled = decode_task_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "EvaluateExpression",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "EvaluateExpression",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_pipeline_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetPipelineDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_pipeline_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetPipelineDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetPipelineDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetPipelineDefinition", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetPipelineDefinition", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_pipeline_definition_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetPipelineDefinition",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetPipelineDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_pipelines(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListPipelines", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_pipelines(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListPipelines", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListPipelines",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListPipelines", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListPipelines", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_pipelines_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListPipelines",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPipelines",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListPipelines",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn poll_for_task(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PollForTask", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_poll_for_task(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PollForTask", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PollForTask",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "PollForTask", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PollForTask", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_poll_for_task_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "PollForTask",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PollForTask",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PollForTask",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TaskNotFoundException") -> {
+          modeled = decode_task_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PollForTask",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PollForTask",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn put_pipeline_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "PutPipelineDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_put_pipeline_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "PutPipelineDefinition", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "PutPipelineDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "PutPipelineDefinition", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "PutPipelineDefinition", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_put_pipeline_definition_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "PutPipelineDefinition",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "PutPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "PutPipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "PutPipelineDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn query_objects(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "QueryObjects", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_query_objects(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "QueryObjects", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "QueryObjects",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "QueryObjects", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "QueryObjects", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_query_objects_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "QueryObjects",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "QueryObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "QueryObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "QueryObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "QueryObjects",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "QueryObjects",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn remove_tags(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "RemoveTags", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_remove_tags(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "RemoveTags", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "RemoveTags",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "RemoveTags", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "RemoveTags", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.RemoveTagsOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RemoveTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RemoveTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RemoveTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RemoveTags",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RemoveTags",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn report_task_progress(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ReportTaskProgress", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_report_task_progress(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ReportTaskProgress", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ReportTaskProgress",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ReportTaskProgress", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ReportTaskProgress", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_report_task_progress_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ReportTaskProgress",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskProgress",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskProgress",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskProgress",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskProgress",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TaskNotFoundException") -> {
+          modeled = decode_task_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskProgress",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ReportTaskProgress",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn report_task_runner_heartbeat(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ReportTaskRunnerHeartbeat",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_report_task_runner_heartbeat(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ReportTaskRunnerHeartbeat",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ReportTaskRunnerHeartbeat",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ReportTaskRunnerHeartbeat", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ReportTaskRunnerHeartbeat",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_report_task_runner_heartbeat_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ReportTaskRunnerHeartbeat",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskRunnerHeartbeat",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ReportTaskRunnerHeartbeat",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ReportTaskRunnerHeartbeat",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn set_status(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SetStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_set_status(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SetStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SetStatus",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SetStatus", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SetStatus", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      resume(())
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SetStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SetStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SetStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SetStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SetStatus",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn set_task_status(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SetTaskStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_set_task_status(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SetTaskStatus", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SetTaskStatus",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "SetTaskStatus", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SetTaskStatus", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.SetTaskStatusOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SetTaskStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SetTaskStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SetTaskStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "SetTaskStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TaskNotFoundException") -> {
+          modeled = decode_task_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SetTaskStatus",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SetTaskStatus",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn validate_pipeline_definition(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_validate_pipeline_definition(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ValidatePipelineDefinition",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_validate_pipeline_definition_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServiceError") -> {
+          modeled = decode_internal_service_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ValidatePipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ValidatePipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineDeletedException") -> {
+          modeled = decode_pipeline_deleted_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ValidatePipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PipelineNotFoundException") -> {
+          modeled = decode_pipeline_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ValidatePipelineDefinition",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ValidatePipelineDefinition",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

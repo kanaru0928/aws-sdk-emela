@@ -1,0 +1,4280 @@
+import XmlEmela
+import SmithyEmelaRuntime.Protocol.RestXml
+import SmithyEmelaRuntime.Protocol.Query
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSSecurityTokenServiceV20110615 {
+  suspend fn assume_role(input: Types.AssumeRoleRequest) -> Types.AssumeRoleResponse
+    fails Types.ExpiredTokenException | Types.InvalidContextAssertionException | Types.MalformedPolicyDocumentException | Types.PackedPolicyTooLargeException | Types.RegionDisabledException | ClientError
+  suspend fn assume_role_with_saml(
+    input: Types.AssumeRoleWithSamlRequest,
+  ) -> Types.AssumeRoleWithSamlResponse
+    fails Types.ExpiredTokenException | Types.IdpRejectedClaimException | Types.InvalidIdentityTokenException | Types.MalformedPolicyDocumentException | Types.PackedPolicyTooLargeException | Types.RegionDisabledException | ClientError
+  suspend fn assume_role_with_web_identity(
+    input: Types.AssumeRoleWithWebIdentityRequest,
+  ) -> Types.AssumeRoleWithWebIdentityResponse
+    fails Types.ExpiredTokenException | Types.IdpCommunicationErrorException | Types.IdpRejectedClaimException | Types.InvalidIdentityTokenException | Types.MalformedPolicyDocumentException | Types.PackedPolicyTooLargeException | Types.RegionDisabledException | ClientError
+  suspend fn assume_root(input: Types.AssumeRootRequest) -> Types.AssumeRootResponse
+    fails Types.ExpiredTokenException | Types.RegionDisabledException | ClientError
+  suspend fn decode_authorization_message(
+    input: Types.DecodeAuthorizationMessageRequest,
+  ) -> Types.DecodeAuthorizationMessageResponse
+    fails Types.InvalidAuthorizationMessageException | ClientError
+  suspend fn get_access_key_info(
+    input: Types.GetAccessKeyInfoRequest,
+  ) -> Types.GetAccessKeyInfoResponse
+    fails ClientError
+  suspend fn get_caller_identity(
+    input: Types.GetCallerIdentityRequest,
+  ) -> Types.GetCallerIdentityResponse
+    fails ClientError
+  suspend fn get_certificate(input: Types.GetCertificateRequest) -> Types.GetCertificateResponse
+    fails Types.MalformedCertificateSigningRequestException | Types.RegionalSignerUnavailableException | Types.SignerNotConfiguredException | ClientError
+  suspend fn get_delegated_access_token(
+    input: Types.GetDelegatedAccessTokenRequest,
+  ) -> Types.GetDelegatedAccessTokenResponse
+    fails Types.ExpiredTradeInTokenException | Types.PackedPolicyTooLargeException | Types.RegionDisabledException | ClientError
+  suspend fn get_federation_token(
+    input: Types.GetFederationTokenRequest,
+  ) -> Types.GetFederationTokenResponse
+    fails Types.MalformedPolicyDocumentException | Types.PackedPolicyTooLargeException | Types.RegionDisabledException | ClientError
+  suspend fn get_scoped_credentials(
+    input: Types.GetScopedCredentialsRequest,
+  ) -> Types.GetScopedCredentialsResponse
+    fails Types.InsufficientSessionLifetimeException | Types.InvalidSubjectCredentialsException | Types.MalformedPolicyDocumentException | Types.PackedPolicyTooLargeException | ClientError
+  suspend fn get_session_token(input: Types.GetSessionTokenRequest) -> Types.GetSessionTokenResponse
+    fails Types.RegionDisabledException | ClientError
+  suspend fn get_trust_bundles(input: Types.GetTrustBundlesRequest) -> Types.GetTrustBundlesResponse
+    fails Types.ResourceNotFoundException | ClientError
+  suspend fn get_web_identity_token(
+    input: Types.GetWebIdentityTokenRequest,
+  ) -> Types.GetWebIdentityTokenResponse
+    fails Types.JwtPayloadSizeExceededException | Types.OutboundWebIdentityFederationDisabledException | Types.RegionalSignerUnavailableException | Types.SessionDurationEscalationException | Types.SignerNotConfiguredException | ClientError
+  suspend fn issue_workload_identity_context(
+    input: Types.IssueWorkloadIdentityContextRequest,
+  ) -> Types.IssueWorkloadIdentityContextResponse
+    fails Types.InvalidAttestationDocumentException | Types.InvalidWorkloadIdentityConfigurationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+type XmlField(
+  key: String,
+  local: String,
+  uri: Option[String],
+  attribute: Bool,
+  flat: Bool,
+  shape: fn() -> XmlShape,
+)
+
+enum XmlShape {
+  RecordFields(List[XmlField])
+  ChoiceFields(List[XmlField])
+  SequenceField(XmlField)
+  DictionaryFields(XmlField, XmlField)
+  ScalarText
+  ScalarNumber
+  ScalarBool
+  ScalarFloat
+}
+
+fn xml_limits() {
+  XmlEmela.Limits(max_bytes: 16777216, max_depth: 128)
+}
+
+fn xml_parse(body: Bytes.Bytes) {
+  if Bytes.size(body) > 16777216 { fail InvalidWire }
+  XmlEmela.parse_resolved(Option.or_fail(Bytes.decode_utf8(body), InvalidWire), xml_limits())
+}
+
+fn xml_text(node: XmlEmela.ResolvedElement) {
+  String.concat(
+    List.map(
+      node.children,
+      |part| part match {
+        XmlEmela.ResolvedText(text) -> text
+        _                           -> fail InvalidWire
+      },
+    ),
+  )
+}
+
+fn xml_children(node: XmlEmela.ResolvedElement) {
+  List.filter_map(
+    node.children,
+    |part| part match {
+      XmlEmela.ResolvedChild(child)                             -> Some(child)
+      XmlEmela.ResolvedText(text) where String.trim(text) == "" -> None
+      _                                                         -> fail InvalidWire
+    },
+  )
+}
+
+fn xml_scalar(text: String, shape: XmlShape) {
+  shape match {
+    ScalarText   -> Dynamic.Text(text)
+    ScalarBool   -> Dynamic.Bool(Dynamic.bool(Json.parse(text)))
+    ScalarNumber -> Dynamic.Number(Number.parse(text))
+    ScalarFloat -> Number.parse(text) match {
+      n -> Dynamic.Number(n)
+    } escape { _ -> Dynamic.Text(text) }
+    _            -> fail InvalidWire
+  }
+}
+
+fn xml_one(nodes: List[XmlEmela.ResolvedElement]) {
+  nodes match {
+    [node] -> node
+    _      -> fail InvalidWire
+  }
+}
+
+fn xml_name(field: XmlField, inherited: String) {
+  XmlEmela.Name(Option.or(field.uri, inherited), field.local)
+}
+
+fn xml_match(parent: XmlEmela.ResolvedElement, field: XmlField) {
+  RestXml.children(parent, field.local, field.uri)
+}
+
+fn xml_pairs(nodes: List[XmlEmela.ResolvedElement], key: XmlField, val: XmlField) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    pairs = List.map(nodes, |entry| {
+      name = xml_text(xml_one(xml_match(entry, key)))
+      item = xml_read(xml_one(xml_match(entry, val)), val.shape())
+      (name, item)
+    })
+    if Map.size(Map.from_list(pairs)) != List.length(pairs) { fail InvalidWire }
+    Dynamic.object(pairs)
+  } escape { _ -> fail InvalidWire }
+}
+
+fn xml_read_field(node: XmlEmela.ResolvedElement, field: XmlField) -> Option[Dynamic.Dynamic]
+  fails InvalidWire {
+  {
+    shape = field.shape()
+    if field.attribute {
+      Option.map(Map.get(node.attributes, xml_name(field, "")), |text| xml_scalar(text, shape))
+    } else {
+      nodes = xml_match(node, field)
+      if List.is_empty(nodes) {
+        None
+      } else {
+        Some(
+          shape match {
+            SequenceField(entry) where field.flat -> Dynamic.Items(
+              List.map(nodes, |n| xml_read(n, entry.shape())),
+            )
+            DictionaryFields(k, v) where field.flat -> xml_pairs(nodes, k, v)
+            _ -> xml_read(xml_one(nodes), shape)
+          },
+        )
+      }
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn xml_read(node: XmlEmela.ResolvedElement, shape: XmlShape) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    shape match {
+      RecordFields(fields) -> {
+        _ = xml_children(node)
+        Dynamic.object(
+          List.filter_map(fields, |f| Option.map(xml_read_field(node, f), |v| (f.key, v))),
+        )
+      }
+      ChoiceFields(fields) -> {
+        child = xml_one(xml_children(node))
+        List.find(fields, |f| f.local == child.name.local) match {
+          Some(f) -> Dynamic.object([(f.key, xml_read(child, f.shape()))])
+          None -> Dynamic.object(
+            [
+              (
+                child.name.local,
+                Dynamic.Binary(Bytes.encode_utf8(XmlEmela.write(child, xml_limits()))),
+              ),
+            ],
+          )
+        }
+      }
+      SequenceField(entry) -> Dynamic.Items(
+        List.map(xml_match(node, entry), |n| xml_read(n, entry.shape())),
+      )
+      DictionaryFields(k, v) -> xml_pairs(RestXml.children(node, "entry", None), k, v)
+      _ -> xml_scalar(xml_text(node), shape)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn xml_emit_fields(
+  fields: List[XmlField],
+  value: Dynamic.Dynamic,
+  uri: String,
+) -> List[XmlEmela.ResolvedNode] fails InvalidWire {
+  List.flat_map(
+    fields,
+    |f| wire_key(value, f.key) match {
+      None                      -> []
+      Some(_) where f.attribute -> []
+      Some(v) -> {
+        name = xml_name(f, uri)
+        shape = f.shape()
+        shape match {
+          SequenceField(entry) where f.flat -> List.map(
+            wire_items(v),
+            |item| xml_emit(name, item, entry.shape()),
+          )
+          DictionaryFields(k, val) where f.flat -> xml_entries(name, v, k, val)
+          _ -> [xml_emit(name, v, shape)]
+        }
+      }
+    },
+  )
+}
+
+fn xml_entries(
+  name: XmlEmela.Name,
+  value: Dynamic.Dynamic,
+  k: XmlField,
+  v: XmlField,
+) -> List[XmlEmela.ResolvedNode] fails InvalidWire {
+  List.map(Map.to_list(wire_fields(value)), |(key, item)| {
+    children = [
+      xml_emit(xml_name(k, name.uri), Dynamic.Text(key), k.shape()),
+      xml_emit(xml_name(v, name.uri), item, v.shape()),
+    ]
+    XmlEmela.ResolvedChild(XmlEmela.ResolvedElement(name, Map.empty(), children))
+  })
+}
+
+fn xml_emit(name: XmlEmela.Name, value: Dynamic.Dynamic, shape: XmlShape) -> XmlEmela.ResolvedNode
+  fails InvalidWire {
+  {
+    attrs = shape match {
+      RecordFields(fields) -> Map.from_list(
+        List.filter_map(fields, |f| {
+          if f.attribute {
+            Option.map(wire_key(value, f.key), |v| (xml_name(f, ""), wire_text(v)))
+          } else {
+            None
+          }
+        }),
+      )
+      _ -> Map.empty()
+    }
+    children = shape match {
+      RecordFields(fields) -> xml_emit_fields(fields, value, name.uri)
+      ChoiceFields(fields) -> {
+        (tag, item) = wire_variant(value)
+        List.find(fields, |f| f.key == tag) match {
+          Some(f) -> [xml_emit(xml_name(f, name.uri), item, f.shape())]
+          None -> {
+            raw = xml_parse(Dynamic.bytes(item))
+            if raw.name.local != tag { fail InvalidWire }
+            [XmlEmela.ResolvedChild(raw)]
+          }
+        }
+      }
+      SequenceField(entry) -> List.map(
+        wire_items(value),
+        |item| xml_emit(xml_name(entry, name.uri), item, entry.shape()),
+      )
+      DictionaryFields(k, v) -> xml_entries(XmlEmela.Name(name.uri, "entry"), value, k, v)
+      _                    -> [XmlEmela.ResolvedText(wire_text(value))]
+    }
+    XmlEmela.ResolvedChild(XmlEmela.ResolvedElement(name, attrs, children))
+  } escape { _ -> fail InvalidWire }
+}
+
+fn xml_body(name: XmlEmela.Name, value: Dynamic.Dynamic, shape: XmlShape) {
+  xml_emit(name, value, shape) match {
+    XmlEmela.ResolvedChild(root) -> Bytes.encode_utf8(XmlEmela.write(root, xml_limits()))
+    _                            -> fail InvalidWire
+  }
+}
+
+fn query_pairs(
+  prefix: String,
+  value: Dynamic.Dynamic,
+  shape: XmlShape,
+  flat: Bool,
+  ec2: Bool,
+) -> List[(String, String)] fails InvalidWire {
+  shape match {
+    RecordFields(fields) -> query_fields(prefix, value, fields, ec2)
+    ChoiceFields(fields) -> query_fields(prefix, value, fields, ec2)
+    SequenceField(entry) -> {
+      items = wire_items(value)
+      stem = if flat || ec2 { prefix } else { "#{prefix}.#{entry.local}" }
+      if !ec2 && List.is_empty(items) {
+        [(prefix, "")]
+      } else {
+        List.flat_map(
+          List.enumerate(items),
+          |(i, v)| query_pairs("#{stem}.#{i + 1}", v, entry.shape(), False, ec2),
+        )
+      }
+    }
+    DictionaryFields(k, v) -> {
+      stem = if flat { prefix } else { "#{prefix}.entry" }
+      List.flat_map(List.enumerate(Map.to_list(wire_fields(value))), |(i, pair)| {
+        (key, item) = pair
+        path = "#{stem}.#{i + 1}"
+        [
+          ("#{path}.#{k.local}", key),
+          ..query_pairs("#{path}.#{v.local}", item, v.shape(), False, ec2),
+        ]
+      })
+    }
+    _                    -> [(prefix, wire_text(value))]
+  }
+}
+
+fn query_fields(
+  prefix: String,
+  value: Dynamic.Dynamic,
+  fields: List[XmlField],
+  ec2: Bool,
+) -> List[(String, String)] fails InvalidWire {
+  List.flat_map(
+    fields,
+    |f| wire_key(value, f.key) match {
+      None -> []
+      Some(v) -> {
+        path = if prefix == "" { f.local } else { "#{prefix}.#{f.local}" }
+        query_pairs(path, v, f.shape(), f.flat, ec2)
+      }
+    },
+  )
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"UseGlobalEndpoint\":{\"builtIn\":\"AWS::STS::UseGlobalEndpoint\",\"required\":true,\"default\":false,\"documentation\":\"Whether the global endpoint should be used, rather then the regional endpoint for us-east-1.\",\"type\":\"boolean\"}},\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseGlobalEndpoint\"},true]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]},{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ap-northeast-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ap-south-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ap-southeast-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ap-southeast-2\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"aws-global\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ca-central-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-central-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-north-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-west-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-west-2\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-west-3\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"sa-east-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-east-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-east-2\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-west-1\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-west-2\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://sts.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"{Region}\"}]},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://sts-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://sts.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://sts-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://sts.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"aws-global\"]}],\"endpoint\":{\"url\":\"https://sts.amazonaws.com\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"sts\",\"signingRegion\":\"us-east-1\"}]},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://sts.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "sts",
+    region,
+    parameters,
+  )
+}
+
+fn xml_shape_assume_role_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("RoleArn", "RoleArn", None, False, False, || ScalarText),
+      XmlField("RoleSessionName", "RoleSessionName", None, False, False, || ScalarText),
+      XmlField(
+        "PolicyArns",
+        "PolicyArns",
+        None,
+        False,
+        False,
+        xml_shape_policy_descriptor_list_type,
+      ),
+      XmlField("Policy", "Policy", None, False, False, || ScalarText),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField("Tags", "Tags", None, False, False, xml_shape_tag_list_type),
+      XmlField(
+        "TransitiveTagKeys",
+        "TransitiveTagKeys",
+        None,
+        False,
+        False,
+        xml_shape_tag_key_list_type,
+      ),
+      XmlField("ExternalId", "ExternalId", None, False, False, || ScalarText),
+      XmlField("SerialNumber", "SerialNumber", None, False, False, || ScalarText),
+      XmlField("TokenCode", "TokenCode", None, False, False, || ScalarText),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+      XmlField(
+        "ProvidedContexts",
+        "ProvidedContexts",
+        None,
+        False,
+        False,
+        xml_shape_provided_contexts_list_type,
+      ),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_policy_descriptor_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, xml_shape_policy_descriptor_type))
+}
+
+fn xml_shape_policy_descriptor_type() -> XmlShape {
+  RecordFields([XmlField("arn", "arn", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_tag_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, xml_shape_tag))
+}
+
+fn xml_shape_tag() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Key", "Key", None, False, False, || ScalarText),
+      XmlField("Value", "Value", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_tag_key_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, || ScalarText))
+}
+
+fn xml_shape_provided_contexts_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, xml_shape_provided_context))
+}
+
+fn xml_shape_provided_context() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("ProviderArn", "ProviderArn", None, False, False, || ScalarText),
+      XmlField("ContextAssertion", "ContextAssertion", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_assume_role_with_saml_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("RoleArn", "RoleArn", None, False, False, || ScalarText),
+      XmlField("PrincipalArn", "PrincipalArn", None, False, False, || ScalarText),
+      XmlField("SAMLAssertion", "SAMLAssertion", None, False, False, || ScalarText),
+      XmlField(
+        "PolicyArns",
+        "PolicyArns",
+        None,
+        False,
+        False,
+        xml_shape_policy_descriptor_list_type,
+      ),
+      XmlField("Policy", "Policy", None, False, False, || ScalarText),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_assume_role_with_web_identity_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("RoleArn", "RoleArn", None, False, False, || ScalarText),
+      XmlField("RoleSessionName", "RoleSessionName", None, False, False, || ScalarText),
+      XmlField("WebIdentityToken", "WebIdentityToken", None, False, False, || ScalarText),
+      XmlField("ProviderId", "ProviderId", None, False, False, || ScalarText),
+      XmlField(
+        "PolicyArns",
+        "PolicyArns",
+        None,
+        False,
+        False,
+        xml_shape_policy_descriptor_list_type,
+      ),
+      XmlField("Policy", "Policy", None, False, False, || ScalarText),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_assume_root_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("TargetPrincipal", "TargetPrincipal", None, False, False, || ScalarText),
+      XmlField(
+        "TaskPolicyArn",
+        "TaskPolicyArn",
+        None,
+        False,
+        False,
+        xml_shape_policy_descriptor_type,
+      ),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_decode_authorization_message_request() -> XmlShape {
+  RecordFields([XmlField("EncodedMessage", "EncodedMessage", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_access_key_info_request() -> XmlShape {
+  RecordFields([XmlField("AccessKeyId", "AccessKeyId", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_caller_identity_request() -> XmlShape {
+  RecordFields([])
+}
+
+fn xml_shape_get_certificate_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "CertificateSigningRequest",
+        "CertificateSigningRequest",
+        None,
+        False,
+        False,
+        || ScalarText,
+      ),
+      XmlField("MaxDurationSeconds", "MaxDurationSeconds", None, False, False, || ScalarNumber),
+    ],
+  )
+}
+
+fn xml_shape_get_delegated_access_token_request() -> XmlShape {
+  RecordFields([XmlField("TradeInToken", "TradeInToken", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_federation_token_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Name", "Name", None, False, False, || ScalarText),
+      XmlField("Policy", "Policy", None, False, False, || ScalarText),
+      XmlField(
+        "PolicyArns",
+        "PolicyArns",
+        None,
+        False,
+        False,
+        xml_shape_policy_descriptor_list_type,
+      ),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField("Tags", "Tags", None, False, False, xml_shape_tag_list_type),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_get_scoped_credentials_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Policy", "Policy", None, False, False, || ScalarText),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField(
+        "ScopedSessionDescription",
+        "ScopedSessionDescription",
+        None,
+        False,
+        False,
+        || ScalarText,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_get_session_token_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField("SerialNumber", "SerialNumber", None, False, False, || ScalarText),
+      XmlField("TokenCode", "TokenCode", None, False, False, || ScalarText),
+      XmlField(
+        "MinimumSessionTokenSize",
+        "MinimumSessionTokenSize",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_get_trust_bundles_request() -> XmlShape {
+  RecordFields([XmlField("ProviderArn", "ProviderArn", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_web_identity_token_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "Audience",
+        "Audience",
+        None,
+        False,
+        False,
+        xml_shape_web_identity_token_audience_list_type,
+      ),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField("SigningAlgorithm", "SigningAlgorithm", None, False, False, || ScalarText),
+      XmlField("Scope", "Scope", None, False, False, || ScalarText),
+      XmlField("SubjectMode", "SubjectMode", None, False, False, || ScalarText),
+      XmlField("Tags", "Tags", None, False, False, xml_shape_tag_list_type),
+      XmlField("TokenType", "TokenType", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_web_identity_token_audience_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, || ScalarText))
+}
+
+fn xml_shape_issue_workload_identity_context_request() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "WorkloadIdentityTemplateArn",
+        "WorkloadIdentityTemplateArn",
+        None,
+        False,
+        False,
+        || ScalarText,
+      ),
+      XmlField("AttestationDocument", "AttestationDocument", None, False, False, || ScalarText),
+      XmlField("TargetRoleArn", "TargetRoleArn", None, False, False, || ScalarText),
+      XmlField("DurationSeconds", "DurationSeconds", None, False, False, || ScalarNumber),
+      XmlField(
+        "SessionDurationSeconds",
+        "SessionDurationSeconds",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_assume_role_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField(
+        "AssumedRoleUser",
+        "AssumedRoleUser",
+        None,
+        False,
+        False,
+        xml_shape_assumed_role_user,
+      ),
+      XmlField("PackedPolicySize", "PackedPolicySize", None, False, False, || ScalarNumber),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+    ],
+  )
+}
+
+fn xml_shape_credentials() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("AccessKeyId", "AccessKeyId", None, False, False, || ScalarText),
+      XmlField("SecretAccessKey", "SecretAccessKey", None, False, False, || ScalarText),
+      XmlField("SessionToken", "SessionToken", None, False, False, || ScalarText),
+      XmlField("Expiration", "Expiration", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_assumed_role_user() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("AssumedRoleId", "AssumedRoleId", None, False, False, || ScalarText),
+      XmlField("Arn", "Arn", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_expired_token_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_invalid_context_assertion_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_malformed_policy_document_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_packed_policy_too_large_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_region_disabled_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_assume_role_with_saml_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField(
+        "AssumedRoleUser",
+        "AssumedRoleUser",
+        None,
+        False,
+        False,
+        xml_shape_assumed_role_user,
+      ),
+      XmlField("PackedPolicySize", "PackedPolicySize", None, False, False, || ScalarNumber),
+      XmlField("Subject", "Subject", None, False, False, || ScalarText),
+      XmlField("SubjectType", "SubjectType", None, False, False, || ScalarText),
+      XmlField("Issuer", "Issuer", None, False, False, || ScalarText),
+      XmlField("Audience", "Audience", None, False, False, || ScalarText),
+      XmlField("NameQualifier", "NameQualifier", None, False, False, || ScalarText),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+      XmlField(
+        "TrustedIdentityPropagationContext",
+        "TrustedIdentityPropagationContext",
+        None,
+        False,
+        False,
+        xml_shape_trusted_identity_propagation_context,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_trusted_identity_propagation_context() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("OriginIdentity", "OriginIdentity", None, False, False, xml_shape_origin_identity),
+      XmlField(
+        "TransactionContext",
+        "TransactionContext",
+        None,
+        False,
+        False,
+        xml_shape_transaction_context,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_origin_identity() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Subject", "Subject", None, False, False, || ScalarText),
+      XmlField("SubjectType", "SubjectType", None, False, False, || ScalarText),
+      XmlField("Issuer", "Issuer", None, False, False, || ScalarText),
+      XmlField("FederatedProviderArn", "FederatedProviderArn", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_transaction_context() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "IdentityProvider",
+        "IdentityProvider",
+        None,
+        False,
+        False,
+        xml_shape_transaction_context_identity_provider_map_type,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_transaction_context_identity_provider_map_type() -> XmlShape {
+  DictionaryFields(
+    XmlField("key", "key", None, False, False, || ScalarText),
+    XmlField("value", "value", None, False, False, || ScalarText),
+  )
+}
+
+fn xml_shape_idp_rejected_claim_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_invalid_identity_token_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_assume_role_with_web_identity_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField(
+        "SubjectFromWebIdentityToken",
+        "SubjectFromWebIdentityToken",
+        None,
+        False,
+        False,
+        || ScalarText,
+      ),
+      XmlField(
+        "AssumedRoleUser",
+        "AssumedRoleUser",
+        None,
+        False,
+        False,
+        xml_shape_assumed_role_user,
+      ),
+      XmlField("PackedPolicySize", "PackedPolicySize", None, False, False, || ScalarNumber),
+      XmlField("Provider", "Provider", None, False, False, || ScalarText),
+      XmlField("Audience", "Audience", None, False, False, || ScalarText),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+      XmlField(
+        "TrustedIdentityPropagationContext",
+        "TrustedIdentityPropagationContext",
+        None,
+        False,
+        False,
+        xml_shape_trusted_identity_propagation_context,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_idp_communication_error_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_assume_root_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+    ],
+  )
+}
+
+fn xml_shape_decode_authorization_message_response() -> XmlShape {
+  RecordFields([XmlField("DecodedMessage", "DecodedMessage", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_invalid_authorization_message_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_access_key_info_response() -> XmlShape {
+  RecordFields([XmlField("Account", "Account", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_caller_identity_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("UserId", "UserId", None, False, False, || ScalarText),
+      XmlField("Account", "Account", None, False, False, || ScalarText),
+      XmlField("Arn", "Arn", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_get_certificate_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Certificate", "Certificate", None, False, False, || ScalarText),
+      XmlField("CertificateChain", "CertificateChain", None, False, False, || ScalarText),
+      XmlField("NotBefore", "NotBefore", None, False, False, || ScalarText),
+      XmlField("NotAfter", "NotAfter", None, False, False, || ScalarText),
+      XmlField("Subject", "Subject", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_malformed_certificate_signing_request_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_regional_signer_unavailable_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_signer_not_configured_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_delegated_access_token_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField("PackedPolicySize", "PackedPolicySize", None, False, False, || ScalarNumber),
+      XmlField("AssumedPrincipal", "AssumedPrincipal", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_expired_trade_in_token_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_federation_token_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField("FederatedUser", "FederatedUser", None, False, False, xml_shape_federated_user),
+      XmlField("PackedPolicySize", "PackedPolicySize", None, False, False, || ScalarNumber),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+    ],
+  )
+}
+
+fn xml_shape_federated_user() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("FederatedUserId", "FederatedUserId", None, False, False, || ScalarText),
+      XmlField("Arn", "Arn", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_get_scoped_credentials_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField("SessionInfo", "SessionInfo", None, False, False, xml_shape_scoped_session),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+      XmlField("ScopedPoliciesCount", "ScopedPoliciesCount", None, False, False, || ScalarNumber),
+      XmlField("SourceIdentity", "SourceIdentity", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_scoped_session() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("ScopedSessionId", "ScopedSessionId", None, False, False, || ScalarText),
+      XmlField("Arn", "Arn", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_insufficient_session_lifetime_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_invalid_subject_credentials_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_get_session_token_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("Credentials", "Credentials", None, False, False, xml_shape_credentials),
+      XmlField(
+        "SessionTokenUtilization",
+        "SessionTokenUtilization",
+        None,
+        False,
+        False,
+        || ScalarNumber,
+      ),
+      XmlField("SessionTokenSize", "SessionTokenSize", None, False, False, || ScalarNumber),
+    ],
+  )
+}
+
+fn xml_shape_get_trust_bundles_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "TrustBundles",
+        "TrustBundles",
+        None,
+        False,
+        False,
+        xml_shape_trust_bundle_list_type,
+      ),
+    ],
+  )
+}
+
+fn xml_shape_trust_bundle_list_type() -> XmlShape {
+  SequenceField(XmlField("member", "member", None, False, False, xml_shape_trust_bundle_entry))
+}
+
+fn xml_shape_trust_bundle_entry() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("TrustDomain", "TrustDomain", None, False, False, || ScalarText),
+      XmlField("Bundle", "Bundle", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_resource_not_found_exception() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("message", "message", None, False, False, || ScalarText),
+      XmlField("ResourceId", "ResourceId", None, False, False, || ScalarText),
+      XmlField("ResourceType", "ResourceType", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_get_web_identity_token_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("WebIdentityToken", "WebIdentityToken", None, False, False, || ScalarText),
+      XmlField("Expiration", "Expiration", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_jwt_payload_size_exceeded_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_outbound_web_identity_federation_disabled_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_session_duration_escalation_exception() -> XmlShape {
+  RecordFields([XmlField("message", "message", None, False, False, || ScalarText)])
+}
+
+fn xml_shape_issue_workload_identity_context_response() -> XmlShape {
+  RecordFields(
+    [
+      XmlField(
+        "ProvidedContext",
+        "ProvidedContext",
+        None,
+        False,
+        False,
+        xml_shape_provided_context,
+      ),
+      XmlField("Subject", "Subject", None, False, False, || ScalarText),
+      XmlField("Audience", "Audience", None, False, False, || ScalarText),
+      XmlField("Expiration", "Expiration", None, False, False, || ScalarText),
+      XmlField("SessionExpiration", "SessionExpiration", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_invalid_attestation_document_exception() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("message", "Message", None, False, False, || ScalarText),
+      XmlField("reason", "reason", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn xml_shape_invalid_workload_identity_configuration_exception() -> XmlShape {
+  RecordFields(
+    [
+      XmlField("message", "Message", None, False, False, || ScalarText),
+      XmlField("reason", "reason", None, False, False, || ScalarText),
+    ],
+  )
+}
+
+fn encode_assume_role_request(value: Types.AssumeRoleRequest) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+          Option.map(value.role_session_name, |item| ("RoleSessionName", Dynamic.Text(item.value))),
+          Option.map(
+            value.policy_arns,
+            |item| (
+              "PolicyArns",
+              Dynamic.Items(List.map(item, |x| encode_policy_descriptor_type(x))),
+            ),
+          ),
+          Option.map(value.policy, |item| ("Policy", Dynamic.Text(item.value))),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+          Option.map(
+            value.transitive_tag_keys,
+            |item| ("TransitiveTagKeys", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(value.external_id, |item| ("ExternalId", Dynamic.Text(item.value))),
+          Option.map(value.serial_number, |item| ("SerialNumber", Dynamic.Text(item.value))),
+          Option.map(value.token_code, |item| ("TokenCode", Dynamic.Text(item.value))),
+          Option.map(value.source_identity, |item| ("SourceIdentity", Dynamic.Text(item.value))),
+          Option.map(
+            value.provided_contexts,
+            |item| (
+              "ProvidedContexts",
+              Dynamic.Items(List.map(item, |x| encode_provided_context(x))),
+            ),
+          ),
+          Option.map(
+            value.minimum_session_token_size,
+            |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_policy_descriptor_type(value: Types.PolicyDescriptorType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.arn, |item| ("arn", Dynamic.Text(item.value)))], |pair| pair),
+  )
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_provided_context(value: Types.ProvidedContext) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.provider_arn, |item| ("ProviderArn", Dynamic.Text(item.value))),
+        Option.map(value.context_assertion, |item| ("ContextAssertion", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_assume_role_with_saml_request(value: Types.AssumeRoleWithSamlRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+          Option.map(value.principal_arn, |item| ("PrincipalArn", Dynamic.Text(item.value))),
+          Option.map(value.saml_assertion, |item| ("SAMLAssertion", Dynamic.Text(item.value))),
+          Option.map(
+            value.policy_arns,
+            |item| (
+              "PolicyArns",
+              Dynamic.Items(List.map(item, |x| encode_policy_descriptor_type(x))),
+            ),
+          ),
+          Option.map(value.policy, |item| ("Policy", Dynamic.Text(item.value))),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.minimum_session_token_size,
+            |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_assume_role_with_web_identity_request(
+  value: Types.AssumeRoleWithWebIdentityRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+          Option.map(value.role_session_name, |item| ("RoleSessionName", Dynamic.Text(item.value))),
+          Option.map(
+            value.web_identity_token,
+            |item| ("WebIdentityToken", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.provider_id, |item| ("ProviderId", Dynamic.Text(item.value))),
+          Option.map(
+            value.policy_arns,
+            |item| (
+              "PolicyArns",
+              Dynamic.Items(List.map(item, |x| encode_policy_descriptor_type(x))),
+            ),
+          ),
+          Option.map(value.policy, |item| ("Policy", Dynamic.Text(item.value))),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.minimum_session_token_size,
+            |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_assume_root_request(value: Types.AssumeRootRequest) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.target_principal, |item| ("TargetPrincipal", Dynamic.Text(item.value))),
+          Option.map(
+            value.task_policy_arn,
+            |item| ("TaskPolicyArn", encode_policy_descriptor_type(item)),
+          ),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.minimum_session_token_size,
+            |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_decode_authorization_message_request(
+  value: Types.DecodeAuthorizationMessageRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.encoded_message, |item| ("EncodedMessage", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_access_key_info_request(value: Types.GetAccessKeyInfoRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.access_key_id, |item| ("AccessKeyId", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_caller_identity_request(value: Types.GetCallerIdentityRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object([])
+}
+
+fn encode_get_certificate_request(value: Types.GetCertificateRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.certificate_signing_request,
+          |item| ("CertificateSigningRequest", Dynamic.Text(item.value)),
+        ),
+        Option.map(
+          value.max_duration_seconds,
+          |item| ("MaxDurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_delegated_access_token_request(
+  value: Types.GetDelegatedAccessTokenRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.trade_in_token, |item| ("TradeInToken", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_federation_token_request(value: Types.GetFederationTokenRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.name, |item| ("Name", Dynamic.Text(item.value))),
+          Option.map(value.policy, |item| ("Policy", Dynamic.Text(item.value))),
+          Option.map(
+            value.policy_arns,
+            |item| (
+              "PolicyArns",
+              Dynamic.Items(List.map(item, |x| encode_policy_descriptor_type(x))),
+            ),
+          ),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+          Option.map(
+            value.minimum_session_token_size,
+            |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_get_scoped_credentials_request(
+  value: Types.GetScopedCredentialsRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.policy, |item| ("Policy", Dynamic.Text(item.value))),
+        Option.map(
+          value.duration_seconds,
+          |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.minimum_session_token_size,
+          |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.scoped_session_description,
+          |item| ("ScopedSessionDescription", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_session_token_request(value: Types.GetSessionTokenRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.duration_seconds,
+          |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.serial_number, |item| ("SerialNumber", Dynamic.Text(item.value))),
+        Option.map(value.token_code, |item| ("TokenCode", Dynamic.Text(item.value))),
+        Option.map(
+          value.minimum_session_token_size,
+          |item| ("MinimumSessionTokenSize", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_trust_bundles_request(value: Types.GetTrustBundlesRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.provider_arn, |item| ("ProviderArn", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_web_identity_token_request(value: Types.GetWebIdentityTokenRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.audience,
+            |item| ("Audience", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(
+            value.duration_seconds,
+            |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.signing_algorithm,
+            |item| ("SigningAlgorithm", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.scope, |item| ("Scope", Dynamic.Text(item.value))),
+          Option.map(
+            value.subject_mode,
+            |item| ("SubjectMode", encode_web_identity_token_subject_mode_type(item)),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+          Option.map(
+            value.token_type,
+            |item| ("TokenType", encode_web_identity_token_type_type(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_web_identity_token_subject_mode_type(
+  value: Types.WebIdentityTokenSubjectModeType,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.WebIdentityTokenSubjectModeType.AwsIdentity  -> Dynamic.Text("AWSIdentity")
+    Types.WebIdentityTokenSubjectModeType.WebIdentityTokenSubjectModeTypeOriginIdentity -> Dynamic.Text(
+      "OriginIdentity",
+    )
+    Types.WebIdentityTokenSubjectModeType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_web_identity_token_type_type(value: Types.WebIdentityTokenTypeType) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.WebIdentityTokenTypeType.AwsIdentity  -> Dynamic.Text("AWSIdentity")
+    Types.WebIdentityTokenTypeType.JwtSvid      -> Dynamic.Text("JWT_SVID")
+    Types.WebIdentityTokenTypeType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_issue_workload_identity_context_request(
+  value: Types.IssueWorkloadIdentityContextRequest,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.workload_identity_template_arn,
+          |item| ("WorkloadIdentityTemplateArn", Dynamic.Text(item.value)),
+        ),
+        Option.map(
+          value.attestation_document,
+          |item| ("AttestationDocument", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.target_role_arn, |item| ("TargetRoleArn", Dynamic.Text(item.value))),
+        Option.map(
+          value.duration_seconds,
+          |item| ("DurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.session_duration_seconds,
+          |item| ("SessionDurationSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_assume_role_response(value: Dynamic.Dynamic) -> Types.AssumeRoleResponse
+  fails InvalidWire {
+  {
+    Types.AssumeRoleResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      assumed_role_user: Option.map(
+        without_null(wire_key(value, "AssumedRoleUser")),
+        |item| decode_assumed_role_user(item),
+      ),
+      packed_policy_size: Option.map(
+        without_null(wire_key(value, "PackedPolicySize")),
+        |item| Types.NonNegativeIntegerType(value: Dynamic.int(item)),
+      ),
+      source_identity: Option.map(
+        without_null(wire_key(value, "SourceIdentity")),
+        |item| Types.SourceIdentityType(value: Dynamic.string(item)),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_credentials(value: Dynamic.Dynamic) -> Types.Credentials fails InvalidWire {
+  {
+    Types.Credentials(
+      access_key_id: Types.AccessKeyIdType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AccessKeyId")), InvalidWire),
+        ),
+      ),
+      secret_access_key: Types.AccessKeySecretType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "SecretAccessKey")), InvalidWire),
+        ),
+      ),
+      session_token: Types.TokenType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "SessionToken")), InvalidWire),
+        ),
+      ),
+      expiration: Types.DateType(
+        value: Scalar.parse_timestamp(
+          Dynamic.string(Option.or_fail(without_null(wire_key(value, "Expiration")), InvalidWire)),
+          Scalar.DateTime,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_assumed_role_user(value: Dynamic.Dynamic) -> Types.AssumedRoleUser fails InvalidWire {
+  {
+    Types.AssumedRoleUser(
+      assumed_role_id: Types.AssumedRoleIdType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AssumedRoleId")), InvalidWire),
+        ),
+      ),
+      arn: Types.ArnType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_expired_token_exception(value: Dynamic.Dynamic) -> Types.ExpiredTokenException
+  fails InvalidWire {
+  {
+    Types.ExpiredTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExpiredIdentityTokenMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_context_assertion_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidContextAssertionException fails InvalidWire {
+  {
+    Types.InvalidContextAssertionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.InvalidContextAssertionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_malformed_policy_document_exception(
+  value: Dynamic.Dynamic,
+) -> Types.MalformedPolicyDocumentException fails InvalidWire {
+  {
+    Types.MalformedPolicyDocumentException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.MalformedPolicyDocumentMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_packed_policy_too_large_exception(
+  value: Dynamic.Dynamic,
+) -> Types.PackedPolicyTooLargeException fails InvalidWire {
+  {
+    Types.PackedPolicyTooLargeException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.PackedPolicyTooLargeMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_region_disabled_exception(value: Dynamic.Dynamic) -> Types.RegionDisabledException
+  fails InvalidWire {
+  {
+    Types.RegionDisabledException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.RegionDisabledMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_assume_role_with_saml_response(value: Dynamic.Dynamic) -> Types.AssumeRoleWithSamlResponse
+  fails InvalidWire {
+  {
+    Types.AssumeRoleWithSamlResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      assumed_role_user: Option.map(
+        without_null(wire_key(value, "AssumedRoleUser")),
+        |item| decode_assumed_role_user(item),
+      ),
+      packed_policy_size: Option.map(
+        without_null(wire_key(value, "PackedPolicySize")),
+        |item| Types.NonNegativeIntegerType(value: Dynamic.int(item)),
+      ),
+      subject: Option.map(
+        without_null(wire_key(value, "Subject")),
+        |item| Types.Subject(value: Dynamic.string(item)),
+      ),
+      subject_type: Option.map(
+        without_null(wire_key(value, "SubjectType")),
+        |item| Types.SubjectType(value: Dynamic.string(item)),
+      ),
+      issuer: Option.map(
+        without_null(wire_key(value, "Issuer")),
+        |item| Types.Issuer(value: Dynamic.string(item)),
+      ),
+      audience: Option.map(
+        without_null(wire_key(value, "Audience")),
+        |item| Types.Audience(value: Dynamic.string(item)),
+      ),
+      name_qualifier: Option.map(
+        without_null(wire_key(value, "NameQualifier")),
+        |item| Types.NameQualifier(value: Dynamic.string(item)),
+      ),
+      source_identity: Option.map(
+        without_null(wire_key(value, "SourceIdentity")),
+        |item| Types.SourceIdentityType(value: Dynamic.string(item)),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+      trusted_identity_propagation_context: Option.map(
+        without_null(wire_key(value, "TrustedIdentityPropagationContext")),
+        |item| decode_trusted_identity_propagation_context(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_trusted_identity_propagation_context(
+  value: Dynamic.Dynamic,
+) -> Types.TrustedIdentityPropagationContext fails InvalidWire {
+  {
+    Types.TrustedIdentityPropagationContext(
+      origin_identity: Option.map(
+        without_null(wire_key(value, "OriginIdentity")),
+        |item| decode_origin_identity(item),
+      ),
+      transaction_context: Option.map(
+        without_null(wire_key(value, "TransactionContext")),
+        |item| decode_transaction_context(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_origin_identity(value: Dynamic.Dynamic) -> Types.OriginIdentity fails InvalidWire {
+  {
+    Types.OriginIdentity(
+      subject: Option.map(
+        without_null(wire_key(value, "Subject")),
+        |item| Types.OriginIdentitySubjectType(value: Dynamic.string(item)),
+      ),
+      subject_type: Option.map(
+        without_null(wire_key(value, "SubjectType")),
+        |item| Types.OriginIdentitySubjectTypeType(value: Dynamic.string(item)),
+      ),
+      issuer: Option.map(
+        without_null(wire_key(value, "Issuer")),
+        |item| Types.OriginIdentityIssuerType(value: Dynamic.string(item)),
+      ),
+      federated_provider_arn: Option.map(
+        without_null(wire_key(value, "FederatedProviderArn")),
+        |item| Types.ArnType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_transaction_context(value: Dynamic.Dynamic) -> Types.TransactionContext
+  fails InvalidWire {
+  {
+    Types.TransactionContext(
+      identity_provider: Option.map(
+        without_null(wire_key(value, "IdentityProvider")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.TransactionContextValueType(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_idp_rejected_claim_exception(value: Dynamic.Dynamic) -> Types.IdpRejectedClaimException
+  fails InvalidWire {
+  {
+    Types.IdpRejectedClaimException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.IdpRejectedClaimMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_identity_token_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidIdentityTokenException fails InvalidWire {
+  {
+    Types.InvalidIdentityTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.InvalidIdentityTokenMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_assume_role_with_web_identity_response(
+  value: Dynamic.Dynamic,
+) -> Types.AssumeRoleWithWebIdentityResponse fails InvalidWire {
+  {
+    Types.AssumeRoleWithWebIdentityResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      subject_from_web_identity_token: Option.map(
+        without_null(wire_key(value, "SubjectFromWebIdentityToken")),
+        |item| Types.WebIdentitySubjectType(value: Dynamic.string(item)),
+      ),
+      assumed_role_user: Option.map(
+        without_null(wire_key(value, "AssumedRoleUser")),
+        |item| decode_assumed_role_user(item),
+      ),
+      packed_policy_size: Option.map(
+        without_null(wire_key(value, "PackedPolicySize")),
+        |item| Types.NonNegativeIntegerType(value: Dynamic.int(item)),
+      ),
+      provider: Option.map(
+        without_null(wire_key(value, "Provider")),
+        |item| Types.Issuer(value: Dynamic.string(item)),
+      ),
+      audience: Option.map(
+        without_null(wire_key(value, "Audience")),
+        |item| Types.Audience(value: Dynamic.string(item)),
+      ),
+      source_identity: Option.map(
+        without_null(wire_key(value, "SourceIdentity")),
+        |item| Types.SourceIdentityType(value: Dynamic.string(item)),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+      trusted_identity_propagation_context: Option.map(
+        without_null(wire_key(value, "TrustedIdentityPropagationContext")),
+        |item| decode_trusted_identity_propagation_context(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_idp_communication_error_exception(
+  value: Dynamic.Dynamic,
+) -> Types.IdpCommunicationErrorException fails InvalidWire {
+  {
+    Types.IdpCommunicationErrorException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.IdpCommunicationErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_assume_root_response(value: Dynamic.Dynamic) -> Types.AssumeRootResponse
+  fails InvalidWire {
+  {
+    Types.AssumeRootResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      source_identity: Option.map(
+        without_null(wire_key(value, "SourceIdentity")),
+        |item| Types.SourceIdentityType(value: Dynamic.string(item)),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_decode_authorization_message_response(
+  value: Dynamic.Dynamic,
+) -> Types.DecodeAuthorizationMessageResponse fails InvalidWire {
+  {
+    Types.DecodeAuthorizationMessageResponse(
+      decoded_message: Option.map(
+        without_null(wire_key(value, "DecodedMessage")),
+        |item| Types.DecodedMessageType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_authorization_message_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidAuthorizationMessageException fails InvalidWire {
+  {
+    Types.InvalidAuthorizationMessageException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.InvalidAuthorizationMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_access_key_info_response(value: Dynamic.Dynamic) -> Types.GetAccessKeyInfoResponse
+  fails InvalidWire {
+  {
+    Types.GetAccessKeyInfoResponse(
+      account: Option.map(
+        without_null(wire_key(value, "Account")),
+        |item| Types.AccountType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_caller_identity_response(value: Dynamic.Dynamic) -> Types.GetCallerIdentityResponse
+  fails InvalidWire {
+  {
+    Types.GetCallerIdentityResponse(
+      user_id: Option.map(
+        without_null(wire_key(value, "UserId")),
+        |item| Types.UserIdType(value: Dynamic.string(item)),
+      ),
+      account: Option.map(
+        without_null(wire_key(value, "Account")),
+        |item| Types.AccountType(value: Dynamic.string(item)),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.ArnType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_certificate_response(value: Dynamic.Dynamic) -> Types.GetCertificateResponse
+  fails InvalidWire {
+  {
+    Types.GetCertificateResponse(
+      certificate: Option.map(
+        without_null(wire_key(value, "Certificate")),
+        |item| Types.CertificateBodyType(value: Dynamic.string(item)),
+      ),
+      certificate_chain: Option.map(
+        without_null(wire_key(value, "CertificateChain")),
+        |item| Types.CertificateBodyType(value: Dynamic.string(item)),
+      ),
+      not_before: Option.map(
+        without_null(wire_key(value, "NotBefore")),
+        |item| Types.DateType(value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime)),
+      ),
+      not_after: Option.map(
+        without_null(wire_key(value, "NotAfter")),
+        |item| Types.DateType(value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime)),
+      ),
+      subject: Option.map(
+        without_null(wire_key(value, "Subject")),
+        |item| Types.WorkloadIdentitySubjectType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_malformed_certificate_signing_request_exception(
+  value: Dynamic.Dynamic,
+) -> Types.MalformedCertificateSigningRequestException fails InvalidWire {
+  {
+    Types.MalformedCertificateSigningRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.MalformedCertificateSigningRequestMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_regional_signer_unavailable_exception(
+  value: Dynamic.Dynamic,
+) -> Types.RegionalSignerUnavailableException fails InvalidWire {
+  {
+    Types.RegionalSignerUnavailableException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.RegionalSignerUnavailableMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_signer_not_configured_exception(
+  value: Dynamic.Dynamic,
+) -> Types.SignerNotConfiguredException fails InvalidWire {
+  {
+    Types.SignerNotConfiguredException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.SignerNotConfiguredMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_delegated_access_token_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetDelegatedAccessTokenResponse fails InvalidWire {
+  {
+    Types.GetDelegatedAccessTokenResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      packed_policy_size: Option.map(
+        without_null(wire_key(value, "PackedPolicySize")),
+        |item| Types.NonNegativeIntegerType(value: Dynamic.int(item)),
+      ),
+      assumed_principal: Option.map(
+        without_null(wire_key(value, "AssumedPrincipal")),
+        |item| Types.ArnType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_expired_trade_in_token_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ExpiredTradeInTokenException fails InvalidWire {
+  {
+    Types.ExpiredTradeInTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ExpiredTradeInTokenExceptionMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_federation_token_response(value: Dynamic.Dynamic) -> Types.GetFederationTokenResponse
+  fails InvalidWire {
+  {
+    Types.GetFederationTokenResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      federated_user: Option.map(
+        without_null(wire_key(value, "FederatedUser")),
+        |item| decode_federated_user(item),
+      ),
+      packed_policy_size: Option.map(
+        without_null(wire_key(value, "PackedPolicySize")),
+        |item| Types.NonNegativeIntegerType(value: Dynamic.int(item)),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_federated_user(value: Dynamic.Dynamic) -> Types.FederatedUser fails InvalidWire {
+  {
+    Types.FederatedUser(
+      federated_user_id: Types.FederatedIdType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "FederatedUserId")), InvalidWire),
+        ),
+      ),
+      arn: Types.ArnType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_scoped_credentials_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetScopedCredentialsResponse fails InvalidWire {
+  {
+    Types.GetScopedCredentialsResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      session_info: Option.map(
+        without_null(wire_key(value, "SessionInfo")),
+        |item| decode_scoped_session(item),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+      scoped_policies_count: Option.map(
+        without_null(wire_key(value, "ScopedPoliciesCount")),
+        |item| Types.ScopedPoliciesCountType(value: Dynamic.int(item)),
+      ),
+      source_identity: Option.map(
+        without_null(wire_key(value, "SourceIdentity")),
+        |item| Types.SourceIdentityType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_scoped_session(value: Dynamic.Dynamic) -> Types.ScopedSession fails InvalidWire {
+  {
+    Types.ScopedSession(
+      scoped_session_id: Types.ScopedSessionIdType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "ScopedSessionId")), InvalidWire),
+        ),
+      ),
+      arn: Types.ArnType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Arn")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_insufficient_session_lifetime_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InsufficientSessionLifetimeException fails InvalidWire {
+  {
+    Types.InsufficientSessionLifetimeException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.InsufficientSessionLifetimeMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_subject_credentials_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidSubjectCredentialsException fails InvalidWire {
+  {
+    Types.InvalidSubjectCredentialsException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.InvalidSubjectCredentialsMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_session_token_response(value: Dynamic.Dynamic) -> Types.GetSessionTokenResponse
+  fails InvalidWire {
+  {
+    Types.GetSessionTokenResponse(
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_credentials(item),
+      ),
+      session_token_utilization: Option.map(
+        without_null(wire_key(value, "SessionTokenUtilization")),
+        |item| Types.SessionTokenUtilizationType(value: Dynamic.int(item)),
+      ),
+      session_token_size: Option.map(
+        without_null(wire_key(value, "SessionTokenSize")),
+        |item| Types.SessionTokenSizeType(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_trust_bundles_response(value: Dynamic.Dynamic) -> Types.GetTrustBundlesResponse
+  fails InvalidWire {
+  {
+    Types.GetTrustBundlesResponse(
+      trust_bundles: Option.map(
+        without_null(wire_key(value, "TrustBundles")),
+        |item| List.map(wire_items(item), |x| decode_trust_bundle_entry(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_trust_bundle_entry(value: Dynamic.Dynamic) -> Types.TrustBundleEntry fails InvalidWire {
+  {
+    Types.TrustBundleEntry(
+      trust_domain: Types.TrustDomainType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TrustDomain")), InvalidWire),
+        ),
+      ),
+      bundle: Types.TrustBundleDocumentType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Bundle")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ResourceNotFoundMessage(value: Dynamic.string(item)),
+      ),
+      resource_id: Option.map(
+        without_null(wire_key(value, "ResourceId")),
+        |item| Types.ResourceIdType(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Types.ResourceTypeType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_web_identity_token_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetWebIdentityTokenResponse fails InvalidWire {
+  {
+    Types.GetWebIdentityTokenResponse(
+      web_identity_token: Option.map(
+        without_null(wire_key(value, "WebIdentityToken")),
+        |item| Types.WebIdentityTokenType(value: Dynamic.string(item)),
+      ),
+      expiration: Option.map(
+        without_null(wire_key(value, "Expiration")),
+        |item| Types.DateType(value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_jwt_payload_size_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.JwtPayloadSizeExceededException fails InvalidWire {
+  {
+    Types.JwtPayloadSizeExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.JwtPayloadSizeExceededException2(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_outbound_web_identity_federation_disabled_exception(
+  value: Dynamic.Dynamic,
+) -> Types.OutboundWebIdentityFederationDisabledException fails InvalidWire {
+  {
+    Types.OutboundWebIdentityFederationDisabledException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.OutboundWebIdentityFederationDisabledException2(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_session_duration_escalation_exception(
+  value: Dynamic.Dynamic,
+) -> Types.SessionDurationEscalationException fails InvalidWire {
+  {
+    Types.SessionDurationEscalationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.SessionDurationEscalationException2(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_issue_workload_identity_context_response(
+  value: Dynamic.Dynamic,
+) -> Types.IssueWorkloadIdentityContextResponse fails InvalidWire {
+  {
+    Types.IssueWorkloadIdentityContextResponse(
+      provided_context: decode_provided_context(
+        Option.or_fail(without_null(wire_key(value, "ProvidedContext")), InvalidWire),
+      ),
+      subject: Types.Subject(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Subject")), InvalidWire),
+        ),
+      ),
+      audience: Option.map(
+        without_null(wire_key(value, "Audience")),
+        |item| Types.AssertionAudienceType(value: Dynamic.string(item)),
+      ),
+      expiration: Option.map(
+        without_null(wire_key(value, "Expiration")),
+        |item| Types.DateType(value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime)),
+      ),
+      session_expiration: Option.map(
+        without_null(wire_key(value, "SessionExpiration")),
+        |item| Types.DateType(value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_provided_context(value: Dynamic.Dynamic) -> Types.ProvidedContext fails InvalidWire {
+  {
+    Types.ProvidedContext(
+      provider_arn: Option.map(
+        without_null(wire_key(value, "ProviderArn")),
+        |item| Types.ArnType(value: Dynamic.string(item)),
+      ),
+      context_assertion: Option.map(
+        without_null(wire_key(value, "ContextAssertion")),
+        |item| Types.ContextAssertionType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_attestation_document_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidAttestationDocumentException fails InvalidWire {
+  {
+    Types.InvalidAttestationDocumentException(
+      message: Types.InvalidAttestationDocumentMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+      reason: decode_invalid_attestation_document_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_attestation_document_reason(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidAttestationDocumentReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "providerNotFound"      -> Types.InvalidAttestationDocumentReason.ProviderNotFound
+      "cannotParse"           -> Types.InvalidAttestationDocumentReason.CannotParse
+      "duplicateKey"          -> Types.InvalidAttestationDocumentReason.DuplicateKey
+      "invalidKey"            -> Types.InvalidAttestationDocumentReason.InvalidKey
+      "invalidValue"          -> Types.InvalidAttestationDocumentReason.InvalidValue
+      "tooLarge"              -> Types.InvalidAttestationDocumentReason.TooLarge
+      "unexpectedAttestation" -> Types.InvalidAttestationDocumentReason.UnexpectedAttestation
+      "unresolvedTemplateVariable" -> Types.InvalidAttestationDocumentReason.UnresolvedTemplateVariable
+      raw                     -> Types.InvalidAttestationDocumentReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_workload_identity_configuration_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidWorkloadIdentityConfigurationException fails InvalidWire {
+  {
+    Types.InvalidWorkloadIdentityConfigurationException(
+      message: Types.InvalidWorkloadIdentityConfigurationMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+      reason: decode_invalid_workload_identity_configuration_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_workload_identity_configuration_reason(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidWorkloadIdentityConfigurationReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "unrenderableTemplate" -> Types.InvalidWorkloadIdentityConfigurationReason.UnrenderableTemplate
+      "identifierTooLarge" -> Types.InvalidWorkloadIdentityConfigurationReason.IdentifierTooLarge
+      "caseOnlyDuplicateTagKeys" -> Types.InvalidWorkloadIdentityConfigurationReason.CaseOnlyDuplicateTagKeys
+      "unsupportedTagKeyCharacters" -> Types.InvalidWorkloadIdentityConfigurationReason.UnsupportedTagKeyCharacters
+      raw                  -> Types.InvalidWorkloadIdentityConfigurationReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_assume_role(endpoint: String, input: Types.AssumeRoleRequest) {
+  body = Query.encode_form(
+    "AssumeRole",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_assume_role_request(input),
+      xml_shape_assume_role_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_assume_role_with_saml(endpoint: String, input: Types.AssumeRoleWithSamlRequest) {
+  body = Query.encode_form(
+    "AssumeRoleWithSAML",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_assume_role_with_saml_request(input),
+      xml_shape_assume_role_with_saml_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_assume_role_with_web_identity(
+  endpoint: String,
+  input: Types.AssumeRoleWithWebIdentityRequest,
+) {
+  body = Query.encode_form(
+    "AssumeRoleWithWebIdentity",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_assume_role_with_web_identity_request(input),
+      xml_shape_assume_role_with_web_identity_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_assume_root(endpoint: String, input: Types.AssumeRootRequest) {
+  body = Query.encode_form(
+    "AssumeRoot",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_assume_root_request(input),
+      xml_shape_assume_root_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_decode_authorization_message(
+  endpoint: String,
+  input: Types.DecodeAuthorizationMessageRequest,
+) {
+  body = Query.encode_form(
+    "DecodeAuthorizationMessage",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_decode_authorization_message_request(input),
+      xml_shape_decode_authorization_message_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_access_key_info(endpoint: String, input: Types.GetAccessKeyInfoRequest) {
+  body = Query.encode_form(
+    "GetAccessKeyInfo",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_access_key_info_request(input),
+      xml_shape_get_access_key_info_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_caller_identity(endpoint: String, input: Types.GetCallerIdentityRequest) {
+  body = Query.encode_form(
+    "GetCallerIdentity",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_caller_identity_request(input),
+      xml_shape_get_caller_identity_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_certificate(endpoint: String, input: Types.GetCertificateRequest) {
+  body = Query.encode_form(
+    "GetCertificate",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_certificate_request(input),
+      xml_shape_get_certificate_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_delegated_access_token(
+  endpoint: String,
+  input: Types.GetDelegatedAccessTokenRequest,
+) {
+  body = Query.encode_form(
+    "GetDelegatedAccessToken",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_delegated_access_token_request(input),
+      xml_shape_get_delegated_access_token_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_federation_token(endpoint: String, input: Types.GetFederationTokenRequest) {
+  body = Query.encode_form(
+    "GetFederationToken",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_federation_token_request(input),
+      xml_shape_get_federation_token_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_scoped_credentials(endpoint: String, input: Types.GetScopedCredentialsRequest) {
+  body = Query.encode_form(
+    "GetScopedCredentials",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_scoped_credentials_request(input),
+      xml_shape_get_scoped_credentials_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_session_token(endpoint: String, input: Types.GetSessionTokenRequest) {
+  body = Query.encode_form(
+    "GetSessionToken",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_session_token_request(input),
+      xml_shape_get_session_token_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_trust_bundles(endpoint: String, input: Types.GetTrustBundlesRequest) {
+  body = Query.encode_form(
+    "GetTrustBundles",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_trust_bundles_request(input),
+      xml_shape_get_trust_bundles_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_get_web_identity_token(endpoint: String, input: Types.GetWebIdentityTokenRequest) {
+  body = Query.encode_form(
+    "GetWebIdentityToken",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_get_web_identity_token_request(input),
+      xml_shape_get_web_identity_token_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+fn request_issue_workload_identity_context(
+  endpoint: String,
+  input: Types.IssueWorkloadIdentityContextRequest,
+) {
+  body = Query.encode_form(
+    "IssueWorkloadIdentityContext",
+    "2011-06-15",
+    query_pairs(
+      "",
+      encode_issue_workload_identity_context_request(input),
+      xml_shape_issue_workload_identity_context_request(),
+      False,
+      False,
+    ),
+  )
+  headers = [("Content-Type", "application/x-www-form-urlencoded")]
+  Client.Request(method: Request.Post, url: Http.join_endpoint(endpoint, "/"), headers:, body:)
+}
+
+pub opaque type AWSSecurityTokenServiceV20110615ClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSSecurityTokenServiceV20110615ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSSecurityTokenServiceV20110615ClientConfig(region:, credentials:)
+}
+
+pub handler AWSSecurityTokenServiceV20110615Client(
+  config: AWSSecurityTokenServiceV20110615ClientConfig,
+): AWSSecurityTokenServiceV20110615 {
+  init(config: AWSSecurityTokenServiceV20110615ClientConfig) { Self(config: config) }
+
+  suspend fn assume_role(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "AssumeRole", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_assume_role(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "AssumeRole", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "AssumeRole",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "AssumeRole", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "AssumeRole", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_assume_role_response(
+        xml_read(
+          Query.result(Query.Aws, "AssumeRole", xml_parse(response.body)),
+          xml_shape_assume_role_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRole",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_expired_token_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRole",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidContextAssertion") -> {
+          modeled = decode_invalid_context_assertion_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_context_assertion_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRole",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MalformedPolicyDocument") -> {
+          modeled = decode_malformed_policy_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_policy_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRole",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRole",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRole",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "AssumeRole",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn assume_role_with_saml(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "AssumeRoleWithSAML", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_assume_role_with_saml(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "AssumeRoleWithSAML", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "AssumeRoleWithSAML", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_assume_role_with_saml_response(
+        xml_read(
+          Query.result(Query.Aws, "AssumeRoleWithSAML", xml_parse(response.body)),
+          xml_shape_assume_role_with_saml_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithSAML",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_expired_token_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("IDPRejectedClaim") -> {
+          modeled = decode_idp_rejected_claim_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_idp_rejected_claim_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidIdentityToken") -> {
+          modeled = decode_invalid_identity_token_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_identity_token_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MalformedPolicyDocument") -> {
+          modeled = decode_malformed_policy_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_policy_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithSAML",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithSAML",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn assume_role_with_web_identity(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithWebIdentity",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_assume_role_with_web_identity(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithWebIdentity",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "AssumeRoleWithWebIdentity",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_assume_role_with_web_identity_response(
+        xml_read(
+          Query.result(Query.Aws, "AssumeRoleWithWebIdentity", xml_parse(response.body)),
+          xml_shape_assume_role_with_web_identity_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithWebIdentity",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_expired_token_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("IDPCommunicationError") -> {
+          modeled = decode_idp_communication_error_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_idp_communication_error_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("IDPRejectedClaim") -> {
+          modeled = decode_idp_rejected_claim_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_idp_rejected_claim_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidIdentityToken") -> {
+          modeled = decode_invalid_identity_token_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_identity_token_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MalformedPolicyDocument") -> {
+          modeled = decode_malformed_policy_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_policy_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoleWithWebIdentity",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "AssumeRoleWithWebIdentity",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn assume_root(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "AssumeRoot", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_assume_root(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "AssumeRoot", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "AssumeRoot",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "AssumeRoot", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "AssumeRoot", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_assume_root_response(
+        xml_read(
+          Query.result(Query.Aws, "AssumeRoot", xml_parse(response.body)),
+          xml_shape_assume_root_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "AssumeRoot",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_expired_token_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoot",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "AssumeRoot",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "AssumeRoot",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn decode_authorization_message(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_decode_authorization_message(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "DecodeAuthorizationMessage",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_decode_authorization_message_response(
+        xml_read(
+          Query.result(Query.Aws, "DecodeAuthorizationMessage", xml_parse(response.body)),
+          xml_shape_decode_authorization_message_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("InvalidAuthorizationMessageException") -> {
+          modeled = decode_invalid_authorization_message_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_authorization_message_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DecodeAuthorizationMessage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DecodeAuthorizationMessage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_access_key_info(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAccessKeyInfo", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_access_key_info(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAccessKeyInfo", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAccessKeyInfo",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetAccessKeyInfo", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAccessKeyInfo", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_access_key_info_response(
+        xml_read(
+          Query.result(Query.Aws, "GetAccessKeyInfo", xml_parse(response.body)),
+          xml_shape_get_access_key_info_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetAccessKeyInfo",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      fail ClientError(
+        operation: "GetAccessKeyInfo",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn get_caller_identity(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetCallerIdentity", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_caller_identity(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetCallerIdentity", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetCallerIdentity",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetCallerIdentity", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetCallerIdentity", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_caller_identity_response(
+        xml_read(
+          Query.result(Query.Aws, "GetCallerIdentity", xml_parse(response.body)),
+          xml_shape_get_caller_identity_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetCallerIdentity",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      fail ClientError(
+        operation: "GetCallerIdentity",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn get_certificate(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetCertificate", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_certificate(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetCertificate", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetCertificate",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetCertificate", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetCertificate", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_certificate_response(
+        xml_read(
+          Query.result(Query.Aws, "GetCertificate", xml_parse(response.body)),
+          xml_shape_get_certificate_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetCertificate",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("MalformedCertificateSigningRequestException") -> {
+          modeled = decode_malformed_certificate_signing_request_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_certificate_signing_request_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetCertificate",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionalSignerUnavailableException") -> {
+          modeled = decode_regional_signer_unavailable_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_regional_signer_unavailable_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetCertificate",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SignerNotConfiguredException") -> {
+          modeled = decode_signer_not_configured_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_signer_not_configured_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetCertificate",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetCertificate",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_delegated_access_token(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetDelegatedAccessToken", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_delegated_access_token(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetDelegatedAccessToken", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetDelegatedAccessToken",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetDelegatedAccessToken", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "GetDelegatedAccessToken",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_delegated_access_token_response(
+        xml_read(
+          Query.result(Query.Aws, "GetDelegatedAccessToken", xml_parse(response.body)),
+          xml_shape_get_delegated_access_token_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetDelegatedAccessToken",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ExpiredTradeInTokenException") -> {
+          modeled = decode_expired_trade_in_token_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_expired_trade_in_token_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDelegatedAccessToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDelegatedAccessToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetDelegatedAccessToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetDelegatedAccessToken",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_federation_token(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetFederationToken", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_federation_token(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetFederationToken", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetFederationToken",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetFederationToken", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetFederationToken", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_federation_token_response(
+        xml_read(
+          Query.result(Query.Aws, "GetFederationToken", xml_parse(response.body)),
+          xml_shape_get_federation_token_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetFederationToken",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("MalformedPolicyDocument") -> {
+          modeled = decode_malformed_policy_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_policy_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFederationToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFederationToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetFederationToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetFederationToken",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_scoped_credentials(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetScopedCredentials", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_scoped_credentials(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetScopedCredentials", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetScopedCredentials",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetScopedCredentials", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetScopedCredentials", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_scoped_credentials_response(
+        xml_read(
+          Query.result(Query.Aws, "GetScopedCredentials", xml_parse(response.body)),
+          xml_shape_get_scoped_credentials_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetScopedCredentials",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("InsufficientSessionLifetime") -> {
+          modeled = decode_insufficient_session_lifetime_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_insufficient_session_lifetime_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetScopedCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidSubjectCredentials") -> {
+          modeled = decode_invalid_subject_credentials_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_subject_credentials_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetScopedCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("MalformedPolicyDocument") -> {
+          modeled = decode_malformed_policy_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_malformed_policy_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetScopedCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PackedPolicyTooLarge") -> {
+          modeled = decode_packed_policy_too_large_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_packed_policy_too_large_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetScopedCredentials",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetScopedCredentials",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_session_token(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSessionToken", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_session_token(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSessionToken", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSessionToken",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetSessionToken", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSessionToken", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_session_token_response(
+        xml_read(
+          Query.result(Query.Aws, "GetSessionToken", xml_parse(response.body)),
+          xml_shape_get_session_token_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetSessionToken",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("RegionDisabledException") -> {
+          modeled = decode_region_disabled_exception(
+            xml_read(Option.or_fail(document, InvalidWire), xml_shape_region_disabled_exception()),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetSessionToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSessionToken",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_trust_bundles(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTrustBundles", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_trust_bundles(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTrustBundles", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTrustBundles",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetTrustBundles", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTrustBundles", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_trust_bundles_response(
+        xml_read(
+          Query.result(Query.Aws, "GetTrustBundles", xml_parse(response.body)),
+          xml_shape_get_trust_bundles_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetTrustBundles",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_resource_not_found_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTrustBundles",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTrustBundles",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_web_identity_token(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetWebIdentityToken", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_web_identity_token(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetWebIdentityToken", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetWebIdentityToken",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetWebIdentityToken", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetWebIdentityToken", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_web_identity_token_response(
+        xml_read(
+          Query.result(Query.Aws, "GetWebIdentityToken", xml_parse(response.body)),
+          xml_shape_get_web_identity_token_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetWebIdentityToken",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("JWTPayloadSizeExceededException") -> {
+          modeled = decode_jwt_payload_size_exceeded_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_jwt_payload_size_exceeded_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetWebIdentityToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("OutboundWebIdentityFederationDisabledException") -> {
+          modeled = decode_outbound_web_identity_federation_disabled_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_outbound_web_identity_federation_disabled_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetWebIdentityToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("RegionalSignerUnavailableException") -> {
+          modeled = decode_regional_signer_unavailable_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_regional_signer_unavailable_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetWebIdentityToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SessionDurationEscalationException") -> {
+          modeled = decode_session_duration_escalation_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_session_duration_escalation_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetWebIdentityToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SignerNotConfiguredException") -> {
+          modeled = decode_signer_not_configured_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_signer_not_configured_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetWebIdentityToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetWebIdentityToken",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn issue_workload_identity_context(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_issue_workload_identity_context(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "IssueWorkloadIdentityContext",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_issue_workload_identity_context_response(
+        xml_read(
+          Query.result(Query.Aws, "IssueWorkloadIdentityContext", xml_parse(response.body)),
+          xml_shape_issue_workload_identity_context_response(),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      document = Query.error_element(Query.Aws, xml_parse(response.body)) escape { _ -> None }
+      code = Option.and_then(document, RestXml.error_code)
+      code match {
+        Some("InvalidAttestationDocument") -> {
+          modeled = decode_invalid_attestation_document_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_attestation_document_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "IssueWorkloadIdentityContext",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidWorkloadIdentityConfiguration") -> {
+          modeled = decode_invalid_workload_identity_configuration_exception(
+            xml_read(
+              Option.or_fail(document, InvalidWire),
+              xml_shape_invalid_workload_identity_configuration_exception(),
+            ),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "IssueWorkloadIdentityContext",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "IssueWorkloadIdentityContext",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

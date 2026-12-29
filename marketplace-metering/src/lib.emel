@@ -1,0 +1,1389 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSMPMeteringService {
+  suspend fn batch_meter_usage(input: Types.BatchMeterUsageRequest) -> Types.BatchMeterUsageResult
+    fails Types.DisabledApiException | Types.InternalServiceErrorException | Types.InvalidCustomerIdentifierException | Types.InvalidLicenseException | Types.InvalidProductCodeException | Types.InvalidTagException | Types.InvalidUsageAllocationsException | Types.InvalidUsageDimensionException | Types.ThrottlingException | Types.TimestampOutOfBoundsException | ClientError
+  suspend fn meter_usage(input: Types.MeterUsageRequest) -> Types.MeterUsageResult
+    fails Types.CustomerNotEntitledException | Types.DuplicateRequestException | Types.IdempotencyConflictException | Types.InternalServiceErrorException | Types.InvalidEndpointRegionException | Types.InvalidProductCodeException | Types.InvalidTagException | Types.InvalidUsageAllocationsException | Types.InvalidUsageDimensionException | Types.ThrottlingException | Types.TimestampOutOfBoundsException | ClientError
+  suspend fn register_usage(input: Types.RegisterUsageRequest) -> Types.RegisterUsageResult
+    fails Types.CustomerNotEntitledException | Types.DisabledApiException | Types.InternalServiceErrorException | Types.InvalidProductCodeException | Types.InvalidPublicKeyVersionException | Types.InvalidRegionException | Types.PlatformNotSupportedException | Types.ThrottlingException | ClientError
+  suspend fn resolve_customer(input: Types.ResolveCustomerRequest) -> Types.ResolveCustomerResult
+    fails Types.DisabledApiException | Types.ExpiredTokenException | Types.InternalServiceErrorException | Types.InvalidTokenException | Types.ThrottlingException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://metering-marketplace.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://metering-marketplace.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://metering-marketplace.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-eusc\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://metering-marketplace.{Region}.amazonaws.eu\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://metering.marketplace-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://metering.marketplace-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://metering.marketplace.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://metering.marketplace.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "aws-marketplace",
+    region,
+    parameters,
+  )
+}
+
+fn encode_batch_meter_usage_request(value: Types.BatchMeterUsageRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.usage_records,
+            |item| ("UsageRecords", Dynamic.Items(List.map(item, |x| encode_usage_record(x)))),
+          ),
+          Option.map(value.product_code, |item| ("ProductCode", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_usage_record(value: Types.UsageRecord) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "Timestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(value.timestamp.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Some(("CustomerIdentifier", Dynamic.Text(value.customer_identifier.value))),
+          Some(("Dimension", Dynamic.Text(value.dimension.value))),
+          Option.map(
+            value.quantity,
+            |item| ("Quantity", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.quantity_as_decimal,
+            |item| ("QuantityAsDecimal", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.usage_allocations,
+            |item| (
+              "UsageAllocations",
+              Dynamic.Items(List.map(item, |x| encode_usage_allocation(x))),
+            ),
+          ),
+          Option.map(
+            value.customer_aws_account_id,
+            |item| ("CustomerAWSAccountId", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.license_arn, |item| ("LicenseArn", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_usage_allocation(value: Types.UsageAllocation) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(
+            (
+              "AllocatedUsageQuantity",
+              Dynamic.Number(Number.from_int(value.allocated_usage_quantity.value)),
+            ),
+          ),
+          Option.map(
+            value.allocated_usage_quantity_as_decimal,
+            |item| ("AllocatedUsageQuantityAsDecimal", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_meter_usage_request(value: Types.MeterUsageRequest) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.product_code, |item| ("ProductCode", Dynamic.Text(item.value))),
+          Option.map(
+            value.timestamp,
+            |item| (
+              "Timestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+          Option.map(value.usage_dimension, |item| ("UsageDimension", Dynamic.Text(item.value))),
+          Option.map(
+            value.usage_quantity,
+            |item| ("UsageQuantity", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.usage_quantity_as_decimal,
+            |item| ("UsageQuantityAsDecimal", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.dry_run, |item| ("DryRun", Dynamic.Bool(item.value))),
+          Option.map(
+            value.usage_allocations,
+            |item| (
+              "UsageAllocations",
+              Dynamic.Items(List.map(item, |x| encode_usage_allocation(x))),
+            ),
+          ),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_register_usage_request(value: Types.RegisterUsageRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.product_code, |item| ("ProductCode", Dynamic.Text(item.value))),
+        Option.map(
+          value.public_key_version,
+          |item| ("PublicKeyVersion", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.nonce, |item| ("Nonce", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_resolve_customer_request(value: Types.ResolveCustomerRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.registration_token,
+          |item| ("RegistrationToken", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_batch_meter_usage_result(value: Dynamic.Dynamic) -> Types.BatchMeterUsageResult
+  fails InvalidWire {
+  {
+    Types.BatchMeterUsageResult(
+      results: Option.map(
+        without_null(wire_key(value, "Results")),
+        |item| List.map(wire_items(item), |x| decode_usage_record_result(x)),
+      ),
+      unprocessed_records: Option.map(
+        without_null(wire_key(value, "UnprocessedRecords")),
+        |item| List.map(wire_items(item), |x| decode_usage_record(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usage_record_result(value: Dynamic.Dynamic) -> Types.UsageRecordResult fails InvalidWire {
+  {
+    Types.UsageRecordResult(
+      usage_record: Option.map(
+        without_null(wire_key(value, "UsageRecord")),
+        |item| decode_usage_record(item),
+      ),
+      metering_record_id: Option.map(
+        without_null(wire_key(value, "MeteringRecordId")),
+        |item| Dynamic.string(item),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_usage_record_result_status(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usage_record(value: Dynamic.Dynamic) -> Types.UsageRecord fails InvalidWire {
+  {
+    Types.UsageRecord(
+      timestamp: Types.Timestamp(
+        value: Scalar.parse_timestamp(
+          epoch_text(Option.or_fail(without_null(wire_key(value, "Timestamp")), InvalidWire)),
+          Scalar.EpochSeconds,
+        ),
+      ),
+      customer_identifier: Types.CustomerIdentifier(
+        value: Dynamic.string(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "CustomerIdentifier")), Json.parse("\"\"")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      dimension: Types.UsageDimension(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Dimension")), InvalidWire),
+        ),
+      ),
+      quantity: Option.map(
+        without_null(wire_key(value, "Quantity")),
+        |item| Types.UsageQuantity(value: Dynamic.int(item)),
+      ),
+      quantity_as_decimal: Option.map(
+        without_null(wire_key(value, "QuantityAsDecimal")),
+        |item| Types.UsageQuantityAsDecimalString(value: Dynamic.string(item)),
+      ),
+      usage_allocations: Option.map(
+        without_null(wire_key(value, "UsageAllocations")),
+        |item| List.map(wire_items(item), |x| decode_usage_allocation(x)),
+      ),
+      customer_aws_account_id: Option.map(
+        without_null(wire_key(value, "CustomerAWSAccountId")),
+        |item| Types.CustomerAwsAccountId(value: Dynamic.string(item)),
+      ),
+      license_arn: Option.map(
+        without_null(wire_key(value, "LicenseArn")),
+        |item| Types.LicenseArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usage_allocation(value: Dynamic.Dynamic) -> Types.UsageAllocation fails InvalidWire {
+  {
+    Types.UsageAllocation(
+      allocated_usage_quantity: Types.AllocatedUsageQuantity(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "AllocatedUsageQuantity")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      allocated_usage_quantity_as_decimal: Option.map(
+        without_null(wire_key(value, "AllocatedUsageQuantityAsDecimal")),
+        |item| Types.AllocatedUsageQuantityAsDecimalString(value: Dynamic.string(item)),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_usage_record_result_status(value: Dynamic.Dynamic) -> Types.UsageRecordResultStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "Success"               -> Types.UsageRecordResultStatus.Success
+      "CustomerNotSubscribed" -> Types.UsageRecordResultStatus.CustomerNotSubscribed
+      "DuplicateRecord"       -> Types.UsageRecordResultStatus.DuplicateRecord
+      raw                     -> Types.UsageRecordResultStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_disabled_api_exception(value: Dynamic.Dynamic) -> Types.DisabledApiException
+  fails InvalidWire {
+  {
+    Types.DisabledApiException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_service_error_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InternalServiceErrorException fails InvalidWire {
+  {
+    Types.InternalServiceErrorException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_customer_identifier_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidCustomerIdentifierException fails InvalidWire {
+  {
+    Types.InvalidCustomerIdentifierException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_license_exception(value: Dynamic.Dynamic) -> Types.InvalidLicenseException
+  fails InvalidWire {
+  {
+    Types.InvalidLicenseException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_product_code_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidProductCodeException fails InvalidWire {
+  {
+    Types.InvalidProductCodeException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_tag_exception(value: Dynamic.Dynamic) -> Types.InvalidTagException
+  fails InvalidWire {
+  {
+    Types.InvalidTagException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_usage_allocations_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidUsageAllocationsException fails InvalidWire {
+  {
+    Types.InvalidUsageAllocationsException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_usage_dimension_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidUsageDimensionException fails InvalidWire {
+  {
+    Types.InvalidUsageDimensionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_timestamp_out_of_bounds_exception(
+  value: Dynamic.Dynamic,
+) -> Types.TimestampOutOfBoundsException fails InvalidWire {
+  {
+    Types.TimestampOutOfBoundsException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_meter_usage_result(value: Dynamic.Dynamic) -> Types.MeterUsageResult fails InvalidWire {
+  {
+    Types.MeterUsageResult(
+      metering_record_id: Option.map(
+        without_null(wire_key(value, "MeteringRecordId")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_customer_not_entitled_exception(
+  value: Dynamic.Dynamic,
+) -> Types.CustomerNotEntitledException fails InvalidWire {
+  {
+    Types.CustomerNotEntitledException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_duplicate_request_exception(value: Dynamic.Dynamic) -> Types.DuplicateRequestException
+  fails InvalidWire {
+  {
+    Types.DuplicateRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_idempotency_conflict_exception(
+  value: Dynamic.Dynamic,
+) -> Types.IdempotencyConflictException fails InvalidWire {
+  {
+    Types.IdempotencyConflictException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_endpoint_region_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidEndpointRegionException fails InvalidWire {
+  {
+    Types.InvalidEndpointRegionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_register_usage_result(value: Dynamic.Dynamic) -> Types.RegisterUsageResult
+  fails InvalidWire {
+  {
+    Types.RegisterUsageResult(
+      public_key_rotation_timestamp: Option.map(
+        without_null(wire_key(value, "PublicKeyRotationTimestamp")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      signature: Option.map(
+        without_null(wire_key(value, "Signature")),
+        |item| Types.NonEmptyString(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_public_key_version_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidPublicKeyVersionException fails InvalidWire {
+  {
+    Types.InvalidPublicKeyVersionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_region_exception(value: Dynamic.Dynamic) -> Types.InvalidRegionException
+  fails InvalidWire {
+  {
+    Types.InvalidRegionException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_platform_not_supported_exception(
+  value: Dynamic.Dynamic,
+) -> Types.PlatformNotSupportedException fails InvalidWire {
+  {
+    Types.PlatformNotSupportedException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resolve_customer_result(value: Dynamic.Dynamic) -> Types.ResolveCustomerResult
+  fails InvalidWire {
+  {
+    Types.ResolveCustomerResult(
+      customer_identifier: Option.map(
+        without_null(wire_key(value, "CustomerIdentifier")),
+        |item| Types.CustomerIdentifier(value: Dynamic.string(item)),
+      ),
+      product_code: Option.map(
+        without_null(wire_key(value, "ProductCode")),
+        |item| Types.ProductCode(value: Dynamic.string(item)),
+      ),
+      customer_aws_account_id: Option.map(
+        without_null(wire_key(value, "CustomerAWSAccountId")),
+        |item| Types.CustomerAwsAccountId(value: Dynamic.string(item)),
+      ),
+      license_arn: Option.map(
+        without_null(wire_key(value, "LicenseArn")),
+        |item| Types.LicenseArn(value: Dynamic.string(item)),
+      ),
+      metadata: Option.map(without_null(wire_key(value, "Metadata")), |item| decode_metadata(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_metadata(value: Dynamic.Dynamic) -> Types.Metadata fails InvalidWire {
+  {
+    Types.Metadata(
+      agreement_id: Option.map(
+        without_null(wire_key(value, "AgreementId")),
+        |item| Types.AgreementId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_expired_token_exception(value: Dynamic.Dynamic) -> Types.ExpiredTokenException
+  fails InvalidWire {
+  {
+    Types.ExpiredTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_token_exception(value: Dynamic.Dynamic) -> Types.InvalidTokenException
+  fails InvalidWire {
+  {
+    Types.InvalidTokenException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_batch_meter_usage(endpoint: String, input: Types.BatchMeterUsageRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AWSMPMeteringService", "BatchMeterUsage", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_batch_meter_usage_request(input)),
+  )
+}
+
+fn request_meter_usage(endpoint: String, input: Types.MeterUsageRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AWSMPMeteringService", "MeterUsage", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_meter_usage_request(input)),
+  )
+}
+
+fn request_register_usage(endpoint: String, input: Types.RegisterUsageRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AWSMPMeteringService", "RegisterUsage", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_register_usage_request(input)),
+  )
+}
+
+fn request_resolve_customer(endpoint: String, input: Types.ResolveCustomerRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "AWSMPMeteringService", "ResolveCustomer", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_resolve_customer_request(input)),
+  )
+}
+
+pub opaque type AWSMPMeteringServiceClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSMPMeteringServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSMPMeteringServiceClientConfig(region:, credentials:)
+}
+
+pub handler AWSMPMeteringServiceClient(
+  config: AWSMPMeteringServiceClientConfig,
+): AWSMPMeteringService {
+  init(config: AWSMPMeteringServiceClientConfig) { Self(config: config) }
+
+  suspend fn batch_meter_usage(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchMeterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_meter_usage(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchMeterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchMeterUsage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "BatchMeterUsage", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "BatchMeterUsage", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_meter_usage_result(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "BatchMeterUsage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DisabledApiException") -> {
+          modeled = decode_disabled_api_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceErrorException") -> {
+          modeled = decode_internal_service_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidCustomerIdentifierException") -> {
+          modeled = decode_invalid_customer_identifier_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidLicenseException") -> {
+          modeled = decode_invalid_license_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidProductCodeException") -> {
+          modeled = decode_invalid_product_code_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidTagException") -> {
+          modeled = decode_invalid_tag_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidUsageAllocationsException") -> {
+          modeled = decode_invalid_usage_allocations_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidUsageDimensionException") -> {
+          modeled = decode_invalid_usage_dimension_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TimestampOutOfBoundsException") -> {
+          modeled = decode_timestamp_out_of_bounds_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchMeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchMeterUsage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn meter_usage(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "MeterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_meter_usage(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "MeterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "MeterUsage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "MeterUsage", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "MeterUsage", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_meter_usage_result(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "MeterUsage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CustomerNotEntitledException") -> {
+          modeled = decode_customer_not_entitled_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("DuplicateRequestException") -> {
+          modeled = decode_duplicate_request_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("IdempotencyConflictException") -> {
+          modeled = decode_idempotency_conflict_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceErrorException") -> {
+          modeled = decode_internal_service_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidEndpointRegionException") -> {
+          modeled = decode_invalid_endpoint_region_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidProductCodeException") -> {
+          modeled = decode_invalid_product_code_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidTagException") -> {
+          modeled = decode_invalid_tag_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidUsageAllocationsException") -> {
+          modeled = decode_invalid_usage_allocations_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidUsageDimensionException") -> {
+          modeled = decode_invalid_usage_dimension_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TimestampOutOfBoundsException") -> {
+          modeled = decode_timestamp_out_of_bounds_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "MeterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "MeterUsage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn register_usage(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "RegisterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_register_usage(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "RegisterUsage", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "RegisterUsage",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "RegisterUsage", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "RegisterUsage", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_register_usage_result(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "RegisterUsage",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("CustomerNotEntitledException") -> {
+          modeled = decode_customer_not_entitled_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("DisabledApiException") -> {
+          modeled = decode_disabled_api_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceErrorException") -> {
+          modeled = decode_internal_service_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidProductCodeException") -> {
+          modeled = decode_invalid_product_code_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidPublicKeyVersionException") -> {
+          modeled = decode_invalid_public_key_version_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRegionException") -> {
+          modeled = decode_invalid_region_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("PlatformNotSupportedException") -> {
+          modeled = decode_platform_not_supported_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterUsage",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RegisterUsage",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn resolve_customer(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ResolveCustomer", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_resolve_customer(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ResolveCustomer", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ResolveCustomer",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ResolveCustomer", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ResolveCustomer", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_resolve_customer_result(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ResolveCustomer",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DisabledApiException") -> {
+          modeled = decode_disabled_api_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ResolveCustomer",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ResolveCustomer",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServiceErrorException") -> {
+          modeled = decode_internal_service_error_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ResolveCustomer",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidTokenException") -> {
+          modeled = decode_invalid_token_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ResolveCustomer",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ResolveCustomer",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ResolveCustomer",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

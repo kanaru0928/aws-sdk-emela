@@ -1,0 +1,1248 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect AWSSSOOIDCService {
+  suspend fn create_token(input: Types.CreateTokenRequest) -> Types.CreateTokenResponse
+    fails Types.AccessDeniedException | Types.AuthorizationPendingException | Types.ExpiredTokenException | Types.InternalServerException | Types.InvalidClientException | Types.InvalidGrantException | Types.InvalidRequestException | Types.InvalidScopeException | Types.SlowDownException | Types.UnauthorizedClientException | Types.UnsupportedGrantTypeException | ClientError
+  suspend fn create_token_with_iam(
+    input: Types.CreateTokenWithIamRequest,
+  ) -> Types.CreateTokenWithIamResponse
+    fails Types.AccessDeniedException | Types.AuthorizationPendingException | Types.ExpiredTokenException | Types.InternalServerException | Types.InvalidClientException | Types.InvalidGrantException | Types.InvalidRequestException | Types.InvalidRequestRegionException | Types.InvalidScopeException | Types.SlowDownException | Types.UnauthorizedClientException | Types.UnsupportedGrantTypeException | ClientError
+  suspend fn register_client(input: Types.RegisterClientRequest) -> Types.RegisterClientResponse
+    fails Types.InternalServerException | Types.InvalidClientMetadataException | Types.InvalidRedirectUriException | Types.InvalidRequestException | Types.InvalidScopeException | Types.SlowDownException | Types.UnsupportedGrantTypeException | ClientError
+  suspend fn start_device_authorization(
+    input: Types.StartDeviceAuthorizationRequest,
+  ) -> Types.StartDeviceAuthorizationResponse
+    fails Types.InternalServerException | Types.InvalidClientException | Types.InvalidRequestException | Types.SlowDownException | Types.UnauthorizedClientException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oidc-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://oidc.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://oidc-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://oidc.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://oidc.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "sso-oauth",
+    region,
+    parameters,
+  )
+}
+
+fn decode_create_token_response(value: Dynamic.Dynamic) -> Types.CreateTokenResponse
+  fails InvalidWire {
+  {
+    Types.CreateTokenResponse(
+      access_token: Option.map(
+        without_null(wire_key(value, "accessToken")),
+        |item| Types.AccessToken(value: Dynamic.string(item)),
+      ),
+      token_type: Option.map(
+        without_null(wire_key(value, "tokenType")),
+        |item| Types.TokenType(value: Dynamic.string(item)),
+      ),
+      expires_in: Types.ExpirationInSeconds(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "expiresIn")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      refresh_token: Option.map(
+        without_null(wire_key(value, "refreshToken")),
+        |item| Types.RefreshToken(value: Dynamic.string(item)),
+      ),
+      id_token: Option.map(
+        without_null(wire_key(value, "idToken")),
+        |item| Types.IdToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      reason: Option.map(
+        without_null(wire_key(value, "reason")),
+        |item| decode_access_denied_exception_reason(item),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception_reason(
+  value: Dynamic.Dynamic,
+) -> Types.AccessDeniedExceptionReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "KMS_AccessDeniedException" -> Types.AccessDeniedExceptionReason.KmsAccessDenied
+      raw                         -> Types.AccessDeniedExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_authorization_pending_exception(
+  value: Dynamic.Dynamic,
+) -> Types.AuthorizationPendingException fails InvalidWire {
+  {
+    Types.AuthorizationPendingException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_expired_token_exception(value: Dynamic.Dynamic) -> Types.ExpiredTokenException
+  fails InvalidWire {
+  {
+    Types.ExpiredTokenException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_client_exception(value: Dynamic.Dynamic) -> Types.InvalidClientException
+  fails InvalidWire {
+  {
+    Types.InvalidClientException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_grant_exception(value: Dynamic.Dynamic) -> Types.InvalidGrantException
+  fails InvalidWire {
+  {
+    Types.InvalidGrantException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      reason: Option.map(
+        without_null(wire_key(value, "reason")),
+        |item| decode_invalid_request_exception_reason(item),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception_reason(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidRequestExceptionReason fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "KMS_NotFoundException"        -> Types.InvalidRequestExceptionReason.KmsKeyNotFound
+      "KMS_InvalidKeyUsageException" -> Types.InvalidRequestExceptionReason.KmsInvalidKeyUsage
+      "KMS_InvalidStateException"    -> Types.InvalidRequestExceptionReason.KmsInvalidState
+      "KMS_DisabledException"        -> Types.InvalidRequestExceptionReason.KmsDisabledKey
+      raw                            -> Types.InvalidRequestExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_scope_exception(value: Dynamic.Dynamic) -> Types.InvalidScopeException
+  fails InvalidWire {
+  {
+    Types.InvalidScopeException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_slow_down_exception(value: Dynamic.Dynamic) -> Types.SlowDownException fails InvalidWire {
+  {
+    Types.SlowDownException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_unauthorized_client_exception(value: Dynamic.Dynamic) -> Types.UnauthorizedClientException
+  fails InvalidWire {
+  {
+    Types.UnauthorizedClientException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_unsupported_grant_type_exception(
+  value: Dynamic.Dynamic,
+) -> Types.UnsupportedGrantTypeException fails InvalidWire {
+  {
+    Types.UnsupportedGrantTypeException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_token_with_iam_response(value: Dynamic.Dynamic) -> Types.CreateTokenWithIamResponse
+  fails InvalidWire {
+  {
+    Types.CreateTokenWithIamResponse(
+      access_token: Option.map(
+        without_null(wire_key(value, "accessToken")),
+        |item| Types.AccessToken(value: Dynamic.string(item)),
+      ),
+      token_type: Option.map(
+        without_null(wire_key(value, "tokenType")),
+        |item| Types.TokenType(value: Dynamic.string(item)),
+      ),
+      expires_in: Types.ExpirationInSeconds(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "expiresIn")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      refresh_token: Option.map(
+        without_null(wire_key(value, "refreshToken")),
+        |item| Types.RefreshToken(value: Dynamic.string(item)),
+      ),
+      id_token: Option.map(
+        without_null(wire_key(value, "idToken")),
+        |item| Types.IdToken(value: Dynamic.string(item)),
+      ),
+      issued_token_type: Option.map(
+        without_null(wire_key(value, "issuedTokenType")),
+        |item| Types.TokenTypeUri(value: Dynamic.string(item)),
+      ),
+      scope: Option.map(
+        without_null(wire_key(value, "scope")),
+        |item| List.map(wire_items(item), |x| Types.Scope(value: Dynamic.string(x))),
+      ),
+      aws_additional_details: Option.map(
+        without_null(wire_key(value, "awsAdditionalDetails")),
+        |item| decode_aws_additional_details(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_aws_additional_details(value: Dynamic.Dynamic) -> Types.AwsAdditionalDetails
+  fails InvalidWire {
+  {
+    Types.AwsAdditionalDetails(
+      identity_context: Option.map(
+        without_null(wire_key(value, "identityContext")),
+        |item| Types.IdentityContext(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_region_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidRequestRegionException fails InvalidWire {
+  {
+    Types.InvalidRequestRegionException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+      endpoint: Option.map(
+        without_null(wire_key(value, "endpoint")),
+        |item| Types.Location(value: Dynamic.string(item)),
+      ),
+      region: Option.map(
+        without_null(wire_key(value, "region")),
+        |item| Types.Region(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_register_client_response(value: Dynamic.Dynamic) -> Types.RegisterClientResponse
+  fails InvalidWire {
+  {
+    Types.RegisterClientResponse(
+      client_id: Option.map(
+        without_null(wire_key(value, "clientId")),
+        |item| Types.ClientId(value: Dynamic.string(item)),
+      ),
+      client_secret: Option.map(
+        without_null(wire_key(value, "clientSecret")),
+        |item| Types.ClientSecret(value: Dynamic.string(item)),
+      ),
+      client_id_issued_at: Types.LongTimeStampType(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "clientIdIssuedAt")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      client_secret_expires_at: Types.LongTimeStampType(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "clientSecretExpiresAt")), Json.parse("0")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      authorization_endpoint: Option.map(
+        without_null(wire_key(value, "authorizationEndpoint")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      token_endpoint: Option.map(
+        without_null(wire_key(value, "tokenEndpoint")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_client_metadata_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidClientMetadataException fails InvalidWire {
+  {
+    Types.InvalidClientMetadataException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_redirect_uri_exception(
+  value: Dynamic.Dynamic,
+) -> Types.InvalidRedirectUriException fails InvalidWire {
+  {
+    Types.InvalidRedirectUriException(
+      error_value: Option.map(
+        without_null(wire_key(value, "error")),
+        |item| Types.Error(value: Dynamic.string(item)),
+      ),
+      error_description: Option.map(
+        without_null(wire_key(value, "error_description")),
+        |item| Types.ErrorDescription(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_device_authorization_response(
+  value: Dynamic.Dynamic,
+) -> Types.StartDeviceAuthorizationResponse fails InvalidWire {
+  {
+    Types.StartDeviceAuthorizationResponse(
+      device_code: Option.map(
+        without_null(wire_key(value, "deviceCode")),
+        |item| Types.DeviceCode(value: Dynamic.string(item)),
+      ),
+      user_code: Option.map(
+        without_null(wire_key(value, "userCode")),
+        |item| Types.UserCode(value: Dynamic.string(item)),
+      ),
+      verification_uri: Option.map(
+        without_null(wire_key(value, "verificationUri")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      verification_uri_complete: Option.map(
+        without_null(wire_key(value, "verificationUriComplete")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      expires_in: Types.ExpirationInSeconds(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "expiresIn")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      interval: Types.IntervalInSeconds(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "interval")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_token(endpoint: String, input: Types.CreateTokenRequest) {
+  url = wire_url(endpoint, "/token", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_id, |item| ("clientId", Dynamic.Text(item.value))),
+            Option.map(input.client_secret, |item| ("clientSecret", Dynamic.Text(item.value))),
+            Option.map(input.code, |item| ("code", Dynamic.Text(item.value))),
+            Option.map(input.code_verifier, |item| ("codeVerifier", Dynamic.Text(item.value))),
+            Option.map(input.device_code, |item| ("deviceCode", Dynamic.Text(item.value))),
+            Option.map(input.grant_type, |item| ("grantType", Dynamic.Text(item.value))),
+            Option.map(input.redirect_uri, |item| ("redirectUri", Dynamic.Text(item.value))),
+            Option.map(input.refresh_token, |item| ("refreshToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.scope,
+              |item| ("scope", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_create_token_with_iam(endpoint: String, input: Types.CreateTokenWithIamRequest) {
+  url = wire_url(endpoint, "/token", "aws_iam=t", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.assertion, |item| ("assertion", Dynamic.Text(item.value))),
+            Option.map(input.client_id, |item| ("clientId", Dynamic.Text(item.value))),
+            Option.map(input.code, |item| ("code", Dynamic.Text(item.value))),
+            Option.map(input.code_verifier, |item| ("codeVerifier", Dynamic.Text(item.value))),
+            Option.map(input.grant_type, |item| ("grantType", Dynamic.Text(item.value))),
+            Option.map(input.redirect_uri, |item| ("redirectUri", Dynamic.Text(item.value))),
+            Option.map(input.refresh_token, |item| ("refreshToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.requested_token_type,
+              |item| ("requestedTokenType", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.scope,
+              |item| ("scope", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.subject_token, |item| ("subjectToken", Dynamic.Text(item.value))),
+            Option.map(
+              input.subject_token_type,
+              |item| ("subjectTokenType", Dynamic.Text(item.value)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_register_client(endpoint: String, input: Types.RegisterClientRequest) {
+  url = wire_url(endpoint, "/client/register", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_name, |item| ("clientName", Dynamic.Text(item.value))),
+            Option.map(input.client_type, |item| ("clientType", Dynamic.Text(item.value))),
+            Option.map(
+              input.entitled_application_arn,
+              |item| ("entitledApplicationArn", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.grant_types,
+              |item| ("grantTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.issuer_url, |item| ("issuerUrl", Dynamic.Text(item.value))),
+            Option.map(
+              input.redirect_uris,
+              |item| ("redirectUris", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(
+              input.scopes,
+              |item| ("scopes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_device_authorization(
+  endpoint: String,
+  input: Types.StartDeviceAuthorizationRequest,
+) {
+  url = wire_url(endpoint, "/device_authorization", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_id, |item| ("clientId", Dynamic.Text(item.value))),
+            Option.map(input.client_secret, |item| ("clientSecret", Dynamic.Text(item.value))),
+            Option.map(input.start_url, |item| ("startUrl", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type AWSSSOOIDCServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> AWSSSOOIDCServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  AWSSSOOIDCServiceClientConfig(region:, credentials:)
+}
+
+pub handler AWSSSOOIDCServiceClient(config: AWSSSOOIDCServiceClientConfig): AWSSSOOIDCService {
+  init(config: AWSSSOOIDCServiceClientConfig) { Self(config: config) }
+
+  suspend fn create_token(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateToken", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_token(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateToken", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateToken", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_token_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateToken",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("AuthorizationPendingException") -> {
+          modeled = decode_authorization_pending_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidClientException") -> {
+          modeled = decode_invalid_client_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidGrantException") -> {
+          modeled = decode_invalid_grant_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidScopeException") -> {
+          modeled = decode_invalid_scope_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SlowDownException") -> {
+          modeled = decode_slow_down_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnauthorizedClientException") -> {
+          modeled = decode_unauthorized_client_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedGrantTypeException") -> {
+          modeled = decode_unsupported_grant_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateToken",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateToken",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn create_token_with_iam(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateTokenWithIAM", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_token_with_iam(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateTokenWithIAM", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateTokenWithIAM",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateTokenWithIAM", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateTokenWithIAM", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_token_with_iam_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CreateTokenWithIAM",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("AuthorizationPendingException") -> {
+          modeled = decode_authorization_pending_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ExpiredTokenException") -> {
+          modeled = decode_expired_token_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidClientException") -> {
+          modeled = decode_invalid_client_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidGrantException") -> {
+          modeled = decode_invalid_grant_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestRegionException") -> {
+          modeled = decode_invalid_request_region_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidScopeException") -> {
+          modeled = decode_invalid_scope_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SlowDownException") -> {
+          modeled = decode_slow_down_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnauthorizedClientException") -> {
+          modeled = decode_unauthorized_client_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedGrantTypeException") -> {
+          modeled = decode_unsupported_grant_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateTokenWithIAM",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateTokenWithIAM",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn register_client(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "RegisterClient", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_register_client(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "RegisterClient", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "RegisterClient", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_register_client_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "RegisterClient",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidClientMetadataException") -> {
+          modeled = decode_invalid_client_metadata_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRedirectUriException") -> {
+          modeled = decode_invalid_redirect_uri_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidScopeException") -> {
+          modeled = decode_invalid_scope_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SlowDownException") -> {
+          modeled = decode_slow_down_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnsupportedGrantTypeException") -> {
+          modeled = decode_unsupported_grant_type_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RegisterClient",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RegisterClient",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_device_authorization(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartDeviceAuthorization", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_device_authorization(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartDeviceAuthorization", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "StartDeviceAuthorization",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_device_authorization_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "StartDeviceAuthorization",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDeviceAuthorization",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidClientException") -> {
+          modeled = decode_invalid_client_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDeviceAuthorization",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDeviceAuthorization",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("SlowDownException") -> {
+          modeled = decode_slow_down_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartDeviceAuthorization",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("UnauthorizedClientException") -> {
+          modeled = decode_unauthorized_client_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "StartDeviceAuthorization",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartDeviceAuthorization",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

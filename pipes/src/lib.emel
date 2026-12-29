@@ -1,0 +1,4981 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect Pipes {
+  suspend fn create_pipe(input: Types.CreatePipeRequest) -> Types.CreatePipeResponse
+    fails Types.ConflictException | Types.InternalException | Types.NotFoundException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_pipe(input: Types.DeletePipeRequest) -> Types.DeletePipeResponse
+    fails Types.ConflictException | Types.InternalException | Types.NotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn describe_pipe(input: Types.DescribePipeRequest) -> Types.DescribePipeResponse
+    fails Types.InternalException | Types.NotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_pipes(input: Types.ListPipesRequest) -> Types.ListPipesResponse
+    fails Types.InternalException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InternalException | Types.NotFoundException | Types.ValidationException | ClientError
+  suspend fn start_pipe(input: Types.StartPipeRequest) -> Types.StartPipeResponse
+    fails Types.ConflictException | Types.InternalException | Types.NotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn stop_pipe(input: Types.StopPipeRequest) -> Types.StopPipeResponse
+    fails Types.ConflictException | Types.InternalException | Types.NotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InternalException | Types.NotFoundException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InternalException | Types.NotFoundException | Types.ValidationException | ClientError
+  suspend fn update_pipe(input: Types.UpdatePipeRequest) -> Types.UpdatePipeResponse
+    fails Types.ConflictException | Types.InternalException | Types.NotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://pipes-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://pipes-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://pipes.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://pipes.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "pipes",
+    region,
+    parameters,
+  )
+}
+
+fn encode_pipe_enrichment_parameters(value: Types.PipeEnrichmentParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.input_template, |item| ("InputTemplate", Dynamic.Text(item.value))),
+          Option.map(
+            value.http_parameters,
+            |item| ("HttpParameters", encode_pipe_enrichment_http_parameters(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_pipe_enrichment_http_parameters(
+  value: Types.PipeEnrichmentHttpParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.path_parameter_values,
+          |item| ("PathParameterValues", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.header_parameters,
+          |item| (
+            "HeaderParameters",
+            Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+        Option.map(
+          value.query_string_parameters,
+          |item| (
+            "QueryStringParameters",
+            Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_log_configuration_parameters(
+  value: Types.PipeLogConfigurationParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.s3log_destination,
+            |item| ("S3LogDestination", encode_s3log_destination_parameters(item)),
+          ),
+          Option.map(
+            value.firehose_log_destination,
+            |item| ("FirehoseLogDestination", encode_firehose_log_destination_parameters(item)),
+          ),
+          Option.map(
+            value.cloudwatch_logs_log_destination,
+            |item| (
+              "CloudwatchLogsLogDestination",
+              encode_cloudwatch_logs_log_destination_parameters(item),
+            ),
+          ),
+          Some(("Level", Dynamic.Text(value.level.value))),
+          Option.map(
+            value.include_execution_data,
+            |item| (
+              "IncludeExecutionData",
+              Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_s3log_destination_parameters(value: Types.S3logDestinationParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("BucketName", Dynamic.Text(value.bucket_name))),
+        Some(("BucketOwner", Dynamic.Text(value.bucket_owner))),
+        Option.map(value.output_format, |item| ("OutputFormat", Dynamic.Text(item.value))),
+        Option.map(value.prefix, |item| ("Prefix", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_firehose_log_destination_parameters(
+  value: Types.FirehoseLogDestinationParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("DeliveryStreamArn", Dynamic.Text(value.delivery_stream_arn.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cloudwatch_logs_log_destination_parameters(
+  value: Types.CloudwatchLogsLogDestinationParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("LogGroupArn", Dynamic.Text(value.log_group_arn.value)))], |pair| pair),
+  )
+}
+
+fn encode_pipe_source_parameters(value: Types.PipeSourceParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.filter_criteria,
+            |item| ("FilterCriteria", encode_filter_criteria(item)),
+          ),
+          Option.map(
+            value.kinesis_stream_parameters,
+            |item| ("KinesisStreamParameters", encode_pipe_source_kinesis_stream_parameters(item)),
+          ),
+          Option.map(
+            value.dynamo_db_stream_parameters,
+            |item| (
+              "DynamoDBStreamParameters",
+              encode_pipe_source_dynamo_db_stream_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.sqs_queue_parameters,
+            |item| ("SqsQueueParameters", encode_pipe_source_sqs_queue_parameters(item)),
+          ),
+          Option.map(
+            value.active_mq_broker_parameters,
+            |item| (
+              "ActiveMQBrokerParameters",
+              encode_pipe_source_active_mq_broker_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.rabbit_mq_broker_parameters,
+            |item| (
+              "RabbitMQBrokerParameters",
+              encode_pipe_source_rabbit_mq_broker_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.managed_streaming_kafka_parameters,
+            |item| (
+              "ManagedStreamingKafkaParameters",
+              encode_pipe_source_managed_streaming_kafka_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.self_managed_kafka_parameters,
+            |item| (
+              "SelfManagedKafkaParameters",
+              encode_pipe_source_self_managed_kafka_parameters(item),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_filter_criteria(value: Types.FilterCriteria) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.filters,
+            |item| ("Filters", Dynamic.Items(List.map(item, |x| encode_filter(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_filter(value: Types.Filter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.pattern, |item| ("Pattern", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_source_kinesis_stream_parameters(
+  value: Types.PipeSourceKinesisStreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.dead_letter_config,
+            |item| ("DeadLetterConfig", encode_dead_letter_config(item)),
+          ),
+          Option.map(
+            value.on_partial_batch_item_failure,
+            |item| ("OnPartialBatchItemFailure", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_record_age_in_seconds,
+            |item| ("MaximumRecordAgeInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_retry_attempts,
+            |item| ("MaximumRetryAttempts", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.parallelization_factor,
+            |item| ("ParallelizationFactor", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Some(("StartingPosition", Dynamic.Text(value.starting_position.value))),
+          Option.map(
+            value.starting_position_timestamp,
+            |item| (
+              "StartingPositionTimestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dead_letter_config(value: Types.DeadLetterConfig) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.arn, |item| ("Arn", Dynamic.Text(item.value)))], |pair| pair),
+  )
+}
+
+fn encode_pipe_source_dynamo_db_stream_parameters(
+  value: Types.PipeSourceDynamoDbStreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.dead_letter_config,
+            |item| ("DeadLetterConfig", encode_dead_letter_config(item)),
+          ),
+          Option.map(
+            value.on_partial_batch_item_failure,
+            |item| ("OnPartialBatchItemFailure", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_record_age_in_seconds,
+            |item| ("MaximumRecordAgeInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_retry_attempts,
+            |item| ("MaximumRetryAttempts", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.parallelization_factor,
+            |item| ("ParallelizationFactor", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Some(("StartingPosition", Dynamic.Text(value.starting_position.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_pipe_source_sqs_queue_parameters(
+  value: Types.PipeSourceSqsQueueParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.batch_size,
+          |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.maximum_batching_window_in_seconds,
+          |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_source_active_mq_broker_parameters(
+  value: Types.PipeSourceActiveMqBrokerParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Credentials", encode_mq_broker_access_credentials(value.credentials))),
+          Some(("QueueName", Dynamic.Text(value.queue_name.value))),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_mq_broker_access_credentials(value: Types.MqBrokerAccessCredentials) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.MqBrokerAccessCredentials.BasicAuth(item) -> Dynamic.object(
+      [("BasicAuth", Dynamic.Text(item.value))],
+    )
+    Types.MqBrokerAccessCredentials.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_pipe_source_rabbit_mq_broker_parameters(
+  value: Types.PipeSourceRabbitMqBrokerParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Credentials", encode_mq_broker_access_credentials(value.credentials))),
+          Some(("QueueName", Dynamic.Text(value.queue_name.value))),
+          Option.map(value.virtual_host, |item| ("VirtualHost", Dynamic.Text(item.value))),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_pipe_source_managed_streaming_kafka_parameters(
+  value: Types.PipeSourceManagedStreamingKafkaParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TopicName", Dynamic.Text(value.topic_name.value))),
+          Option.map(
+            value.starting_position,
+            |item| ("StartingPosition", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.consumer_group_id, |item| ("ConsumerGroupID", Dynamic.Text(item.value))),
+          Option.map(
+            value.credentials,
+            |item| ("Credentials", encode_msk_access_credentials(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_msk_access_credentials(value: Types.MskAccessCredentials) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.MskAccessCredentials.SaslScram512auth(item) -> Dynamic.object(
+      [("SaslScram512Auth", Dynamic.Text(item.value))],
+    )
+    Types.MskAccessCredentials.ClientCertificateTlsAuth(item) -> Dynamic.object(
+      [("ClientCertificateTlsAuth", Dynamic.Text(item.value))],
+    )
+    Types.MskAccessCredentials.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_pipe_source_self_managed_kafka_parameters(
+  value: Types.PipeSourceSelfManagedKafkaParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TopicName", Dynamic.Text(value.topic_name.value))),
+          Option.map(
+            value.starting_position,
+            |item| ("StartingPosition", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.additional_bootstrap_servers,
+            |item| (
+              "AdditionalBootstrapServers",
+              Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+          ),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.consumer_group_id, |item| ("ConsumerGroupID", Dynamic.Text(item.value))),
+          Option.map(
+            value.credentials,
+            |item| (
+              "Credentials",
+              encode_self_managed_kafka_access_configuration_credentials(item),
+            ),
+          ),
+          Option.map(
+            value.server_root_ca_certificate,
+            |item| ("ServerRootCaCertificate", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.vpc,
+            |item| ("Vpc", encode_self_managed_kafka_access_configuration_vpc(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_self_managed_kafka_access_configuration_credentials(
+  value: Types.SelfManagedKafkaAccessConfigurationCredentials,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SelfManagedKafkaAccessConfigurationCredentials.BasicAuth(item) -> Dynamic.object(
+      [("BasicAuth", Dynamic.Text(item.value))],
+    )
+    Types.SelfManagedKafkaAccessConfigurationCredentials.SaslScram512auth(item) -> Dynamic.object(
+      [("SaslScram512Auth", Dynamic.Text(item.value))],
+    )
+    Types.SelfManagedKafkaAccessConfigurationCredentials.SaslScram256auth(item) -> Dynamic.object(
+      [("SaslScram256Auth", Dynamic.Text(item.value))],
+    )
+    Types.SelfManagedKafkaAccessConfigurationCredentials.ClientCertificateTlsAuth(
+      item,
+    ) -> Dynamic.object([("ClientCertificateTlsAuth", Dynamic.Text(item.value))])
+    Types.SelfManagedKafkaAccessConfigurationCredentials.Unknown(tag, item) -> Dynamic.object(
+      [(tag, item)],
+    )
+  }
+}
+
+fn encode_self_managed_kafka_access_configuration_vpc(
+  value: Types.SelfManagedKafkaAccessConfigurationVpc,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.subnets,
+          |item| ("Subnets", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.security_group,
+          |item| ("SecurityGroup", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_parameters(value: Types.PipeTargetParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.input_template, |item| ("InputTemplate", Dynamic.Text(item.value))),
+          Option.map(
+            value.lambda_function_parameters,
+            |item| (
+              "LambdaFunctionParameters",
+              encode_pipe_target_lambda_function_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.step_function_state_machine_parameters,
+            |item| (
+              "StepFunctionStateMachineParameters",
+              encode_pipe_target_state_machine_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.kinesis_stream_parameters,
+            |item| ("KinesisStreamParameters", encode_pipe_target_kinesis_stream_parameters(item)),
+          ),
+          Option.map(
+            value.ecs_task_parameters,
+            |item| ("EcsTaskParameters", encode_pipe_target_ecs_task_parameters(item)),
+          ),
+          Option.map(
+            value.batch_job_parameters,
+            |item| ("BatchJobParameters", encode_pipe_target_batch_job_parameters(item)),
+          ),
+          Option.map(
+            value.sqs_queue_parameters,
+            |item| ("SqsQueueParameters", encode_pipe_target_sqs_queue_parameters(item)),
+          ),
+          Option.map(
+            value.http_parameters,
+            |item| ("HttpParameters", encode_pipe_target_http_parameters(item)),
+          ),
+          Option.map(
+            value.redshift_data_parameters,
+            |item| ("RedshiftDataParameters", encode_pipe_target_redshift_data_parameters(item)),
+          ),
+          Option.map(
+            value.sage_maker_pipeline_parameters,
+            |item| (
+              "SageMakerPipelineParameters",
+              encode_pipe_target_sage_maker_pipeline_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.event_bridge_event_bus_parameters,
+            |item| (
+              "EventBridgeEventBusParameters",
+              encode_pipe_target_event_bridge_event_bus_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.cloud_watch_logs_parameters,
+            |item| (
+              "CloudWatchLogsParameters",
+              encode_pipe_target_cloud_watch_logs_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.timestream_parameters,
+            |item| ("TimestreamParameters", encode_pipe_target_timestream_parameters(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_pipe_target_lambda_function_parameters(
+  value: Types.PipeTargetLambdaFunctionParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.invocation_type, |item| ("InvocationType", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_state_machine_parameters(
+  value: Types.PipeTargetStateMachineParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.invocation_type, |item| ("InvocationType", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_kinesis_stream_parameters(
+  value: Types.PipeTargetKinesisStreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Some(("PartitionKey", Dynamic.Text(value.partition_key.value)))], |pair| pair),
+  )
+}
+
+fn encode_pipe_target_ecs_task_parameters(
+  value: Types.PipeTargetEcsTaskParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TaskDefinitionArn", Dynamic.Text(value.task_definition_arn.value))),
+          Option.map(
+            value.task_count,
+            |item| ("TaskCount", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.launch_type, |item| ("LaunchType", Dynamic.Text(item.value))),
+          Option.map(
+            value.network_configuration,
+            |item| ("NetworkConfiguration", encode_network_configuration(item)),
+          ),
+          Option.map(value.platform_version, |item| ("PlatformVersion", Dynamic.Text(item))),
+          Option.map(value.group, |item| ("Group", Dynamic.Text(item))),
+          Option.map(
+            value.capacity_provider_strategy,
+            |item| (
+              "CapacityProviderStrategy",
+              Dynamic.Items(List.map(item, |x| encode_capacity_provider_strategy_item(x))),
+            ),
+          ),
+          Some(("EnableECSManagedTags", Dynamic.Bool(value.enable_ecs_managed_tags.value))),
+          Some(("EnableExecuteCommand", Dynamic.Bool(value.enable_execute_command.value))),
+          Option.map(
+            value.placement_constraints,
+            |item| (
+              "PlacementConstraints",
+              Dynamic.Items(List.map(item, |x| encode_placement_constraint(x))),
+            ),
+          ),
+          Option.map(
+            value.placement_strategy,
+            |item| (
+              "PlacementStrategy",
+              Dynamic.Items(List.map(item, |x| encode_placement_strategy(x))),
+            ),
+          ),
+          Option.map(value.propagate_tags, |item| ("PropagateTags", Dynamic.Text(item.value))),
+          Option.map(value.reference_id, |item| ("ReferenceId", Dynamic.Text(item.value))),
+          Option.map(value.overrides, |item| ("Overrides", encode_ecs_task_override(item))),
+          Option.map(value.tags, |item| ("Tags", Dynamic.Items(List.map(item, |x| encode_tag(x))))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_network_configuration(value: Types.NetworkConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.awsvpc_configuration,
+            |item| ("awsvpcConfiguration", encode_aws_vpc_configuration(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_aws_vpc_configuration(value: Types.AwsVpcConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Subnets", Dynamic.Items(List.map(value.subnets, |x| Dynamic.Text(x.value))))),
+        Option.map(
+          value.security_groups,
+          |item| ("SecurityGroups", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(value.assign_public_ip, |item| ("AssignPublicIp", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_capacity_provider_strategy_item(
+  value: Types.CapacityProviderStrategyItem,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("capacityProvider", Dynamic.Text(value.capacity_provider.value))),
+        Some(("weight", Dynamic.Number(Number.from_int(value.weight.value)))),
+        Some(("base", Dynamic.Number(Number.from_int(value.base.value)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_placement_constraint(value: Types.PlacementConstraint) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.type_value, |item| ("type", Dynamic.Text(item.value))),
+        Option.map(value.expression, |item| ("expression", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_placement_strategy(value: Types.PlacementStrategy) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.type_value, |item| ("type", Dynamic.Text(item.value))),
+        Option.map(value.field, |item| ("field", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ecs_task_override(value: Types.EcsTaskOverride) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.container_overrides,
+            |item| (
+              "ContainerOverrides",
+              Dynamic.Items(List.map(item, |x| encode_ecs_container_override(x))),
+            ),
+          ),
+          Option.map(value.cpu, |item| ("Cpu", Dynamic.Text(item))),
+          Option.map(
+            value.ephemeral_storage,
+            |item| ("EphemeralStorage", encode_ecs_ephemeral_storage(item)),
+          ),
+          Option.map(
+            value.execution_role_arn,
+            |item| ("ExecutionRoleArn", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.inference_accelerator_overrides,
+            |item| (
+              "InferenceAcceleratorOverrides",
+              Dynamic.Items(List.map(item, |x| encode_ecs_inference_accelerator_override(x))),
+            ),
+          ),
+          Option.map(value.memory, |item| ("Memory", Dynamic.Text(item))),
+          Option.map(value.task_role_arn, |item| ("TaskRoleArn", Dynamic.Text(item.value))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_ecs_container_override(value: Types.EcsContainerOverride) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.command,
+            |item| ("Command", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+          ),
+          Option.map(value.cpu, |item| ("Cpu", Dynamic.Number(Number.from_int(item)))),
+          Option.map(
+            value.environment,
+            |item| (
+              "Environment",
+              Dynamic.Items(List.map(item, |x| encode_ecs_environment_variable(x))),
+            ),
+          ),
+          Option.map(
+            value.environment_files,
+            |item| (
+              "EnvironmentFiles",
+              Dynamic.Items(List.map(item, |x| encode_ecs_environment_file(x))),
+            ),
+          ),
+          Option.map(value.memory, |item| ("Memory", Dynamic.Number(Number.from_int(item)))),
+          Option.map(
+            value.memory_reservation,
+            |item| ("MemoryReservation", Dynamic.Number(Number.from_int(item))),
+          ),
+          Option.map(value.name, |item| ("Name", Dynamic.Text(item))),
+          Option.map(
+            value.resource_requirements,
+            |item| (
+              "ResourceRequirements",
+              Dynamic.Items(List.map(item, |x| encode_ecs_resource_requirement(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_ecs_environment_variable(value: Types.EcsEnvironmentVariable) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("name", Dynamic.Text(item))),
+        Option.map(value.value, |item| ("value", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ecs_environment_file(value: Types.EcsEnvironmentFile) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("type", Dynamic.Text(value.type_value.value))),
+        Some(("value", Dynamic.Text(value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ecs_resource_requirement(value: Types.EcsResourceRequirement) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("type", Dynamic.Text(value.type_value.value))),
+        Some(("value", Dynamic.Text(value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ecs_ephemeral_storage(value: Types.EcsEphemeralStorage) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Some(("sizeInGiB", Dynamic.Number(Number.from_int(value.size_in_gi_b.value))))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_ecs_inference_accelerator_override(
+  value: Types.EcsInferenceAcceleratorOverride,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.device_name, |item| ("deviceName", Dynamic.Text(item))),
+        Option.map(value.device_type, |item| ("deviceType", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Key", Dynamic.Text(value.key.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_batch_job_parameters(
+  value: Types.PipeTargetBatchJobParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("JobDefinition", Dynamic.Text(value.job_definition))),
+          Some(("JobName", Dynamic.Text(value.job_name))),
+          Option.map(
+            value.array_properties,
+            |item| ("ArrayProperties", encode_batch_array_properties(item)),
+          ),
+          Option.map(
+            value.retry_strategy,
+            |item| ("RetryStrategy", encode_batch_retry_strategy(item)),
+          ),
+          Option.map(
+            value.container_overrides,
+            |item| ("ContainerOverrides", encode_batch_container_overrides(item)),
+          ),
+          Option.map(
+            value.depends_on,
+            |item| ("DependsOn", Dynamic.Items(List.map(item, |x| encode_batch_job_dependency(x)))),
+          ),
+          Option.map(
+            value.parameters,
+            |item| ("Parameters", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_batch_array_properties(value: Types.BatchArrayProperties) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.size, |item| ("Size", Dynamic.Number(Number.from_int(item.value))))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_batch_retry_strategy(value: Types.BatchRetryStrategy) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.attempts,
+          |item| ("Attempts", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_batch_container_overrides(value: Types.BatchContainerOverrides) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.command,
+            |item| ("Command", Dynamic.Items(List.map(item, |x| Dynamic.Text(x)))),
+          ),
+          Option.map(
+            value.environment,
+            |item| (
+              "Environment",
+              Dynamic.Items(List.map(item, |x| encode_batch_environment_variable(x))),
+            ),
+          ),
+          Option.map(value.instance_type, |item| ("InstanceType", Dynamic.Text(item))),
+          Option.map(
+            value.resource_requirements,
+            |item| (
+              "ResourceRequirements",
+              Dynamic.Items(List.map(item, |x| encode_batch_resource_requirement(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_batch_environment_variable(value: Types.BatchEnvironmentVariable) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.name, |item| ("Name", Dynamic.Text(item))),
+        Option.map(value.value, |item| ("Value", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_batch_resource_requirement(value: Types.BatchResourceRequirement) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Type", Dynamic.Text(value.type_value.value))),
+        Some(("Value", Dynamic.Text(value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_batch_job_dependency(value: Types.BatchJobDependency) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.job_id, |item| ("JobId", Dynamic.Text(item))),
+        Option.map(value.type_value, |item| ("Type", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_sqs_queue_parameters(
+  value: Types.PipeTargetSqsQueueParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.message_group_id, |item| ("MessageGroupId", Dynamic.Text(item.value))),
+        Option.map(
+          value.message_deduplication_id,
+          |item| ("MessageDeduplicationId", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_http_parameters(value: Types.PipeTargetHttpParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.path_parameter_values,
+          |item| ("PathParameterValues", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.header_parameters,
+          |item| (
+            "HeaderParameters",
+            Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+        Option.map(
+          value.query_string_parameters,
+          |item| (
+            "QueryStringParameters",
+            Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value))),
+          ),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_redshift_data_parameters(
+  value: Types.PipeTargetRedshiftDataParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.secret_manager_arn, |item| ("SecretManagerArn", Dynamic.Text(item.value))),
+        Some(("Database", Dynamic.Text(value.database.value))),
+        Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item.value))),
+        Option.map(value.statement_name, |item| ("StatementName", Dynamic.Text(item.value))),
+        Some(("WithEvent", Dynamic.Bool(value.with_event.value))),
+        Some(("Sqls", Dynamic.Items(List.map(value.sqls, |x| Dynamic.Text(x.value))))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_sage_maker_pipeline_parameters(
+  value: Types.PipeTargetSageMakerPipelineParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.pipeline_parameter_list,
+            |item| (
+              "PipelineParameterList",
+              Dynamic.Items(List.map(item, |x| encode_sage_maker_pipeline_parameter(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_sage_maker_pipeline_parameter(value: Types.SageMakerPipelineParameter) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("Name", Dynamic.Text(value.name.value))),
+        Some(("Value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_event_bridge_event_bus_parameters(
+  value: Types.PipeTargetEventBridgeEventBusParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.endpoint_id, |item| ("EndpointId", Dynamic.Text(item.value))),
+        Option.map(value.detail_type, |item| ("DetailType", Dynamic.Text(item.value))),
+        Option.map(value.source, |item| ("Source", Dynamic.Text(item.value))),
+        Option.map(
+          value.resources,
+          |item| ("Resources", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(value.time, |item| ("Time", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_cloud_watch_logs_parameters(
+  value: Types.PipeTargetCloudWatchLogsParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.log_stream_name, |item| ("LogStreamName", Dynamic.Text(item.value))),
+        Option.map(value.timestamp, |item| ("Timestamp", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_pipe_target_timestream_parameters(
+  value: Types.PipeTargetTimestreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("TimeValue", Dynamic.Text(value.time_value.value))),
+          Option.map(value.epoch_time_unit, |item| ("EpochTimeUnit", Dynamic.Text(item.value))),
+          Option.map(value.time_field_type, |item| ("TimeFieldType", Dynamic.Text(item.value))),
+          Option.map(value.timestamp_format, |item| ("TimestampFormat", Dynamic.Text(item.value))),
+          Some(("VersionValue", Dynamic.Text(value.version_value.value))),
+          Some(
+            (
+              "DimensionMappings",
+              Dynamic.Items(List.map(value.dimension_mappings, |x| encode_dimension_mapping(x))),
+            ),
+          ),
+          Option.map(
+            value.single_measure_mappings,
+            |item| (
+              "SingleMeasureMappings",
+              Dynamic.Items(List.map(item, |x| encode_single_measure_mapping(x))),
+            ),
+          ),
+          Option.map(
+            value.multi_measure_mappings,
+            |item| (
+              "MultiMeasureMappings",
+              Dynamic.Items(List.map(item, |x| encode_multi_measure_mapping(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_dimension_mapping(value: Types.DimensionMapping) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("DimensionValue", Dynamic.Text(value.dimension_value.value))),
+        Some(("DimensionValueType", Dynamic.Text(value.dimension_value_type.value))),
+        Some(("DimensionName", Dynamic.Text(value.dimension_name.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_single_measure_mapping(value: Types.SingleMeasureMapping) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("MeasureValue", Dynamic.Text(value.measure_value.value))),
+        Some(("MeasureValueType", Dynamic.Text(value.measure_value_type.value))),
+        Some(("MeasureName", Dynamic.Text(value.measure_name.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_multi_measure_mapping(value: Types.MultiMeasureMapping) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("MultiMeasureName", Dynamic.Text(value.multi_measure_name.value))),
+          Some(
+            (
+              "MultiMeasureAttributeMappings",
+              Dynamic.Items(
+                List.map(
+                  value.multi_measure_attribute_mappings,
+                  |x| encode_multi_measure_attribute_mapping(x),
+                ),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_multi_measure_attribute_mapping(
+  value: Types.MultiMeasureAttributeMapping,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("MeasureValue", Dynamic.Text(value.measure_value.value))),
+        Some(("MeasureValueType", Dynamic.Text(value.measure_value_type.value))),
+        Some(("MultiMeasureAttributeName", Dynamic.Text(value.multi_measure_attribute_name.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_pipe_source_parameters(value: Types.UpdatePipeSourceParameters) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.filter_criteria,
+            |item| ("FilterCriteria", encode_filter_criteria(item)),
+          ),
+          Option.map(
+            value.kinesis_stream_parameters,
+            |item| (
+              "KinesisStreamParameters",
+              encode_update_pipe_source_kinesis_stream_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.dynamo_db_stream_parameters,
+            |item| (
+              "DynamoDBStreamParameters",
+              encode_update_pipe_source_dynamo_db_stream_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.sqs_queue_parameters,
+            |item| ("SqsQueueParameters", encode_update_pipe_source_sqs_queue_parameters(item)),
+          ),
+          Option.map(
+            value.active_mq_broker_parameters,
+            |item| (
+              "ActiveMQBrokerParameters",
+              encode_update_pipe_source_active_mq_broker_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.rabbit_mq_broker_parameters,
+            |item| (
+              "RabbitMQBrokerParameters",
+              encode_update_pipe_source_rabbit_mq_broker_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.managed_streaming_kafka_parameters,
+            |item| (
+              "ManagedStreamingKafkaParameters",
+              encode_update_pipe_source_managed_streaming_kafka_parameters(item),
+            ),
+          ),
+          Option.map(
+            value.self_managed_kafka_parameters,
+            |item| (
+              "SelfManagedKafkaParameters",
+              encode_update_pipe_source_self_managed_kafka_parameters(item),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_kinesis_stream_parameters(
+  value: Types.UpdatePipeSourceKinesisStreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.dead_letter_config,
+            |item| ("DeadLetterConfig", encode_dead_letter_config(item)),
+          ),
+          Option.map(
+            value.on_partial_batch_item_failure,
+            |item| ("OnPartialBatchItemFailure", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_record_age_in_seconds,
+            |item| ("MaximumRecordAgeInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_retry_attempts,
+            |item| ("MaximumRetryAttempts", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.parallelization_factor,
+            |item| ("ParallelizationFactor", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_dynamo_db_stream_parameters(
+  value: Types.UpdatePipeSourceDynamoDbStreamParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.dead_letter_config,
+            |item| ("DeadLetterConfig", encode_dead_letter_config(item)),
+          ),
+          Option.map(
+            value.on_partial_batch_item_failure,
+            |item| ("OnPartialBatchItemFailure", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_record_age_in_seconds,
+            |item| ("MaximumRecordAgeInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_retry_attempts,
+            |item| ("MaximumRetryAttempts", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.parallelization_factor,
+            |item| ("ParallelizationFactor", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_sqs_queue_parameters(
+  value: Types.UpdatePipeSourceSqsQueueParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.batch_size,
+          |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.maximum_batching_window_in_seconds,
+          |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_update_pipe_source_active_mq_broker_parameters(
+  value: Types.UpdatePipeSourceActiveMqBrokerParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Credentials", encode_mq_broker_access_credentials(value.credentials))),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_rabbit_mq_broker_parameters(
+  value: Types.UpdatePipeSourceRabbitMqBrokerParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("Credentials", encode_mq_broker_access_credentials(value.credentials))),
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_managed_streaming_kafka_parameters(
+  value: Types.UpdatePipeSourceManagedStreamingKafkaParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.credentials,
+            |item| ("Credentials", encode_msk_access_credentials(item)),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_update_pipe_source_self_managed_kafka_parameters(
+  value: Types.UpdatePipeSourceSelfManagedKafkaParameters,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.batch_size,
+            |item| ("BatchSize", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.maximum_batching_window_in_seconds,
+            |item| ("MaximumBatchingWindowInSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.credentials,
+            |item| (
+              "Credentials",
+              encode_self_managed_kafka_access_configuration_credentials(item),
+            ),
+          ),
+          Option.map(
+            value.server_root_ca_certificate,
+            |item| ("ServerRootCaCertificate", Dynamic.Text(item.value)),
+          ),
+          Option.map(
+            value.vpc,
+            |item| ("Vpc", encode_self_managed_kafka_access_configuration_vpc(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_pipe_response(value: Dynamic.Dynamic) -> Types.CreatePipeResponse
+  fails InvalidWire {
+  {
+    Types.CreatePipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeState(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+      ),
+      resource_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_not_found_exception(value: Dynamic.Dynamic) -> Types.NotFoundException fails InvalidWire {
+  {
+    Types.NotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+      ),
+      resource_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+      ),
+      service_code: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "serviceCode")), InvalidWire),
+      ),
+      quota_code: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "quotaCode")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      message: Types.ErrorMessage(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_delete_pipe_response(value: Dynamic.Dynamic) -> Types.DeletePipeResponse
+  fails InvalidWire {
+  {
+    Types.DeletePipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeStateDescribeResponse(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_pipe_response(value: Dynamic.Dynamic) -> Types.DescribePipeResponse
+  fails InvalidWire {
+  {
+    Types.DescribePipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.PipeDescription(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeStateDescribeResponse(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      state_reason: Option.map(
+        without_null(wire_key(value, "StateReason")),
+        |item| Types.PipeStateReason(value: Dynamic.string(item)),
+      ),
+      source: Option.map(
+        without_null(wire_key(value, "Source")),
+        |item| Types.ArnOrUrl(value: Dynamic.string(item)),
+      ),
+      source_parameters: Option.map(
+        without_null(wire_key(value, "SourceParameters")),
+        |item| decode_pipe_source_parameters(item),
+      ),
+      enrichment: Option.map(
+        without_null(wire_key(value, "Enrichment")),
+        |item| Types.OptionalArn(value: Dynamic.string(item)),
+      ),
+      enrichment_parameters: Option.map(
+        without_null(wire_key(value, "EnrichmentParameters")),
+        |item| decode_pipe_enrichment_parameters(item),
+      ),
+      target: Option.map(
+        without_null(wire_key(value, "Target")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      target_parameters: Option.map(
+        without_null(wire_key(value, "TargetParameters")),
+        |item| decode_pipe_target_parameters(item),
+      ),
+      role_arn: Option.map(
+        without_null(wire_key(value, "RoleArn")),
+        |item| Types.RoleArn(value: Dynamic.string(item)),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      log_configuration: Option.map(
+        without_null(wire_key(value, "LogConfiguration")),
+        |item| decode_pipe_log_configuration(item),
+      ),
+      kms_key_identifier: Option.map(
+        without_null(wire_key(value, "KmsKeyIdentifier")),
+        |item| Types.KmsKeyIdentifier(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_parameters(value: Dynamic.Dynamic) -> Types.PipeSourceParameters
+  fails InvalidWire {
+  {
+    Types.PipeSourceParameters(
+      filter_criteria: Option.map(
+        without_null(wire_key(value, "FilterCriteria")),
+        |item| decode_filter_criteria(item),
+      ),
+      kinesis_stream_parameters: Option.map(
+        without_null(wire_key(value, "KinesisStreamParameters")),
+        |item| decode_pipe_source_kinesis_stream_parameters(item),
+      ),
+      dynamo_db_stream_parameters: Option.map(
+        without_null(wire_key(value, "DynamoDBStreamParameters")),
+        |item| decode_pipe_source_dynamo_db_stream_parameters(item),
+      ),
+      sqs_queue_parameters: Option.map(
+        without_null(wire_key(value, "SqsQueueParameters")),
+        |item| decode_pipe_source_sqs_queue_parameters(item),
+      ),
+      active_mq_broker_parameters: Option.map(
+        without_null(wire_key(value, "ActiveMQBrokerParameters")),
+        |item| decode_pipe_source_active_mq_broker_parameters(item),
+      ),
+      rabbit_mq_broker_parameters: Option.map(
+        without_null(wire_key(value, "RabbitMQBrokerParameters")),
+        |item| decode_pipe_source_rabbit_mq_broker_parameters(item),
+      ),
+      managed_streaming_kafka_parameters: Option.map(
+        without_null(wire_key(value, "ManagedStreamingKafkaParameters")),
+        |item| decode_pipe_source_managed_streaming_kafka_parameters(item),
+      ),
+      self_managed_kafka_parameters: Option.map(
+        without_null(wire_key(value, "SelfManagedKafkaParameters")),
+        |item| decode_pipe_source_self_managed_kafka_parameters(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_filter_criteria(value: Dynamic.Dynamic) -> Types.FilterCriteria fails InvalidWire {
+  {
+    Types.FilterCriteria(
+      filters: Option.map(
+        without_null(wire_key(value, "Filters")),
+        |item| List.map(wire_items(item), |x| decode_filter(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_filter(value: Dynamic.Dynamic) -> Types.Filter fails InvalidWire {
+  {
+    Types.Filter(
+      pattern: Option.map(
+        without_null(wire_key(value, "Pattern")),
+        |item| Types.EventPattern(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_kinesis_stream_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceKinesisStreamParameters fails InvalidWire {
+  {
+    Types.PipeSourceKinesisStreamParameters(
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      dead_letter_config: Option.map(
+        without_null(wire_key(value, "DeadLetterConfig")),
+        |item| decode_dead_letter_config(item),
+      ),
+      on_partial_batch_item_failure: Option.map(
+        without_null(wire_key(value, "OnPartialBatchItemFailure")),
+        |item| Types.OnPartialBatchItemFailureStreams(value: Dynamic.string(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+      maximum_record_age_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumRecordAgeInSeconds")),
+        |item| Types.MaximumRecordAgeInSeconds(value: Dynamic.int(item)),
+      ),
+      maximum_retry_attempts: Option.map(
+        without_null(wire_key(value, "MaximumRetryAttempts")),
+        |item| Types.MaximumRetryAttemptsEsm(value: Dynamic.int(item)),
+      ),
+      parallelization_factor: Option.map(
+        without_null(wire_key(value, "ParallelizationFactor")),
+        |item| Types.LimitMax10(value: Dynamic.int(item)),
+      ),
+      starting_position: Types.KinesisStreamStartPosition(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "StartingPosition")), InvalidWire),
+        ),
+      ),
+      starting_position_timestamp: Option.map(
+        without_null(wire_key(value, "StartingPositionTimestamp")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dead_letter_config(value: Dynamic.Dynamic) -> Types.DeadLetterConfig fails InvalidWire {
+  {
+    Types.DeadLetterConfig(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_dynamo_db_stream_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceDynamoDbStreamParameters fails InvalidWire {
+  {
+    Types.PipeSourceDynamoDbStreamParameters(
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      dead_letter_config: Option.map(
+        without_null(wire_key(value, "DeadLetterConfig")),
+        |item| decode_dead_letter_config(item),
+      ),
+      on_partial_batch_item_failure: Option.map(
+        without_null(wire_key(value, "OnPartialBatchItemFailure")),
+        |item| Types.OnPartialBatchItemFailureStreams(value: Dynamic.string(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+      maximum_record_age_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumRecordAgeInSeconds")),
+        |item| Types.MaximumRecordAgeInSeconds(value: Dynamic.int(item)),
+      ),
+      maximum_retry_attempts: Option.map(
+        without_null(wire_key(value, "MaximumRetryAttempts")),
+        |item| Types.MaximumRetryAttemptsEsm(value: Dynamic.int(item)),
+      ),
+      parallelization_factor: Option.map(
+        without_null(wire_key(value, "ParallelizationFactor")),
+        |item| Types.LimitMax10(value: Dynamic.int(item)),
+      ),
+      starting_position: Types.DynamoDbStreamStartPosition(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "StartingPosition")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_sqs_queue_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceSqsQueueParameters fails InvalidWire {
+  {
+    Types.PipeSourceSqsQueueParameters(
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_active_mq_broker_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceActiveMqBrokerParameters fails InvalidWire {
+  {
+    Types.PipeSourceActiveMqBrokerParameters(
+      credentials: decode_mq_broker_access_credentials(
+        Option.or_fail(without_null(wire_key(value, "Credentials")), InvalidWire),
+      ),
+      queue_name: Types.MqBrokerQueueName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueueName")), InvalidWire),
+        ),
+      ),
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_mq_broker_access_credentials(value: Dynamic.Dynamic) -> Types.MqBrokerAccessCredentials
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("BasicAuth", item) -> Types.MqBrokerAccessCredentials.BasicAuth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (tag, item) -> Types.MqBrokerAccessCredentials.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_rabbit_mq_broker_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceRabbitMqBrokerParameters fails InvalidWire {
+  {
+    Types.PipeSourceRabbitMqBrokerParameters(
+      credentials: decode_mq_broker_access_credentials(
+        Option.or_fail(without_null(wire_key(value, "Credentials")), InvalidWire),
+      ),
+      queue_name: Types.MqBrokerQueueName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "QueueName")), InvalidWire),
+        ),
+      ),
+      virtual_host: Option.map(
+        without_null(wire_key(value, "VirtualHost")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_managed_streaming_kafka_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceManagedStreamingKafkaParameters fails InvalidWire {
+  {
+    Types.PipeSourceManagedStreamingKafkaParameters(
+      topic_name: Types.KafkaTopicName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TopicName")), InvalidWire),
+        ),
+      ),
+      starting_position: Option.map(
+        without_null(wire_key(value, "StartingPosition")),
+        |item| Types.MskStartPosition(value: Dynamic.string(item)),
+      ),
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+      consumer_group_id: Option.map(
+        without_null(wire_key(value, "ConsumerGroupID")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_msk_access_credentials(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_msk_access_credentials(value: Dynamic.Dynamic) -> Types.MskAccessCredentials
+  fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("SaslScram512Auth", item) -> Types.MskAccessCredentials.SaslScram512auth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      ("ClientCertificateTlsAuth", item) -> Types.MskAccessCredentials.ClientCertificateTlsAuth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (tag, item) -> Types.MskAccessCredentials.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_source_self_managed_kafka_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeSourceSelfManagedKafkaParameters fails InvalidWire {
+  {
+    Types.PipeSourceSelfManagedKafkaParameters(
+      topic_name: Types.KafkaTopicName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TopicName")), InvalidWire),
+        ),
+      ),
+      starting_position: Option.map(
+        without_null(wire_key(value, "StartingPosition")),
+        |item| Types.SelfManagedKafkaStartPosition(value: Dynamic.string(item)),
+      ),
+      additional_bootstrap_servers: Option.map(
+        without_null(wire_key(value, "AdditionalBootstrapServers")),
+        |item| List.map(wire_items(item), |x| Types.EndpointString(value: Dynamic.string(x))),
+      ),
+      batch_size: Option.map(
+        without_null(wire_key(value, "BatchSize")),
+        |item| Types.LimitMax10000(value: Dynamic.int(item)),
+      ),
+      maximum_batching_window_in_seconds: Option.map(
+        without_null(wire_key(value, "MaximumBatchingWindowInSeconds")),
+        |item| Types.MaximumBatchingWindowInSeconds(value: Dynamic.int(item)),
+      ),
+      consumer_group_id: Option.map(
+        without_null(wire_key(value, "ConsumerGroupID")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      credentials: Option.map(
+        without_null(wire_key(value, "Credentials")),
+        |item| decode_self_managed_kafka_access_configuration_credentials(item),
+      ),
+      server_root_ca_certificate: Option.map(
+        without_null(wire_key(value, "ServerRootCaCertificate")),
+        |item| Types.SecretManagerArn(value: Dynamic.string(item)),
+      ),
+      vpc: Option.map(
+        without_null(wire_key(value, "Vpc")),
+        |item| decode_self_managed_kafka_access_configuration_vpc(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_self_managed_kafka_access_configuration_credentials(
+  value: Dynamic.Dynamic,
+) -> Types.SelfManagedKafkaAccessConfigurationCredentials fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("BasicAuth", item) -> Types.SelfManagedKafkaAccessConfigurationCredentials.BasicAuth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (
+        "SaslScram512Auth",
+        item,
+      ) -> Types.SelfManagedKafkaAccessConfigurationCredentials.SaslScram512auth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (
+        "SaslScram256Auth",
+        item,
+      ) -> Types.SelfManagedKafkaAccessConfigurationCredentials.SaslScram256auth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (
+        "ClientCertificateTlsAuth",
+        item,
+      ) -> Types.SelfManagedKafkaAccessConfigurationCredentials.ClientCertificateTlsAuth(
+        Types.SecretManagerArn(value: Dynamic.string(item)),
+      )
+      (tag, item) -> Types.SelfManagedKafkaAccessConfigurationCredentials.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_self_managed_kafka_access_configuration_vpc(
+  value: Dynamic.Dynamic,
+) -> Types.SelfManagedKafkaAccessConfigurationVpc fails InvalidWire {
+  {
+    Types.SelfManagedKafkaAccessConfigurationVpc(
+      subnets: Option.map(
+        without_null(wire_key(value, "Subnets")),
+        |item| List.map(wire_items(item), |x| Types.SubnetId(value: Dynamic.string(x))),
+      ),
+      security_group: Option.map(
+        without_null(wire_key(value, "SecurityGroup")),
+        |item| List.map(wire_items(item), |x| Types.SecurityGroupId(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_enrichment_parameters(value: Dynamic.Dynamic) -> Types.PipeEnrichmentParameters
+  fails InvalidWire {
+  {
+    Types.PipeEnrichmentParameters(
+      input_template: Option.map(
+        without_null(wire_key(value, "InputTemplate")),
+        |item| Types.InputTemplate(value: Dynamic.string(item)),
+      ),
+      http_parameters: Option.map(
+        without_null(wire_key(value, "HttpParameters")),
+        |item| decode_pipe_enrichment_http_parameters(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_enrichment_http_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeEnrichmentHttpParameters fails InvalidWire {
+  {
+    Types.PipeEnrichmentHttpParameters(
+      path_parameter_values: Option.map(
+        without_null(wire_key(value, "PathParameterValues")),
+        |item| List.map(wire_items(item), |x| Types.PathParameter(value: Dynamic.string(x))),
+      ),
+      header_parameters: Option.map(
+        without_null(wire_key(value, "HeaderParameters")),
+        |item| Map.map_values(wire_fields(item), |x| Types.HeaderValue(value: Dynamic.string(x))),
+      ),
+      query_string_parameters: Option.map(
+        without_null(wire_key(value, "QueryStringParameters")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.QueryStringValue(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_parameters(value: Dynamic.Dynamic) -> Types.PipeTargetParameters
+  fails InvalidWire {
+  {
+    Types.PipeTargetParameters(
+      input_template: Option.map(
+        without_null(wire_key(value, "InputTemplate")),
+        |item| Types.InputTemplate(value: Dynamic.string(item)),
+      ),
+      lambda_function_parameters: Option.map(
+        without_null(wire_key(value, "LambdaFunctionParameters")),
+        |item| decode_pipe_target_lambda_function_parameters(item),
+      ),
+      step_function_state_machine_parameters: Option.map(
+        without_null(wire_key(value, "StepFunctionStateMachineParameters")),
+        |item| decode_pipe_target_state_machine_parameters(item),
+      ),
+      kinesis_stream_parameters: Option.map(
+        without_null(wire_key(value, "KinesisStreamParameters")),
+        |item| decode_pipe_target_kinesis_stream_parameters(item),
+      ),
+      ecs_task_parameters: Option.map(
+        without_null(wire_key(value, "EcsTaskParameters")),
+        |item| decode_pipe_target_ecs_task_parameters(item),
+      ),
+      batch_job_parameters: Option.map(
+        without_null(wire_key(value, "BatchJobParameters")),
+        |item| decode_pipe_target_batch_job_parameters(item),
+      ),
+      sqs_queue_parameters: Option.map(
+        without_null(wire_key(value, "SqsQueueParameters")),
+        |item| decode_pipe_target_sqs_queue_parameters(item),
+      ),
+      http_parameters: Option.map(
+        without_null(wire_key(value, "HttpParameters")),
+        |item| decode_pipe_target_http_parameters(item),
+      ),
+      redshift_data_parameters: Option.map(
+        without_null(wire_key(value, "RedshiftDataParameters")),
+        |item| decode_pipe_target_redshift_data_parameters(item),
+      ),
+      sage_maker_pipeline_parameters: Option.map(
+        without_null(wire_key(value, "SageMakerPipelineParameters")),
+        |item| decode_pipe_target_sage_maker_pipeline_parameters(item),
+      ),
+      event_bridge_event_bus_parameters: Option.map(
+        without_null(wire_key(value, "EventBridgeEventBusParameters")),
+        |item| decode_pipe_target_event_bridge_event_bus_parameters(item),
+      ),
+      cloud_watch_logs_parameters: Option.map(
+        without_null(wire_key(value, "CloudWatchLogsParameters")),
+        |item| decode_pipe_target_cloud_watch_logs_parameters(item),
+      ),
+      timestream_parameters: Option.map(
+        without_null(wire_key(value, "TimestreamParameters")),
+        |item| decode_pipe_target_timestream_parameters(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_lambda_function_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetLambdaFunctionParameters fails InvalidWire {
+  {
+    Types.PipeTargetLambdaFunctionParameters(
+      invocation_type: Option.map(
+        without_null(wire_key(value, "InvocationType")),
+        |item| Types.PipeTargetInvocationType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_state_machine_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetStateMachineParameters fails InvalidWire {
+  {
+    Types.PipeTargetStateMachineParameters(
+      invocation_type: Option.map(
+        without_null(wire_key(value, "InvocationType")),
+        |item| Types.PipeTargetInvocationType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_kinesis_stream_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetKinesisStreamParameters fails InvalidWire {
+  {
+    Types.PipeTargetKinesisStreamParameters(
+      partition_key: Types.KinesisPartitionKey(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "PartitionKey")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_ecs_task_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetEcsTaskParameters fails InvalidWire {
+  {
+    Types.PipeTargetEcsTaskParameters(
+      task_definition_arn: Types.ArnOrJsonPath(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TaskDefinitionArn")), InvalidWire),
+        ),
+      ),
+      task_count: Option.map(
+        without_null(wire_key(value, "TaskCount")),
+        |item| Types.LimitMin1(value: Dynamic.int(item)),
+      ),
+      launch_type: Option.map(
+        without_null(wire_key(value, "LaunchType")),
+        |item| Types.LaunchType(value: Dynamic.string(item)),
+      ),
+      network_configuration: Option.map(
+        without_null(wire_key(value, "NetworkConfiguration")),
+        |item| decode_network_configuration(item),
+      ),
+      platform_version: Option.map(
+        without_null(wire_key(value, "PlatformVersion")),
+        |item| Dynamic.string(item),
+      ),
+      group: Option.map(without_null(wire_key(value, "Group")), |item| Dynamic.string(item)),
+      capacity_provider_strategy: Option.map(
+        without_null(wire_key(value, "CapacityProviderStrategy")),
+        |item| List.map(wire_items(item), |x| decode_capacity_provider_strategy_item(x)),
+      ),
+      enable_ecs_managed_tags: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "EnableECSManagedTags")), Json.parse("false")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      enable_execute_command: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(
+              Option.or(without_null(wire_key(value, "EnableExecuteCommand")), Json.parse("false")),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ),
+      placement_constraints: Option.map(
+        without_null(wire_key(value, "PlacementConstraints")),
+        |item| List.map(wire_items(item), |x| decode_placement_constraint(x)),
+      ),
+      placement_strategy: Option.map(
+        without_null(wire_key(value, "PlacementStrategy")),
+        |item| List.map(wire_items(item), |x| decode_placement_strategy(x)),
+      ),
+      propagate_tags: Option.map(
+        without_null(wire_key(value, "PropagateTags")),
+        |item| Types.PropagateTags(value: Dynamic.string(item)),
+      ),
+      reference_id: Option.map(
+        without_null(wire_key(value, "ReferenceId")),
+        |item| Types.ReferenceId(value: Dynamic.string(item)),
+      ),
+      overrides: Option.map(
+        without_null(wire_key(value, "Overrides")),
+        |item| decode_ecs_task_override(item),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_network_configuration(value: Dynamic.Dynamic) -> Types.NetworkConfiguration
+  fails InvalidWire {
+  {
+    Types.NetworkConfiguration(
+      awsvpc_configuration: Option.map(
+        without_null(wire_key(value, "awsvpcConfiguration")),
+        |item| decode_aws_vpc_configuration(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_aws_vpc_configuration(value: Dynamic.Dynamic) -> Types.AwsVpcConfiguration
+  fails InvalidWire {
+  {
+    Types.AwsVpcConfiguration(
+      subnets: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Subnets")), InvalidWire)),
+        |x| Types.Subnet(value: Dynamic.string(x)),
+      ),
+      security_groups: Option.map(
+        without_null(wire_key(value, "SecurityGroups")),
+        |item| List.map(wire_items(item), |x| Types.SecurityGroup(value: Dynamic.string(x))),
+      ),
+      assign_public_ip: Option.map(
+        without_null(wire_key(value, "AssignPublicIp")),
+        |item| Types.AssignPublicIp(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_capacity_provider_strategy_item(
+  value: Dynamic.Dynamic,
+) -> Types.CapacityProviderStrategyItem fails InvalidWire {
+  {
+    Types.CapacityProviderStrategyItem(
+      capacity_provider: Types.CapacityProvider(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "capacityProvider")), InvalidWire),
+        ),
+      ),
+      weight: Types.CapacityProviderStrategyItemWeight(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "weight")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      base: Types.CapacityProviderStrategyItemBase(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "base")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_placement_constraint(value: Dynamic.Dynamic) -> Types.PlacementConstraint
+  fails InvalidWire {
+  {
+    Types.PlacementConstraint(
+      type_value: Option.map(
+        without_null(wire_key(value, "type")),
+        |item| Types.PlacementConstraintType(value: Dynamic.string(item)),
+      ),
+      expression: Option.map(
+        without_null(wire_key(value, "expression")),
+        |item| Types.PlacementConstraintExpression(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_placement_strategy(value: Dynamic.Dynamic) -> Types.PlacementStrategy fails InvalidWire {
+  {
+    Types.PlacementStrategy(
+      type_value: Option.map(
+        without_null(wire_key(value, "type")),
+        |item| Types.PlacementStrategyType(value: Dynamic.string(item)),
+      ),
+      field: Option.map(
+        without_null(wire_key(value, "field")),
+        |item| Types.PlacementStrategyField(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_task_override(value: Dynamic.Dynamic) -> Types.EcsTaskOverride fails InvalidWire {
+  {
+    Types.EcsTaskOverride(
+      container_overrides: Option.map(
+        without_null(wire_key(value, "ContainerOverrides")),
+        |item| List.map(wire_items(item), |x| decode_ecs_container_override(x)),
+      ),
+      cpu: Option.map(without_null(wire_key(value, "Cpu")), |item| Dynamic.string(item)),
+      ephemeral_storage: Option.map(
+        without_null(wire_key(value, "EphemeralStorage")),
+        |item| decode_ecs_ephemeral_storage(item),
+      ),
+      execution_role_arn: Option.map(
+        without_null(wire_key(value, "ExecutionRoleArn")),
+        |item| Types.ArnOrJsonPath(value: Dynamic.string(item)),
+      ),
+      inference_accelerator_overrides: Option.map(
+        without_null(wire_key(value, "InferenceAcceleratorOverrides")),
+        |item| List.map(wire_items(item), |x| decode_ecs_inference_accelerator_override(x)),
+      ),
+      memory: Option.map(without_null(wire_key(value, "Memory")), |item| Dynamic.string(item)),
+      task_role_arn: Option.map(
+        without_null(wire_key(value, "TaskRoleArn")),
+        |item| Types.ArnOrJsonPath(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_container_override(value: Dynamic.Dynamic) -> Types.EcsContainerOverride
+  fails InvalidWire {
+  {
+    Types.EcsContainerOverride(
+      command: Option.map(
+        without_null(wire_key(value, "Command")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      cpu: Option.map(without_null(wire_key(value, "Cpu")), |item| Dynamic.int(item)),
+      environment: Option.map(
+        without_null(wire_key(value, "Environment")),
+        |item| List.map(wire_items(item), |x| decode_ecs_environment_variable(x)),
+      ),
+      environment_files: Option.map(
+        without_null(wire_key(value, "EnvironmentFiles")),
+        |item| List.map(wire_items(item), |x| decode_ecs_environment_file(x)),
+      ),
+      memory: Option.map(without_null(wire_key(value, "Memory")), |item| Dynamic.int(item)),
+      memory_reservation: Option.map(
+        without_null(wire_key(value, "MemoryReservation")),
+        |item| Dynamic.int(item),
+      ),
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      resource_requirements: Option.map(
+        without_null(wire_key(value, "ResourceRequirements")),
+        |item| List.map(wire_items(item), |x| decode_ecs_resource_requirement(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_environment_variable(value: Dynamic.Dynamic) -> Types.EcsEnvironmentVariable
+  fails InvalidWire {
+  {
+    Types.EcsEnvironmentVariable(
+      name: Option.map(without_null(wire_key(value, "name")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "value")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_environment_file(value: Dynamic.Dynamic) -> Types.EcsEnvironmentFile
+  fails InvalidWire {
+  {
+    Types.EcsEnvironmentFile(
+      type_value: Types.EcsEnvironmentFileType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "type")), InvalidWire)),
+      ),
+      value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_resource_requirement(value: Dynamic.Dynamic) -> Types.EcsResourceRequirement
+  fails InvalidWire {
+  {
+    Types.EcsResourceRequirement(
+      type_value: Types.EcsResourceRequirementType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "type")), InvalidWire)),
+      ),
+      value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_ephemeral_storage(value: Dynamic.Dynamic) -> Types.EcsEphemeralStorage
+  fails InvalidWire {
+  {
+    Types.EcsEphemeralStorage(
+      size_in_gi_b: Types.EphemeralStorageSize(
+        value: Dynamic.int(Option.or_fail(without_null(wire_key(value, "sizeInGiB")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ecs_inference_accelerator_override(
+  value: Dynamic.Dynamic,
+) -> Types.EcsInferenceAcceleratorOverride fails InvalidWire {
+  {
+    Types.EcsInferenceAcceleratorOverride(
+      device_name: Option.map(
+        without_null(wire_key(value, "deviceName")),
+        |item| Dynamic.string(item),
+      ),
+      device_type: Option.map(
+        without_null(wire_key(value, "deviceType")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Types.TagKey(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Key")), InvalidWire)),
+      ),
+      value: Types.TagValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_batch_job_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetBatchJobParameters fails InvalidWire {
+  {
+    Types.PipeTargetBatchJobParameters(
+      job_definition: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "JobDefinition")), InvalidWire),
+      ),
+      job_name: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "JobName")), InvalidWire),
+      ),
+      array_properties: Option.map(
+        without_null(wire_key(value, "ArrayProperties")),
+        |item| decode_batch_array_properties(item),
+      ),
+      retry_strategy: Option.map(
+        without_null(wire_key(value, "RetryStrategy")),
+        |item| decode_batch_retry_strategy(item),
+      ),
+      container_overrides: Option.map(
+        without_null(wire_key(value, "ContainerOverrides")),
+        |item| decode_batch_container_overrides(item),
+      ),
+      depends_on: Option.map(
+        without_null(wire_key(value, "DependsOn")),
+        |item| List.map(wire_items(item), |x| decode_batch_job_dependency(x)),
+      ),
+      parameters: Option.map(
+        without_null(wire_key(value, "Parameters")),
+        |item| Map.map_values(wire_fields(item), |x| Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_array_properties(value: Dynamic.Dynamic) -> Types.BatchArrayProperties
+  fails InvalidWire {
+  {
+    Types.BatchArrayProperties(
+      size: Option.map(
+        without_null(wire_key(value, "Size")),
+        |item| Types.BatchArraySize(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_retry_strategy(value: Dynamic.Dynamic) -> Types.BatchRetryStrategy
+  fails InvalidWire {
+  {
+    Types.BatchRetryStrategy(
+      attempts: Option.map(
+        without_null(wire_key(value, "Attempts")),
+        |item| Types.BatchRetryAttempts(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_container_overrides(value: Dynamic.Dynamic) -> Types.BatchContainerOverrides
+  fails InvalidWire {
+  {
+    Types.BatchContainerOverrides(
+      command: Option.map(
+        without_null(wire_key(value, "Command")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      environment: Option.map(
+        without_null(wire_key(value, "Environment")),
+        |item| List.map(wire_items(item), |x| decode_batch_environment_variable(x)),
+      ),
+      instance_type: Option.map(
+        without_null(wire_key(value, "InstanceType")),
+        |item| Dynamic.string(item),
+      ),
+      resource_requirements: Option.map(
+        without_null(wire_key(value, "ResourceRequirements")),
+        |item| List.map(wire_items(item), |x| decode_batch_resource_requirement(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_environment_variable(value: Dynamic.Dynamic) -> Types.BatchEnvironmentVariable
+  fails InvalidWire {
+  {
+    Types.BatchEnvironmentVariable(
+      name: Option.map(without_null(wire_key(value, "Name")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "Value")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_resource_requirement(value: Dynamic.Dynamic) -> Types.BatchResourceRequirement
+  fails InvalidWire {
+  {
+    Types.BatchResourceRequirement(
+      type_value: Types.BatchResourceRequirementType(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Type")), InvalidWire)),
+      ),
+      value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_job_dependency(value: Dynamic.Dynamic) -> Types.BatchJobDependency
+  fails InvalidWire {
+  {
+    Types.BatchJobDependency(
+      job_id: Option.map(without_null(wire_key(value, "JobId")), |item| Dynamic.string(item)),
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| Types.BatchJobDependencyType(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_sqs_queue_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetSqsQueueParameters fails InvalidWire {
+  {
+    Types.PipeTargetSqsQueueParameters(
+      message_group_id: Option.map(
+        without_null(wire_key(value, "MessageGroupId")),
+        |item| Types.MessageGroupId(value: Dynamic.string(item)),
+      ),
+      message_deduplication_id: Option.map(
+        without_null(wire_key(value, "MessageDeduplicationId")),
+        |item| Types.MessageDeduplicationId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_http_parameters(value: Dynamic.Dynamic) -> Types.PipeTargetHttpParameters
+  fails InvalidWire {
+  {
+    Types.PipeTargetHttpParameters(
+      path_parameter_values: Option.map(
+        without_null(wire_key(value, "PathParameterValues")),
+        |item| List.map(wire_items(item), |x| Types.PathParameter(value: Dynamic.string(x))),
+      ),
+      header_parameters: Option.map(
+        without_null(wire_key(value, "HeaderParameters")),
+        |item| Map.map_values(wire_fields(item), |x| Types.HeaderValue(value: Dynamic.string(x))),
+      ),
+      query_string_parameters: Option.map(
+        without_null(wire_key(value, "QueryStringParameters")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.QueryStringValue(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_redshift_data_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetRedshiftDataParameters fails InvalidWire {
+  {
+    Types.PipeTargetRedshiftDataParameters(
+      secret_manager_arn: Option.map(
+        without_null(wire_key(value, "SecretManagerArn")),
+        |item| Types.SecretManagerArnOrJsonPath(value: Dynamic.string(item)),
+      ),
+      database: Types.Database(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "Database")), InvalidWire),
+        ),
+      ),
+      db_user: Option.map(
+        without_null(wire_key(value, "DbUser")),
+        |item| Types.DbUser(value: Dynamic.string(item)),
+      ),
+      statement_name: Option.map(
+        without_null(wire_key(value, "StatementName")),
+        |item| Types.StatementName(value: Dynamic.string(item)),
+      ),
+      with_event: Types.Boolean(
+        value: Dynamic.bool(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "WithEvent")), Json.parse("false"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      sqls: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Sqls")), InvalidWire)),
+        |x| Types.Sql(value: Dynamic.string(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_sage_maker_pipeline_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetSageMakerPipelineParameters fails InvalidWire {
+  {
+    Types.PipeTargetSageMakerPipelineParameters(
+      pipeline_parameter_list: Option.map(
+        without_null(wire_key(value, "PipelineParameterList")),
+        |item| List.map(wire_items(item), |x| decode_sage_maker_pipeline_parameter(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sage_maker_pipeline_parameter(value: Dynamic.Dynamic) -> Types.SageMakerPipelineParameter
+  fails InvalidWire {
+  {
+    Types.SageMakerPipelineParameter(
+      name: Types.SageMakerPipelineParameterName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Name")), InvalidWire)),
+      ),
+      value: Types.SageMakerPipelineParameterValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_event_bridge_event_bus_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetEventBridgeEventBusParameters fails InvalidWire {
+  {
+    Types.PipeTargetEventBridgeEventBusParameters(
+      endpoint_id: Option.map(
+        without_null(wire_key(value, "EndpointId")),
+        |item| Types.EventBridgeEndpointId(value: Dynamic.string(item)),
+      ),
+      detail_type: Option.map(
+        without_null(wire_key(value, "DetailType")),
+        |item| Types.EventBridgeDetailType(value: Dynamic.string(item)),
+      ),
+      source: Option.map(
+        without_null(wire_key(value, "Source")),
+        |item| Types.EventBridgeEventSource(value: Dynamic.string(item)),
+      ),
+      resources: Option.map(
+        without_null(wire_key(value, "Resources")),
+        |item| List.map(wire_items(item), |x| Types.ArnOrJsonPath(value: Dynamic.string(x))),
+      ),
+      time: Option.map(
+        without_null(wire_key(value, "Time")),
+        |item| Types.JsonPath(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_cloud_watch_logs_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetCloudWatchLogsParameters fails InvalidWire {
+  {
+    Types.PipeTargetCloudWatchLogsParameters(
+      log_stream_name: Option.map(
+        without_null(wire_key(value, "LogStreamName")),
+        |item| Types.LogStreamName(value: Dynamic.string(item)),
+      ),
+      timestamp: Option.map(
+        without_null(wire_key(value, "Timestamp")),
+        |item| Types.JsonPath(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_target_timestream_parameters(
+  value: Dynamic.Dynamic,
+) -> Types.PipeTargetTimestreamParameters fails InvalidWire {
+  {
+    Types.PipeTargetTimestreamParameters(
+      time_value: Types.TimeValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "TimeValue")), InvalidWire),
+        ),
+      ),
+      epoch_time_unit: Option.map(
+        without_null(wire_key(value, "EpochTimeUnit")),
+        |item| Types.EpochTimeUnit(value: Dynamic.string(item)),
+      ),
+      time_field_type: Option.map(
+        without_null(wire_key(value, "TimeFieldType")),
+        |item| Types.TimeFieldType(value: Dynamic.string(item)),
+      ),
+      timestamp_format: Option.map(
+        without_null(wire_key(value, "TimestampFormat")),
+        |item| Types.TimestampFormat(value: Dynamic.string(item)),
+      ),
+      version_value: Types.VersionValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "VersionValue")), InvalidWire),
+        ),
+      ),
+      dimension_mappings: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "DimensionMappings")), InvalidWire)),
+        |x| decode_dimension_mapping(x),
+      ),
+      single_measure_mappings: Option.map(
+        without_null(wire_key(value, "SingleMeasureMappings")),
+        |item| List.map(wire_items(item), |x| decode_single_measure_mapping(x)),
+      ),
+      multi_measure_mappings: Option.map(
+        without_null(wire_key(value, "MultiMeasureMappings")),
+        |item| List.map(wire_items(item), |x| decode_multi_measure_mapping(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_dimension_mapping(value: Dynamic.Dynamic) -> Types.DimensionMapping fails InvalidWire {
+  {
+    Types.DimensionMapping(
+      dimension_value: Types.DimensionValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "DimensionValue")), InvalidWire),
+        ),
+      ),
+      dimension_value_type: Types.DimensionValueType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "DimensionValueType")), InvalidWire),
+        ),
+      ),
+      dimension_name: Types.DimensionName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "DimensionName")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_single_measure_mapping(value: Dynamic.Dynamic) -> Types.SingleMeasureMapping
+  fails InvalidWire {
+  {
+    Types.SingleMeasureMapping(
+      measure_value: Types.MeasureValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MeasureValue")), InvalidWire),
+        ),
+      ),
+      measure_value_type: Types.MeasureValueType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MeasureValueType")), InvalidWire),
+        ),
+      ),
+      measure_name: Types.MeasureName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MeasureName")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_multi_measure_mapping(value: Dynamic.Dynamic) -> Types.MultiMeasureMapping
+  fails InvalidWire {
+  {
+    Types.MultiMeasureMapping(
+      multi_measure_name: Types.MultiMeasureName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MultiMeasureName")), InvalidWire),
+        ),
+      ),
+      multi_measure_attribute_mappings: List.map(
+        wire_items(
+          Option.or_fail(
+            without_null(wire_key(value, "MultiMeasureAttributeMappings")),
+            InvalidWire,
+          ),
+        ),
+        |x| decode_multi_measure_attribute_mapping(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_multi_measure_attribute_mapping(
+  value: Dynamic.Dynamic,
+) -> Types.MultiMeasureAttributeMapping fails InvalidWire {
+  {
+    Types.MultiMeasureAttributeMapping(
+      measure_value: Types.MeasureValue(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MeasureValue")), InvalidWire),
+        ),
+      ),
+      measure_value_type: Types.MeasureValueType(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MeasureValueType")), InvalidWire),
+        ),
+      ),
+      multi_measure_attribute_name: Types.MultiMeasureAttributeName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "MultiMeasureAttributeName")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe_log_configuration(value: Dynamic.Dynamic) -> Types.PipeLogConfiguration
+  fails InvalidWire {
+  {
+    Types.PipeLogConfiguration(
+      s3log_destination: Option.map(
+        without_null(wire_key(value, "S3LogDestination")),
+        |item| decode_s3log_destination(item),
+      ),
+      firehose_log_destination: Option.map(
+        without_null(wire_key(value, "FirehoseLogDestination")),
+        |item| decode_firehose_log_destination(item),
+      ),
+      cloudwatch_logs_log_destination: Option.map(
+        without_null(wire_key(value, "CloudwatchLogsLogDestination")),
+        |item| decode_cloudwatch_logs_log_destination(item),
+      ),
+      level: Option.map(
+        without_null(wire_key(value, "Level")),
+        |item| Types.LogLevel(value: Dynamic.string(item)),
+      ),
+      include_execution_data: Option.map(
+        without_null(wire_key(value, "IncludeExecutionData")),
+        |item| List.map(
+          wire_items(item),
+          |x| Types.IncludeExecutionDataOption(value: Dynamic.string(x)),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_s3log_destination(value: Dynamic.Dynamic) -> Types.S3logDestination fails InvalidWire {
+  {
+    Types.S3logDestination(
+      bucket_name: Option.map(
+        without_null(wire_key(value, "BucketName")),
+        |item| Dynamic.string(item),
+      ),
+      prefix: Option.map(without_null(wire_key(value, "Prefix")), |item| Dynamic.string(item)),
+      bucket_owner: Option.map(
+        without_null(wire_key(value, "BucketOwner")),
+        |item| Dynamic.string(item),
+      ),
+      output_format: Option.map(
+        without_null(wire_key(value, "OutputFormat")),
+        |item| Types.S3outputFormat(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_firehose_log_destination(value: Dynamic.Dynamic) -> Types.FirehoseLogDestination
+  fails InvalidWire {
+  {
+    Types.FirehoseLogDestination(
+      delivery_stream_arn: Option.map(
+        without_null(wire_key(value, "DeliveryStreamArn")),
+        |item| Types.FirehoseArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cloudwatch_logs_log_destination(
+  value: Dynamic.Dynamic,
+) -> Types.CloudwatchLogsLogDestination fails InvalidWire {
+  {
+    Types.CloudwatchLogsLogDestination(
+      log_group_arn: Option.map(
+        without_null(wire_key(value, "LogGroupArn")),
+        |item| Types.CloudwatchLogGroupArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_pipes_response(value: Dynamic.Dynamic) -> Types.ListPipesResponse fails InvalidWire {
+  {
+    Types.ListPipesResponse(
+      pipes: Option.map(
+        without_null(wire_key(value, "Pipes")),
+        |item| List.map(wire_items(item), |x| decode_pipe(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_pipe(value: Dynamic.Dynamic) -> Types.Pipe fails InvalidWire {
+  {
+    Types.Pipe(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeState(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      state_reason: Option.map(
+        without_null(wire_key(value, "StateReason")),
+        |item| Types.PipeStateReason(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      source: Option.map(
+        without_null(wire_key(value, "Source")),
+        |item| Types.ArnOrUrl(value: Dynamic.string(item)),
+      ),
+      target: Option.map(
+        without_null(wire_key(value, "Target")),
+        |item| Types.Arn(value: Dynamic.string(item)),
+      ),
+      enrichment: Option.map(
+        without_null(wire_key(value, "Enrichment")),
+        |item| Types.OptionalArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_start_pipe_response(value: Dynamic.Dynamic) -> Types.StartPipeResponse fails InvalidWire {
+  {
+    Types.StartPipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeState(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stop_pipe_response(value: Dynamic.Dynamic) -> Types.StopPipeResponse fails InvalidWire {
+  {
+    Types.StopPipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeState(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_update_pipe_response(value: Dynamic.Dynamic) -> Types.UpdatePipeResponse
+  fails InvalidWire {
+  {
+    Types.UpdatePipeResponse(
+      arn: Option.map(
+        without_null(wire_key(value, "Arn")),
+        |item| Types.PipeArn(value: Dynamic.string(item)),
+      ),
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.PipeName(value: Dynamic.string(item)),
+      ),
+      desired_state: Option.map(
+        without_null(wire_key(value, "DesiredState")),
+        |item| Types.RequestedPipeState(value: Dynamic.string(item)),
+      ),
+      current_state: Option.map(
+        without_null(wire_key(value, "CurrentState")),
+        |item| Types.PipeState(value: Dynamic.string(item)),
+      ),
+      creation_time: Option.map(
+        without_null(wire_key(value, "CreationTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+      last_modified_time: Option.map(
+        without_null(wire_key(value, "LastModifiedTime")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_pipe(endpoint: String, input: Types.CreatePipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.description, |item| ("Description", Dynamic.Text(item.value))),
+            Option.map(input.desired_state, |item| ("DesiredState", Dynamic.Text(item.value))),
+            Option.map(input.enrichment, |item| ("Enrichment", Dynamic.Text(item.value))),
+            Option.map(
+              input.enrichment_parameters,
+              |item| ("EnrichmentParameters", encode_pipe_enrichment_parameters(item)),
+            ),
+            Option.map(
+              input.kms_key_identifier,
+              |item| ("KmsKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.log_configuration,
+              |item| ("LogConfiguration", encode_pipe_log_configuration_parameters(item)),
+            ),
+            Option.map(input.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+            Option.map(input.source, |item| ("Source", Dynamic.Text(item.value))),
+            Option.map(
+              input.source_parameters,
+              |item| ("SourceParameters", encode_pipe_source_parameters(item)),
+            ),
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+            Option.map(input.target, |item| ("Target", Dynamic.Text(item.value))),
+            Option.map(
+              input.target_parameters,
+              |item| ("TargetParameters", encode_pipe_target_parameters(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_pipe(endpoint: String, input: Types.DeletePipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_describe_pipe(endpoint: String, input: Types.DescribePipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_pipes(endpoint: String, input: Types.ListPipesRequest) {
+  url = wire_url(
+    endpoint,
+    "/v1/pipes",
+    "",
+    [
+      (
+        "CurrentState",
+        Option.or(
+          Option.map(Option.map(input.current_state, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "DesiredState",
+        Option.or(
+          Option.map(Option.map(input.desired_state, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "Limit",
+        Option.or(
+          Option.map(
+            Option.map(input.limit, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "NamePrefix",
+        Option.or(
+          Option.map(Option.map(input.name_prefix, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "NextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "SourcePrefix",
+        Option.or(
+          Option.map(Option.map(input.source_prefix, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "TargetPrefix",
+        Option.or(
+          Option.map(Option.map(input.target_prefix, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Some(Dynamic.Text(input.resource_arn.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_start_pipe(endpoint: String, input: Types.StartPipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}/start", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_stop_pipe(endpoint: String, input: Types.StopPipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}/stop", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Some(Dynamic.Text(input.resource_arn.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [Some(("tags", Dynamic.Fields(Map.map_values(input.tags, |x| Dynamic.Text(x.value)))))],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Some(Dynamic.Text(input.resource_arn.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Some(Dynamic.Items(List.map(input.tag_keys, |x| Dynamic.Text(x.value)))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_pipe(endpoint: String, input: Types.UpdatePipeRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.name, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v1/pipes/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.description, |item| ("Description", Dynamic.Text(item.value))),
+            Option.map(input.desired_state, |item| ("DesiredState", Dynamic.Text(item.value))),
+            Option.map(input.enrichment, |item| ("Enrichment", Dynamic.Text(item.value))),
+            Option.map(
+              input.enrichment_parameters,
+              |item| ("EnrichmentParameters", encode_pipe_enrichment_parameters(item)),
+            ),
+            Option.map(
+              input.kms_key_identifier,
+              |item| ("KmsKeyIdentifier", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.log_configuration,
+              |item| ("LogConfiguration", encode_pipe_log_configuration_parameters(item)),
+            ),
+            Option.map(input.role_arn, |item| ("RoleArn", Dynamic.Text(item.value))),
+            Option.map(
+              input.source_parameters,
+              |item| ("SourceParameters", encode_update_pipe_source_parameters(item)),
+            ),
+            Option.map(input.target, |item| ("Target", Dynamic.Text(item.value))),
+            Option.map(
+              input.target_parameters,
+              |item| ("TargetParameters", encode_pipe_target_parameters(item)),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type PipesClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> PipesClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  PipesClientConfig(region:, credentials:)
+}
+
+pub handler PipesClient(config: PipesClientConfig): Pipes {
+  init(config: PipesClientConfig) { Self(config: config) }
+
+  suspend fn create_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreatePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreatePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreatePipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "CreatePipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreatePipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreatePipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreatePipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeletePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeletePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeletePipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DeletePipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeletePipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_delete_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DeletePipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeletePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeletePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeletePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeletePipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribePipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DescribePipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribePipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribePipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DescribePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DescribePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribePipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_pipes(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListPipes", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_pipes(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListPipes", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListPipes",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListPipes", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListPipes", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_pipes_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListPipes",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListPipes",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListPipes",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListPipes",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListPipes",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StartPipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_start_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StartPipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StartPipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "StartPipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StartPipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_start_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "StartPipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "StartPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "StartPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StartPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StartPipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn stop_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "StopPipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_stop_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "StopPipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "StopPipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "StopPipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "StopPipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_stop_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "StopPipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "StopPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "StopPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "StopPipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "StopPipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_pipe(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdatePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_pipe(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdatePipe", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdatePipe",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UpdatePipe", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdatePipe", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_update_pipe_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "UpdatePipe",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("NotFoundException") -> {
+          modeled = decode_not_found_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              quota_code: Option.map(
+                without_null(wire_key(doc, "quotaCode")),
+                |item| Dynamic.string(item),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+              service_code: Option.map(
+                without_null(wire_key(doc, "serviceCode")),
+                |item| Dynamic.string(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UpdatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdatePipe",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdatePipe",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

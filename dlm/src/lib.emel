@@ -1,0 +1,2855 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect Dlm20180112 {
+  suspend fn create_lifecycle_policy(
+    input: Types.CreateLifecyclePolicyRequest,
+  ) -> Types.CreateLifecyclePolicyResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | ClientError
+  suspend fn delete_lifecycle_policy(
+    input: Types.DeleteLifecyclePolicyRequest,
+  ) -> Types.DeleteLifecyclePolicyResponse
+    fails Types.InternalServerException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_lifecycle_policies(
+    input: Types.GetLifecyclePoliciesRequest,
+  ) -> Types.GetLifecyclePoliciesResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn get_lifecycle_policy(
+    input: Types.GetLifecyclePolicyRequest,
+  ) -> Types.GetLifecyclePolicyResponse
+    fails Types.InternalServerException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceRequest,
+  ) -> Types.ListTagsForResourceResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceRequest) -> Types.TagResourceResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceRequest) -> Types.UntagResourceResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn update_lifecycle_policy(
+    input: Types.UpdateLifecyclePolicyRequest,
+  ) -> Types.UpdateLifecyclePolicyResponse
+    fails Types.InternalServerException | Types.InvalidRequestException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dlm-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"endpoint\":{\"url\":\"https://dlm.{Region}.amazonaws.com\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://dlm-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://dlm.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://dlm.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "dlm",
+    region,
+    parameters,
+  )
+}
+
+fn encode_cross_region_copy_configuration(
+  value: Types.CrossRegionCopyConfiguration,
+) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.copy_interval, |item| ("CopyInterval", encode_copy_interval(item))),
+          Option.map(
+            value.destinations,
+            |item| (
+              "Destinations",
+              Dynamic.Items(List.map(item, |x| encode_cross_region_copy_target(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_copy_interval(value: Types.CopyInterval) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_copy_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_copy_interval_unit_values(value: Types.CopyIntervalUnitValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.CopyIntervalUnitValues.Hours        -> Dynamic.Text("HOURS")
+    Types.CopyIntervalUnitValues.Days         -> Dynamic.Text("DAYS")
+    Types.CopyIntervalUnitValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_cross_region_copy_target(value: Types.CrossRegionCopyTarget) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [Option.map(value.target_region, |item| ("TargetRegion", Dynamic.Text(item.value)))],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_default_policy_type_values(value: Types.DefaultPolicyTypeValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DefaultPolicyTypeValues.Volume       -> Dynamic.Text("VOLUME")
+    Types.DefaultPolicyTypeValues.Instance     -> Dynamic.Text("INSTANCE")
+    Types.DefaultPolicyTypeValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_exclusions(value: Types.Exclusions) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.exclude_boot_volumes,
+            |item| ("ExcludeBootVolumes", Dynamic.Bool(item.value)),
+          ),
+          Option.map(
+            value.exclude_volume_types,
+            |item| ("ExcludeVolumeTypes", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(
+            value.exclude_tags,
+            |item| ("ExcludeTags", Dynamic.Items(List.map(item, |x| encode_tag(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_tag(value: Types.Tag) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.key, |item| ("Key", Dynamic.Text(item))),
+        Option.map(value.value, |item| ("Value", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_policy_class_values(value: Types.PolicyClassValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PolicyClassValues.MultiAvailabilityZonePolicy -> Dynamic.Text(
+      "MULTI_AVAILABILITY_ZONE_POLICY",
+    )
+    Types.PolicyClassValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_policy_details(value: Types.PolicyDetails) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.policy_type, |item| ("PolicyType", encode_policy_type_values(item))),
+          Option.map(
+            value.resource_types,
+            |item| (
+              "ResourceTypes",
+              Dynamic.Items(List.map(item, |x| encode_resource_type_values(x))),
+            ),
+          ),
+          Option.map(
+            value.resource_locations,
+            |item| (
+              "ResourceLocations",
+              Dynamic.Items(List.map(item, |x| encode_resource_location_values(x))),
+            ),
+          ),
+          Option.map(
+            value.target_tags,
+            |item| ("TargetTags", Dynamic.Items(List.map(item, |x| encode_tag(x)))),
+          ),
+          Option.map(
+            value.schedules,
+            |item| ("Schedules", Dynamic.Items(List.map(item, |x| encode_schedule(x)))),
+          ),
+          Option.map(value.parameters, |item| ("Parameters", encode_parameters(item))),
+          Option.map(value.event_source, |item| ("EventSource", encode_event_source(item))),
+          Option.map(
+            value.actions,
+            |item| ("Actions", Dynamic.Items(List.map(item, |x| encode_action(x)))),
+          ),
+          Option.map(
+            value.policy_language,
+            |item| ("PolicyLanguage", encode_policy_language_values(item)),
+          ),
+          Option.map(
+            value.resource_type,
+            |item| ("ResourceType", encode_resource_type_values(item)),
+          ),
+          Option.map(
+            value.create_interval,
+            |item| ("CreateInterval", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.retain_interval,
+            |item| ("RetainInterval", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.copy_tags, |item| ("CopyTags", Dynamic.Bool(item.value))),
+          Option.map(
+            value.cross_region_copy_targets,
+            |item| (
+              "CrossRegionCopyTargets",
+              Dynamic.Items(List.map(item, |x| encode_cross_region_copy_target(x))),
+            ),
+          ),
+          Option.map(
+            value.cross_region_copy_configuration,
+            |item| ("CrossRegionCopyConfiguration", encode_cross_region_copy_configuration(item)),
+          ),
+          Option.map(value.extend_deletion, |item| ("ExtendDeletion", Dynamic.Bool(item.value))),
+          Option.map(value.exclusions, |item| ("Exclusions", encode_exclusions(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_policy_type_values(value: Types.PolicyTypeValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PolicyTypeValues.EbsSnapshotManagement -> Dynamic.Text("EBS_SNAPSHOT_MANAGEMENT")
+    Types.PolicyTypeValues.ImageManagement       -> Dynamic.Text("IMAGE_MANAGEMENT")
+    Types.PolicyTypeValues.EventBasedPolicy      -> Dynamic.Text("EVENT_BASED_POLICY")
+    Types.PolicyTypeValues.Unknown(raw)          -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_resource_type_values(value: Types.ResourceTypeValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ResourceTypeValues.Volume       -> Dynamic.Text("VOLUME")
+    Types.ResourceTypeValues.Instance     -> Dynamic.Text("INSTANCE")
+    Types.ResourceTypeValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_resource_location_values(value: Types.ResourceLocationValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.ResourceLocationValues.Cloud        -> Dynamic.Text("CLOUD")
+    Types.ResourceLocationValues.Outpost      -> Dynamic.Text("OUTPOST")
+    Types.ResourceLocationValues.LocalZone    -> Dynamic.Text("LOCAL_ZONE")
+    Types.ResourceLocationValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_schedule(value: Types.Schedule) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.name, |item| ("Name", Dynamic.Text(item.value))),
+          Option.map(value.copy_tags, |item| ("CopyTags", Dynamic.Bool(item.value))),
+          Option.map(
+            value.tags_to_add,
+            |item| ("TagsToAdd", Dynamic.Items(List.map(item, |x| encode_tag(x)))),
+          ),
+          Option.map(
+            value.variable_tags,
+            |item| ("VariableTags", Dynamic.Items(List.map(item, |x| encode_tag(x)))),
+          ),
+          Option.map(value.create_rule, |item| ("CreateRule", encode_create_rule(item))),
+          Option.map(value.retain_rule, |item| ("RetainRule", encode_retain_rule(item))),
+          Option.map(
+            value.fast_restore_rule,
+            |item| ("FastRestoreRule", encode_fast_restore_rule(item)),
+          ),
+          Option.map(
+            value.cross_region_copy_rules,
+            |item| (
+              "CrossRegionCopyRules",
+              Dynamic.Items(List.map(item, |x| encode_cross_region_copy_rule(x))),
+            ),
+          ),
+          Option.map(
+            value.share_rules,
+            |item| ("ShareRules", Dynamic.Items(List.map(item, |x| encode_share_rule(x)))),
+          ),
+          Option.map(value.deprecate_rule, |item| ("DeprecateRule", encode_deprecate_rule(item))),
+          Option.map(value.archive_rule, |item| ("ArchiveRule", encode_archive_rule(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_create_rule(value: Types.CreateRule) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.location, |item| ("Location", encode_location_values(item))),
+          Option.map(
+            value.interval,
+            |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(
+            value.interval_unit,
+            |item| ("IntervalUnit", encode_interval_unit_values(item)),
+          ),
+          Option.map(
+            value.times,
+            |item| ("Times", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(value.cron_expression, |item| ("CronExpression", Dynamic.Text(item.value))),
+          Option.map(
+            value.scripts,
+            |item| ("Scripts", Dynamic.Items(List.map(item, |x| encode_script(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_location_values(value: Types.LocationValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.LocationValues.Cloud        -> Dynamic.Text("CLOUD")
+    Types.LocationValues.OutpostLocal -> Dynamic.Text("OUTPOST_LOCAL")
+    Types.LocationValues.LocalZone    -> Dynamic.Text("LOCAL_ZONE")
+    Types.LocationValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_interval_unit_values(value: Types.IntervalUnitValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.IntervalUnitValues.Hours        -> Dynamic.Text("HOURS")
+    Types.IntervalUnitValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_script(value: Types.Script) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.stages,
+          |item| ("Stages", Dynamic.Items(List.map(item, |x| encode_stage_values(x)))),
+        ),
+        Option.map(
+          value.execution_handler_service,
+          |item| ("ExecutionHandlerService", encode_execution_handler_service_values(item)),
+        ),
+        Option.map(value.execution_handler, |item| ("ExecutionHandler", Dynamic.Text(item.value))),
+        Option.map(
+          value.execute_operation_on_script_failure,
+          |item| ("ExecuteOperationOnScriptFailure", Dynamic.Bool(item.value)),
+        ),
+        Option.map(
+          value.execution_timeout,
+          |item| ("ExecutionTimeout", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.maximum_retry_count,
+          |item| ("MaximumRetryCount", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_stage_values(value: Types.StageValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.StageValues.Pre          -> Dynamic.Text("PRE")
+    Types.StageValues.Post         -> Dynamic.Text("POST")
+    Types.StageValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_execution_handler_service_values(
+  value: Types.ExecutionHandlerServiceValues,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ExecutionHandlerServiceValues.AwsSystemsManager -> Dynamic.Text("AWS_SYSTEMS_MANAGER")
+    Types.ExecutionHandlerServiceValues.Unknown(raw)      -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_retain_rule(value: Types.RetainRule) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.count, |item| ("Count", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_retention_interval_unit_values(
+  value: Types.RetentionIntervalUnitValues,
+) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.RetentionIntervalUnitValues.Days         -> Dynamic.Text("DAYS")
+    Types.RetentionIntervalUnitValues.Weeks        -> Dynamic.Text("WEEKS")
+    Types.RetentionIntervalUnitValues.Months       -> Dynamic.Text("MONTHS")
+    Types.RetentionIntervalUnitValues.Years        -> Dynamic.Text("YEARS")
+    Types.RetentionIntervalUnitValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_fast_restore_rule(value: Types.FastRestoreRule) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.count, |item| ("Count", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+        Option.map(
+          value.availability_zones,
+          |item| ("AvailabilityZones", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.availability_zone_ids,
+          |item| ("AvailabilityZoneIds", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cross_region_copy_rule(value: Types.CrossRegionCopyRule) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.target_region, |item| ("TargetRegion", Dynamic.Text(item.value))),
+          Option.map(value.target, |item| ("Target", Dynamic.Text(item.value))),
+          Option.map(value.encrypted, |item| ("Encrypted", Dynamic.Bool(item.value))),
+          Option.map(value.cmk_arn, |item| ("CmkArn", Dynamic.Text(item.value))),
+          Option.map(value.copy_tags, |item| ("CopyTags", Dynamic.Bool(item.value))),
+          Option.map(
+            value.retain_rule,
+            |item| ("RetainRule", encode_cross_region_copy_retain_rule(item)),
+          ),
+          Option.map(
+            value.deprecate_rule,
+            |item| ("DeprecateRule", encode_cross_region_copy_deprecate_rule(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_cross_region_copy_retain_rule(value: Types.CrossRegionCopyRetainRule) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cross_region_copy_deprecate_rule(
+  value: Types.CrossRegionCopyDeprecateRule,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_share_rule(value: Types.ShareRule) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.target_accounts,
+          |item| ("TargetAccounts", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(
+          value.unshare_interval,
+          |item| ("UnshareInterval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.unshare_interval_unit,
+          |item| ("UnshareIntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_deprecate_rule(value: Types.DeprecateRule) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.count, |item| ("Count", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_archive_rule(value: Types.ArchiveRule) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [Option.map(value.retain_rule, |item| ("RetainRule", encode_archive_retain_rule(item)))],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_archive_retain_rule(value: Types.ArchiveRetainRule) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.retention_archive_tier,
+            |item| ("RetentionArchiveTier", encode_retention_archive_tier(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_retention_archive_tier(value: Types.RetentionArchiveTier) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.count, |item| ("Count", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(
+          value.interval,
+          |item| ("Interval", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(
+          value.interval_unit,
+          |item| ("IntervalUnit", encode_retention_interval_unit_values(item)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_parameters(value: Types.Parameters) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.exclude_boot_volume,
+            |item| ("ExcludeBootVolume", Dynamic.Bool(item.value)),
+          ),
+          Option.map(value.no_reboot, |item| ("NoReboot", Dynamic.Bool(item.value))),
+          Option.map(
+            value.exclude_data_volume_tags,
+            |item| ("ExcludeDataVolumeTags", Dynamic.Items(List.map(item, |x| encode_tag(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_event_source(value: Types.EventSource) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.type_value, |item| ("Type", encode_event_source_values(item))),
+          Option.map(value.parameters, |item| ("Parameters", encode_event_parameters(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_event_source_values(value: Types.EventSourceValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.EventSourceValues.ManagedCwe   -> Dynamic.Text("MANAGED_CWE")
+    Types.EventSourceValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_event_parameters(value: Types.EventParameters) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.event_type, |item| ("EventType", encode_event_type_values(item))),
+        Option.map(
+          value.snapshot_owner,
+          |item| ("SnapshotOwner", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+        ),
+        Option.map(value.description_regex, |item| ("DescriptionRegex", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_event_type_values(value: Types.EventTypeValues) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.EventTypeValues.ShareSnapshot -> Dynamic.Text("shareSnapshot")
+    Types.EventTypeValues.Unknown(raw)  -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_action(value: Types.Action) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.name, |item| ("Name", Dynamic.Text(item.value))),
+          Option.map(
+            value.cross_region_copy,
+            |item| (
+              "CrossRegionCopy",
+              Dynamic.Items(List.map(item, |x| encode_cross_region_copy_action(x))),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_cross_region_copy_action(value: Types.CrossRegionCopyAction) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.target, |item| ("Target", Dynamic.Text(item.value))),
+          Option.map(
+            value.encryption_configuration,
+            |item| ("EncryptionConfiguration", encode_encryption_configuration(item)),
+          ),
+          Option.map(
+            value.retain_rule,
+            |item| ("RetainRule", encode_cross_region_copy_retain_rule(item)),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_encryption_configuration(value: Types.EncryptionConfiguration) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.encrypted, |item| ("Encrypted", Dynamic.Bool(item.value))),
+        Option.map(value.cmk_arn, |item| ("CmkArn", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_policy_language_values(value: Types.PolicyLanguageValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.PolicyLanguageValues.Simplified   -> Dynamic.Text("SIMPLIFIED")
+    Types.PolicyLanguageValues.Standard     -> Dynamic.Text("STANDARD")
+    Types.PolicyLanguageValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_settable_policy_state_values(value: Types.SettablePolicyStateValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SettablePolicyStateValues.Enabled      -> Dynamic.Text("ENABLED")
+    Types.SettablePolicyStateValues.Disabled     -> Dynamic.Text("DISABLED")
+    Types.SettablePolicyStateValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_default_policies_type_values(value: Types.DefaultPoliciesTypeValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.DefaultPoliciesTypeValues.Volume       -> Dynamic.Text("VOLUME")
+    Types.DefaultPoliciesTypeValues.Instance     -> Dynamic.Text("INSTANCE")
+    Types.DefaultPoliciesTypeValues.All          -> Dynamic.Text("ALL")
+    Types.DefaultPoliciesTypeValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_gettable_policy_state_values(value: Types.GettablePolicyStateValues) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.GettablePolicyStateValues.Enabled      -> Dynamic.Text("ENABLED")
+    Types.GettablePolicyStateValues.Disabled     -> Dynamic.Text("DISABLED")
+    Types.GettablePolicyStateValues.Error        -> Dynamic.Text("ERROR")
+    Types.GettablePolicyStateValues.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_lifecycle_policy_response(
+  value: Dynamic.Dynamic,
+) -> Types.CreateLifecyclePolicyResponse fails InvalidWire {
+  {
+    Types.CreateLifecyclePolicyResponse(
+      policy_id: Option.map(
+        without_null(wire_key(value, "PolicyId")),
+        |item| Types.PolicyId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.ErrorCode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_invalid_request_exception(value: Dynamic.Dynamic) -> Types.InvalidRequestException
+  fails InvalidWire {
+  {
+    Types.InvalidRequestException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.ErrorCode(value: Dynamic.string(item)),
+      ),
+      required_parameters: Option.map(
+        without_null(wire_key(value, "RequiredParameters")),
+        |item| List.map(wire_items(item), |x| Types.Parameter(value: Dynamic.string(x))),
+      ),
+      mutually_exclusive_parameters: Option.map(
+        without_null(wire_key(value, "MutuallyExclusiveParameters")),
+        |item| List.map(wire_items(item), |x| Types.Parameter(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_limit_exceeded_exception(value: Dynamic.Dynamic) -> Types.LimitExceededException
+  fails InvalidWire {
+  {
+    Types.LimitExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.ErrorCode(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "Message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      code: Option.map(
+        without_null(wire_key(value, "Code")),
+        |item| Types.ErrorCode(value: Dynamic.string(item)),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| Dynamic.string(item),
+      ),
+      resource_ids: Option.map(
+        without_null(wire_key(value, "ResourceIds")),
+        |item| List.map(wire_items(item), |x| Types.PolicyId(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_lifecycle_policies_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetLifecyclePoliciesResponse fails InvalidWire {
+  {
+    Types.GetLifecyclePoliciesResponse(
+      policies: Option.map(
+        without_null(wire_key(value, "Policies")),
+        |item| List.map(wire_items(item), |x| decode_lifecycle_policy_summary(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_lifecycle_policy_summary(value: Dynamic.Dynamic) -> Types.LifecyclePolicySummary
+  fails InvalidWire {
+  {
+    Types.LifecyclePolicySummary(
+      policy_id: Option.map(
+        without_null(wire_key(value, "PolicyId")),
+        |item| Types.PolicyId(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.PolicyDescription(value: Dynamic.string(item)),
+      ),
+      state: Option.map(
+        without_null(wire_key(value, "State")),
+        |item| decode_gettable_policy_state_values(item),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+      policy_type: Option.map(
+        without_null(wire_key(value, "PolicyType")),
+        |item| decode_policy_type_values(item),
+      ),
+      default_policy: Option.map(
+        without_null(wire_key(value, "DefaultPolicy")),
+        |item| Types.DefaultPolicy(value: Dynamic.bool(item)),
+      ),
+      policy_class: Option.map(
+        without_null(wire_key(value, "PolicyClass")),
+        |item| decode_policy_class_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_gettable_policy_state_values(value: Dynamic.Dynamic) -> Types.GettablePolicyStateValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ENABLED"  -> Types.GettablePolicyStateValues.Enabled
+      "DISABLED" -> Types.GettablePolicyStateValues.Disabled
+      "ERROR"    -> Types.GettablePolicyStateValues.Error
+      raw        -> Types.GettablePolicyStateValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_policy_type_values(value: Dynamic.Dynamic) -> Types.PolicyTypeValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "EBS_SNAPSHOT_MANAGEMENT" -> Types.PolicyTypeValues.EbsSnapshotManagement
+      "IMAGE_MANAGEMENT"        -> Types.PolicyTypeValues.ImageManagement
+      "EVENT_BASED_POLICY"      -> Types.PolicyTypeValues.EventBasedPolicy
+      raw                       -> Types.PolicyTypeValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_policy_class_values(value: Dynamic.Dynamic) -> Types.PolicyClassValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "MULTI_AVAILABILITY_ZONE_POLICY" -> Types.PolicyClassValues.MultiAvailabilityZonePolicy
+      raw                              -> Types.PolicyClassValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_lifecycle_policy_response(value: Dynamic.Dynamic) -> Types.GetLifecyclePolicyResponse
+  fails InvalidWire {
+  {
+    Types.GetLifecyclePolicyResponse(
+      policy: Option.map(
+        without_null(wire_key(value, "Policy")),
+        |item| decode_lifecycle_policy(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_lifecycle_policy(value: Dynamic.Dynamic) -> Types.LifecyclePolicy fails InvalidWire {
+  {
+    Types.LifecyclePolicy(
+      policy_id: Option.map(
+        without_null(wire_key(value, "PolicyId")),
+        |item| Types.PolicyId(value: Dynamic.string(item)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "Description")),
+        |item| Types.PolicyDescription(value: Dynamic.string(item)),
+      ),
+      state: Option.map(
+        without_null(wire_key(value, "State")),
+        |item| decode_gettable_policy_state_values(item),
+      ),
+      status_message: Option.map(
+        without_null(wire_key(value, "StatusMessage")),
+        |item| Types.StatusMessage(value: Dynamic.string(item)),
+      ),
+      execution_role_arn: Option.map(
+        without_null(wire_key(value, "ExecutionRoleArn")),
+        |item| Types.ExecutionRoleArn(value: Dynamic.string(item)),
+      ),
+      date_created: Option.map(
+        without_null(wire_key(value, "DateCreated")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+        ),
+      ),
+      date_modified: Option.map(
+        without_null(wire_key(value, "DateModified")),
+        |item| Types.Timestamp(
+          value: Scalar.parse_timestamp(Dynamic.string(item), Scalar.DateTime),
+        ),
+      ),
+      policy_details: Option.map(
+        without_null(wire_key(value, "PolicyDetails")),
+        |item| decode_policy_details(item),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+      policy_arn: Option.map(
+        without_null(wire_key(value, "PolicyArn")),
+        |item| Types.PolicyArn(value: Dynamic.string(item)),
+      ),
+      default_policy: Option.map(
+        without_null(wire_key(value, "DefaultPolicy")),
+        |item| Types.DefaultPolicy(value: Dynamic.bool(item)),
+      ),
+      policy_class: Option.map(
+        without_null(wire_key(value, "PolicyClass")),
+        |item| decode_policy_class_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_policy_details(value: Dynamic.Dynamic) -> Types.PolicyDetails fails InvalidWire {
+  {
+    Types.PolicyDetails(
+      policy_type: Option.map(
+        without_null(wire_key(value, "PolicyType")),
+        |item| decode_policy_type_values(item),
+      ),
+      resource_types: Option.map(
+        without_null(wire_key(value, "ResourceTypes")),
+        |item| List.map(wire_items(item), |x| decode_resource_type_values(x)),
+      ),
+      resource_locations: Option.map(
+        without_null(wire_key(value, "ResourceLocations")),
+        |item| List.map(wire_items(item), |x| decode_resource_location_values(x)),
+      ),
+      target_tags: Option.map(
+        without_null(wire_key(value, "TargetTags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+      schedules: Option.map(
+        without_null(wire_key(value, "Schedules")),
+        |item| List.map(wire_items(item), |x| decode_schedule(x)),
+      ),
+      parameters: Option.map(
+        without_null(wire_key(value, "Parameters")),
+        |item| decode_parameters(item),
+      ),
+      event_source: Option.map(
+        without_null(wire_key(value, "EventSource")),
+        |item| decode_event_source(item),
+      ),
+      actions: Option.map(
+        without_null(wire_key(value, "Actions")),
+        |item| List.map(wire_items(item), |x| decode_action(x)),
+      ),
+      policy_language: Option.map(
+        without_null(wire_key(value, "PolicyLanguage")),
+        |item| decode_policy_language_values(item),
+      ),
+      resource_type: Option.map(
+        without_null(wire_key(value, "ResourceType")),
+        |item| decode_resource_type_values(item),
+      ),
+      create_interval: Option.map(
+        without_null(wire_key(value, "CreateInterval")),
+        |item| Types.CreateInterval(value: Dynamic.int(item)),
+      ),
+      retain_interval: Option.map(
+        without_null(wire_key(value, "RetainInterval")),
+        |item| Types.RetainInterval(value: Dynamic.int(item)),
+      ),
+      copy_tags: Option.map(
+        without_null(wire_key(value, "CopyTags")),
+        |item| Types.CopyTagsNullable(value: Dynamic.bool(item)),
+      ),
+      cross_region_copy_targets: Option.map(
+        without_null(wire_key(value, "CrossRegionCopyTargets")),
+        |item| List.map(wire_items(item), |x| decode_cross_region_copy_target(x)),
+      ),
+      cross_region_copy_configuration: Option.map(
+        without_null(wire_key(value, "CrossRegionCopyConfiguration")),
+        |item| decode_cross_region_copy_configuration(item),
+      ),
+      extend_deletion: Option.map(
+        without_null(wire_key(value, "ExtendDeletion")),
+        |item| Types.ExtendDeletion(value: Dynamic.bool(item)),
+      ),
+      exclusions: Option.map(
+        without_null(wire_key(value, "Exclusions")),
+        |item| decode_exclusions(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_type_values(value: Dynamic.Dynamic) -> Types.ResourceTypeValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "VOLUME"   -> Types.ResourceTypeValues.Volume
+      "INSTANCE" -> Types.ResourceTypeValues.Instance
+      raw        -> Types.ResourceTypeValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_location_values(value: Dynamic.Dynamic) -> Types.ResourceLocationValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CLOUD"      -> Types.ResourceLocationValues.Cloud
+      "OUTPOST"    -> Types.ResourceLocationValues.Outpost
+      "LOCAL_ZONE" -> Types.ResourceLocationValues.LocalZone
+      raw          -> Types.ResourceLocationValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_tag(value: Dynamic.Dynamic) -> Types.Tag fails InvalidWire {
+  {
+    Types.Tag(
+      key: Option.map(without_null(wire_key(value, "Key")), |item| Dynamic.string(item)),
+      value: Option.map(without_null(wire_key(value, "Value")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_schedule(value: Dynamic.Dynamic) -> Types.Schedule fails InvalidWire {
+  {
+    Types.Schedule(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.ScheduleName(value: Dynamic.string(item)),
+      ),
+      copy_tags: Option.map(
+        without_null(wire_key(value, "CopyTags")),
+        |item| Types.CopyTags(value: Dynamic.bool(item)),
+      ),
+      tags_to_add: Option.map(
+        without_null(wire_key(value, "TagsToAdd")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+      variable_tags: Option.map(
+        without_null(wire_key(value, "VariableTags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+      create_rule: Option.map(
+        without_null(wire_key(value, "CreateRule")),
+        |item| decode_create_rule(item),
+      ),
+      retain_rule: Option.map(
+        without_null(wire_key(value, "RetainRule")),
+        |item| decode_retain_rule(item),
+      ),
+      fast_restore_rule: Option.map(
+        without_null(wire_key(value, "FastRestoreRule")),
+        |item| decode_fast_restore_rule(item),
+      ),
+      cross_region_copy_rules: Option.map(
+        without_null(wire_key(value, "CrossRegionCopyRules")),
+        |item| List.map(wire_items(item), |x| decode_cross_region_copy_rule(x)),
+      ),
+      share_rules: Option.map(
+        without_null(wire_key(value, "ShareRules")),
+        |item| List.map(wire_items(item), |x| decode_share_rule(x)),
+      ),
+      deprecate_rule: Option.map(
+        without_null(wire_key(value, "DeprecateRule")),
+        |item| decode_deprecate_rule(item),
+      ),
+      archive_rule: Option.map(
+        without_null(wire_key(value, "ArchiveRule")),
+        |item| decode_archive_rule(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_create_rule(value: Dynamic.Dynamic) -> Types.CreateRule fails InvalidWire {
+  {
+    Types.CreateRule(
+      location: Option.map(
+        without_null(wire_key(value, "Location")),
+        |item| decode_location_values(item),
+      ),
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_interval_unit_values(item),
+      ),
+      times: Option.map(
+        without_null(wire_key(value, "Times")),
+        |item| List.map(wire_items(item), |x| Types.Time(value: Dynamic.string(x))),
+      ),
+      cron_expression: Option.map(
+        without_null(wire_key(value, "CronExpression")),
+        |item| Types.CronExpression(value: Dynamic.string(item)),
+      ),
+      scripts: Option.map(
+        without_null(wire_key(value, "Scripts")),
+        |item| List.map(wire_items(item), |x| decode_script(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_location_values(value: Dynamic.Dynamic) -> Types.LocationValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "CLOUD"         -> Types.LocationValues.Cloud
+      "OUTPOST_LOCAL" -> Types.LocationValues.OutpostLocal
+      "LOCAL_ZONE"    -> Types.LocationValues.LocalZone
+      raw             -> Types.LocationValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_interval_unit_values(value: Dynamic.Dynamic) -> Types.IntervalUnitValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HOURS" -> Types.IntervalUnitValues.Hours
+      raw     -> Types.IntervalUnitValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_script(value: Dynamic.Dynamic) -> Types.Script fails InvalidWire {
+  {
+    Types.Script(
+      stages: Option.map(
+        without_null(wire_key(value, "Stages")),
+        |item| List.map(wire_items(item), |x| decode_stage_values(x)),
+      ),
+      execution_handler_service: Option.map(
+        without_null(wire_key(value, "ExecutionHandlerService")),
+        |item| decode_execution_handler_service_values(item),
+      ),
+      execution_handler: Option.map(
+        without_null(wire_key(value, "ExecutionHandler")),
+        |item| Types.ExecutionHandler(value: Dynamic.string(item)),
+      ),
+      execute_operation_on_script_failure: Option.map(
+        without_null(wire_key(value, "ExecuteOperationOnScriptFailure")),
+        |item| Types.ExecuteOperationOnScriptFailure(value: Dynamic.bool(item)),
+      ),
+      execution_timeout: Option.map(
+        without_null(wire_key(value, "ExecutionTimeout")),
+        |item| Types.ScriptExecutionTimeout(value: Dynamic.int(item)),
+      ),
+      maximum_retry_count: Option.map(
+        without_null(wire_key(value, "MaximumRetryCount")),
+        |item| Types.ScriptMaximumRetryCount(value: Dynamic.int(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stage_values(value: Dynamic.Dynamic) -> Types.StageValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PRE"  -> Types.StageValues.Pre
+      "POST" -> Types.StageValues.Post
+      raw    -> Types.StageValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execution_handler_service_values(
+  value: Dynamic.Dynamic,
+) -> Types.ExecutionHandlerServiceValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AWS_SYSTEMS_MANAGER" -> Types.ExecutionHandlerServiceValues.AwsSystemsManager
+      raw                   -> Types.ExecutionHandlerServiceValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_retain_rule(value: Dynamic.Dynamic) -> Types.RetainRule fails InvalidWire {
+  {
+    Types.RetainRule(
+      count: Option.map(
+        without_null(wire_key(value, "Count")),
+        |item| Types.StandardTierRetainRuleCount(value: Dynamic.int(item)),
+      ),
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.StandardTierRetainRuleInterval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_retention_interval_unit_values(
+  value: Dynamic.Dynamic,
+) -> Types.RetentionIntervalUnitValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "DAYS"   -> Types.RetentionIntervalUnitValues.Days
+      "WEEKS"  -> Types.RetentionIntervalUnitValues.Weeks
+      "MONTHS" -> Types.RetentionIntervalUnitValues.Months
+      "YEARS"  -> Types.RetentionIntervalUnitValues.Years
+      raw      -> Types.RetentionIntervalUnitValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_fast_restore_rule(value: Dynamic.Dynamic) -> Types.FastRestoreRule fails InvalidWire {
+  {
+    Types.FastRestoreRule(
+      count: Option.map(
+        without_null(wire_key(value, "Count")),
+        |item| Types.Count(value: Dynamic.int(item)),
+      ),
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+      availability_zones: Option.map(
+        without_null(wire_key(value, "AvailabilityZones")),
+        |item| List.map(wire_items(item), |x| Types.AvailabilityZone(value: Dynamic.string(x))),
+      ),
+      availability_zone_ids: Option.map(
+        without_null(wire_key(value, "AvailabilityZoneIds")),
+        |item| List.map(wire_items(item), |x| Types.AvailabilityZoneId(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_rule(value: Dynamic.Dynamic) -> Types.CrossRegionCopyRule
+  fails InvalidWire {
+  {
+    Types.CrossRegionCopyRule(
+      target_region: Option.map(
+        without_null(wire_key(value, "TargetRegion")),
+        |item| Types.TargetRegion(value: Dynamic.string(item)),
+      ),
+      target: Option.map(
+        without_null(wire_key(value, "Target")),
+        |item| Types.Target(value: Dynamic.string(item)),
+      ),
+      encrypted: Option.map(
+        without_null(wire_key(value, "Encrypted")),
+        |item| Types.Encrypted(value: Dynamic.bool(item)),
+      ),
+      cmk_arn: Option.map(
+        without_null(wire_key(value, "CmkArn")),
+        |item| Types.CmkArn(value: Dynamic.string(item)),
+      ),
+      copy_tags: Option.map(
+        without_null(wire_key(value, "CopyTags")),
+        |item| Types.CopyTagsNullable(value: Dynamic.bool(item)),
+      ),
+      retain_rule: Option.map(
+        without_null(wire_key(value, "RetainRule")),
+        |item| decode_cross_region_copy_retain_rule(item),
+      ),
+      deprecate_rule: Option.map(
+        without_null(wire_key(value, "DeprecateRule")),
+        |item| decode_cross_region_copy_deprecate_rule(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_retain_rule(value: Dynamic.Dynamic) -> Types.CrossRegionCopyRetainRule
+  fails InvalidWire {
+  {
+    Types.CrossRegionCopyRetainRule(
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_deprecate_rule(
+  value: Dynamic.Dynamic,
+) -> Types.CrossRegionCopyDeprecateRule fails InvalidWire {
+  {
+    Types.CrossRegionCopyDeprecateRule(
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_share_rule(value: Dynamic.Dynamic) -> Types.ShareRule fails InvalidWire {
+  {
+    Types.ShareRule(
+      target_accounts: Option.map(
+        without_null(wire_key(value, "TargetAccounts")),
+        |item| List.map(wire_items(item), |x| Types.AwsAccountId(value: Dynamic.string(x))),
+      ),
+      unshare_interval: Option.map(
+        without_null(wire_key(value, "UnshareInterval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      unshare_interval_unit: Option.map(
+        without_null(wire_key(value, "UnshareIntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_deprecate_rule(value: Dynamic.Dynamic) -> Types.DeprecateRule fails InvalidWire {
+  {
+    Types.DeprecateRule(
+      count: Option.map(
+        without_null(wire_key(value, "Count")),
+        |item| Types.Count(value: Dynamic.int(item)),
+      ),
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_archive_rule(value: Dynamic.Dynamic) -> Types.ArchiveRule fails InvalidWire {
+  {
+    Types.ArchiveRule(
+      retain_rule: Option.map(
+        without_null(wire_key(value, "RetainRule")),
+        |item| decode_archive_retain_rule(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_archive_retain_rule(value: Dynamic.Dynamic) -> Types.ArchiveRetainRule fails InvalidWire {
+  {
+    Types.ArchiveRetainRule(
+      retention_archive_tier: Option.map(
+        without_null(wire_key(value, "RetentionArchiveTier")),
+        |item| decode_retention_archive_tier(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_retention_archive_tier(value: Dynamic.Dynamic) -> Types.RetentionArchiveTier
+  fails InvalidWire {
+  {
+    Types.RetentionArchiveTier(
+      count: Option.map(
+        without_null(wire_key(value, "Count")),
+        |item| Types.Count(value: Dynamic.int(item)),
+      ),
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_retention_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_parameters(value: Dynamic.Dynamic) -> Types.Parameters fails InvalidWire {
+  {
+    Types.Parameters(
+      exclude_boot_volume: Option.map(
+        without_null(wire_key(value, "ExcludeBootVolume")),
+        |item| Types.ExcludeBootVolume(value: Dynamic.bool(item)),
+      ),
+      no_reboot: Option.map(
+        without_null(wire_key(value, "NoReboot")),
+        |item| Types.NoReboot(value: Dynamic.bool(item)),
+      ),
+      exclude_data_volume_tags: Option.map(
+        without_null(wire_key(value, "ExcludeDataVolumeTags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_event_source(value: Dynamic.Dynamic) -> Types.EventSource fails InvalidWire {
+  {
+    Types.EventSource(
+      type_value: Option.map(
+        without_null(wire_key(value, "Type")),
+        |item| decode_event_source_values(item),
+      ),
+      parameters: Option.map(
+        without_null(wire_key(value, "Parameters")),
+        |item| decode_event_parameters(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_event_source_values(value: Dynamic.Dynamic) -> Types.EventSourceValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "MANAGED_CWE" -> Types.EventSourceValues.ManagedCwe
+      raw           -> Types.EventSourceValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_event_parameters(value: Dynamic.Dynamic) -> Types.EventParameters fails InvalidWire {
+  {
+    Types.EventParameters(
+      event_type: Option.map(
+        without_null(wire_key(value, "EventType")),
+        |item| decode_event_type_values(item),
+      ),
+      snapshot_owner: Option.map(
+        without_null(wire_key(value, "SnapshotOwner")),
+        |item| List.map(wire_items(item), |x| Types.AwsAccountId(value: Dynamic.string(x))),
+      ),
+      description_regex: Option.map(
+        without_null(wire_key(value, "DescriptionRegex")),
+        |item| Types.DescriptionRegex(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_event_type_values(value: Dynamic.Dynamic) -> Types.EventTypeValues fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "shareSnapshot" -> Types.EventTypeValues.ShareSnapshot
+      raw             -> Types.EventTypeValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_action(value: Dynamic.Dynamic) -> Types.Action fails InvalidWire {
+  {
+    Types.Action(
+      name: Option.map(
+        without_null(wire_key(value, "Name")),
+        |item| Types.ActionName(value: Dynamic.string(item)),
+      ),
+      cross_region_copy: Option.map(
+        without_null(wire_key(value, "CrossRegionCopy")),
+        |item| List.map(wire_items(item), |x| decode_cross_region_copy_action(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_action(value: Dynamic.Dynamic) -> Types.CrossRegionCopyAction
+  fails InvalidWire {
+  {
+    Types.CrossRegionCopyAction(
+      target: Option.map(
+        without_null(wire_key(value, "Target")),
+        |item| Types.Target(value: Dynamic.string(item)),
+      ),
+      encryption_configuration: Option.map(
+        without_null(wire_key(value, "EncryptionConfiguration")),
+        |item| decode_encryption_configuration(item),
+      ),
+      retain_rule: Option.map(
+        without_null(wire_key(value, "RetainRule")),
+        |item| decode_cross_region_copy_retain_rule(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_encryption_configuration(value: Dynamic.Dynamic) -> Types.EncryptionConfiguration
+  fails InvalidWire {
+  {
+    Types.EncryptionConfiguration(
+      encrypted: Option.map(
+        without_null(wire_key(value, "Encrypted")),
+        |item| Types.Encrypted(value: Dynamic.bool(item)),
+      ),
+      cmk_arn: Option.map(
+        without_null(wire_key(value, "CmkArn")),
+        |item| Types.CmkArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_policy_language_values(value: Dynamic.Dynamic) -> Types.PolicyLanguageValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "SIMPLIFIED" -> Types.PolicyLanguageValues.Simplified
+      "STANDARD"   -> Types.PolicyLanguageValues.Standard
+      raw          -> Types.PolicyLanguageValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_target(value: Dynamic.Dynamic) -> Types.CrossRegionCopyTarget
+  fails InvalidWire {
+  {
+    Types.CrossRegionCopyTarget(
+      target_region: Option.map(
+        without_null(wire_key(value, "TargetRegion")),
+        |item| Types.TargetRegion(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cross_region_copy_configuration(
+  value: Dynamic.Dynamic,
+) -> Types.CrossRegionCopyConfiguration fails InvalidWire {
+  {
+    Types.CrossRegionCopyConfiguration(
+      copy_interval: Option.map(
+        without_null(wire_key(value, "CopyInterval")),
+        |item| decode_copy_interval(item),
+      ),
+      destinations: Option.map(
+        without_null(wire_key(value, "Destinations")),
+        |item| List.map(wire_items(item), |x| decode_cross_region_copy_target(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_copy_interval(value: Dynamic.Dynamic) -> Types.CopyInterval fails InvalidWire {
+  {
+    Types.CopyInterval(
+      interval: Option.map(
+        without_null(wire_key(value, "Interval")),
+        |item| Types.Interval(value: Dynamic.int(item)),
+      ),
+      interval_unit: Option.map(
+        without_null(wire_key(value, "IntervalUnit")),
+        |item| decode_copy_interval_unit_values(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_copy_interval_unit_values(value: Dynamic.Dynamic) -> Types.CopyIntervalUnitValues
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HOURS" -> Types.CopyIntervalUnitValues.Hours
+      "DAYS"  -> Types.CopyIntervalUnitValues.Days
+      raw     -> Types.CopyIntervalUnitValues.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_exclusions(value: Dynamic.Dynamic) -> Types.Exclusions fails InvalidWire {
+  {
+    Types.Exclusions(
+      exclude_boot_volumes: Option.map(
+        without_null(wire_key(value, "ExcludeBootVolumes")),
+        |item| Types.ExcludeBootVolumes(value: Dynamic.bool(item)),
+      ),
+      exclude_volume_types: Option.map(
+        without_null(wire_key(value, "ExcludeVolumeTypes")),
+        |item| List.map(wire_items(item), |x| Types.VolumeTypeValues(value: Dynamic.string(x))),
+      ),
+      exclude_tags: Option.map(
+        without_null(wire_key(value, "ExcludeTags")),
+        |item| List.map(wire_items(item), |x| decode_tag(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_response(
+  value: Dynamic.Dynamic,
+) -> Types.ListTagsForResourceResponse fails InvalidWire {
+  {
+    Types.ListTagsForResourceResponse(
+      tags: Option.map(
+        without_null(wire_key(value, "Tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_lifecycle_policy(endpoint: String, input: Types.CreateLifecyclePolicyRequest) {
+  url = wire_url(endpoint, "/policies", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.copy_tags, |item| ("CopyTags", Dynamic.Bool(item.value))),
+            Option.map(
+              input.create_interval,
+              |item| ("CreateInterval", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.cross_region_copy_configuration,
+              |item| ("CrossRegionCopyConfiguration", encode_cross_region_copy_configuration(item)),
+            ),
+            Option.map(
+              input.cross_region_copy_targets,
+              |item| (
+                "CrossRegionCopyTargets",
+                Dynamic.Items(List.map(item, |x| encode_cross_region_copy_target(x))),
+              ),
+            ),
+            Option.map(
+              input.default_policy,
+              |item| ("DefaultPolicy", encode_default_policy_type_values(item)),
+            ),
+            Option.map(input.description, |item| ("Description", Dynamic.Text(item.value))),
+            Option.map(input.exclusions, |item| ("Exclusions", encode_exclusions(item))),
+            Option.map(
+              input.execution_role_arn,
+              |item| ("ExecutionRoleArn", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.extend_deletion, |item| ("ExtendDeletion", Dynamic.Bool(item.value))),
+            Option.map(
+              input.policy_class,
+              |item| ("PolicyClass", encode_policy_class_values(item)),
+            ),
+            Option.map(input.policy_details, |item| ("PolicyDetails", encode_policy_details(item))),
+            Option.map(
+              input.retain_interval,
+              |item| ("RetainInterval", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.state, |item| ("State", encode_settable_policy_state_values(item))),
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_lifecycle_policy(endpoint: String, input: Types.DeleteLifecyclePolicyRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.policy_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/policies/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_lifecycle_policies(endpoint: String, input: Types.GetLifecyclePoliciesRequest) {
+  url = wire_url(
+    endpoint,
+    "/policies",
+    "",
+    [
+      (
+        "defaultPolicyType",
+        Option.or(
+          Option.map(
+            Option.map(input.default_policy_type, |item| encode_default_policies_type_values(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "policyClass",
+        Option.or(
+          Option.map(
+            Option.map(input.policy_class, |item| encode_policy_class_values(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "policyIds",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.policy_ids,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "resourceTypes",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.resource_types,
+              |item| Dynamic.Items(List.map(item, |x| encode_resource_type_values(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "state",
+        Option.or(
+          Option.map(
+            Option.map(input.state, |item| encode_gettable_policy_state_values(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "tagsToAdd",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.tags_to_add,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "targetTags",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.target_tags,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_lifecycle_policy(endpoint: String, input: Types.GetLifecyclePolicyRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.policy_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/policies/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("Tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.tag_keys,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_update_lifecycle_policy(endpoint: String, input: Types.UpdateLifecyclePolicyRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.policy_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/policies/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.copy_tags, |item| ("CopyTags", Dynamic.Bool(item.value))),
+            Option.map(
+              input.create_interval,
+              |item| ("CreateInterval", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(
+              input.cross_region_copy_configuration,
+              |item| ("CrossRegionCopyConfiguration", encode_cross_region_copy_configuration(item)),
+            ),
+            Option.map(
+              input.cross_region_copy_targets,
+              |item| (
+                "CrossRegionCopyTargets",
+                Dynamic.Items(List.map(item, |x| encode_cross_region_copy_target(x))),
+              ),
+            ),
+            Option.map(input.description, |item| ("Description", Dynamic.Text(item.value))),
+            Option.map(input.exclusions, |item| ("Exclusions", encode_exclusions(item))),
+            Option.map(
+              input.execution_role_arn,
+              |item| ("ExecutionRoleArn", Dynamic.Text(item.value)),
+            ),
+            Option.map(input.extend_deletion, |item| ("ExtendDeletion", Dynamic.Bool(item.value))),
+            Option.map(input.policy_details, |item| ("PolicyDetails", encode_policy_details(item))),
+            Option.map(
+              input.retain_interval,
+              |item| ("RetainInterval", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.state, |item| ("State", encode_settable_policy_state_values(item))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Patch, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type Dlm20180112ClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> Dlm20180112ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  Dlm20180112ClientConfig(region:, credentials:)
+}
+
+pub handler Dlm20180112Client(config: Dlm20180112ClientConfig): Dlm20180112 {
+  init(config: Dlm20180112ClientConfig) { Self(config: config) }
+
+  suspend fn create_lifecycle_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_lifecycle_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateLifecyclePolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateLifecyclePolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_lifecycle_policy_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "CreateLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateLifecyclePolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_lifecycle_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_lifecycle_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteLifecyclePolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteLifecyclePolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.DeleteLifecyclePolicyResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteLifecyclePolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_lifecycle_policies(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicies", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_lifecycle_policies(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicies", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetLifecyclePolicies",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicies", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetLifecyclePolicies", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_lifecycle_policies_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetLifecyclePolicies",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicies",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetLifecyclePolicies",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_lifecycle_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_lifecycle_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetLifecyclePolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetLifecyclePolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_lifecycle_policy_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetLifecyclePolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn update_lifecycle_policy(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UpdateLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_update_lifecycle_policy(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UpdateLifecyclePolicy", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UpdateLifecyclePolicy",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PATCH",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "UpdateLifecyclePolicy", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UpdateLifecyclePolicy", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UpdateLifecyclePolicyResponse()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InvalidRequestException") -> {
+          modeled = decode_invalid_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UpdateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UpdateLifecyclePolicy",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UpdateLifecyclePolicy",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

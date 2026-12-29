@@ -1,0 +1,1249 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect MapsService {
+  suspend fn get_glyphs(input: Types.GetGlyphsRequest) -> Types.GetGlyphsResponse
+    fails ClientError
+  suspend fn get_sprites(input: Types.GetSpritesRequest) -> Types.GetSpritesResponse
+    fails ClientError
+  suspend fn get_static_map(input: Types.GetStaticMapRequest) -> Types.GetStaticMapResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_style_descriptor(
+    input: Types.GetStyleDescriptorRequest,
+  ) -> Types.GetStyleDescriptorResponse
+    fails ClientError
+  suspend fn get_tile(input: Types.GetTileRequest) -> Types.GetTileResponse
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://maps.geo.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://maps.geo-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://maps.geo-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://maps.geo.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://maps.geo.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://maps.geo-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"endpoint\":{\"url\":\"https://maps.geo-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://maps.geo.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-maps-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},false]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-maps-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},false]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-maps.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://geo-maps.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "geo-maps",
+    region,
+    parameters,
+  )
+}
+
+fn encode_color_scheme(value: Types.ColorScheme) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ColorScheme.Light        -> Dynamic.Text("Light")
+    Types.ColorScheme.Dark         -> Dynamic.Text("Dark")
+    Types.ColorScheme.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_map_style(value: Types.MapStyle) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MapStyle.Standard     -> Dynamic.Text("Standard")
+    Types.MapStyle.Monochrome   -> Dynamic.Text("Monochrome")
+    Types.MapStyle.Hybrid       -> Dynamic.Text("Hybrid")
+    Types.MapStyle.Satellite    -> Dynamic.Text("Satellite")
+    Types.MapStyle.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_variant(value: Types.Variant) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Variant.Default      -> Dynamic.Text("Default")
+    Types.Variant.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_label_size(value: Types.LabelSize) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.LabelSize.Small        -> Dynamic.Text("Small")
+    Types.LabelSize.Large        -> Dynamic.Text("Large")
+    Types.LabelSize.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_map_feature_mode(value: Types.MapFeatureMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.MapFeatureMode.Enabled      -> Dynamic.Text("Enabled")
+    Types.MapFeatureMode.Disabled     -> Dynamic.Text("Disabled")
+    Types.MapFeatureMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_scale_bar_unit(value: Types.ScaleBarUnit) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ScaleBarUnit.Kilometers      -> Dynamic.Text("Kilometers")
+    Types.ScaleBarUnit.KilometersMiles -> Dynamic.Text("KilometersMiles")
+    Types.ScaleBarUnit.Miles           -> Dynamic.Text("Miles")
+    Types.ScaleBarUnit.MilesKilometers -> Dynamic.Text("MilesKilometers")
+    Types.ScaleBarUnit.Unknown(raw)    -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_static_map_style(value: Types.StaticMapStyle) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.StaticMapStyle.Satellite    -> Dynamic.Text("Satellite")
+    Types.StaticMapStyle.Standard     -> Dynamic.Text("Standard")
+    Types.StaticMapStyle.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_buildings(value: Types.Buildings) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Buildings.Buildings3d  -> Dynamic.Text("Buildings3D")
+    Types.Buildings.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_contour_density(value: Types.ContourDensity) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ContourDensity.Low          -> Dynamic.Text("Low")
+    Types.ContourDensity.Medium       -> Dynamic.Text("Medium")
+    Types.ContourDensity.High         -> Dynamic.Text("High")
+    Types.ContourDensity.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_poi_category(value: Types.PoiCategory) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PoiCategory.FoodAndDrink           -> Dynamic.Text("FoodAndDrink")
+    Types.PoiCategory.Entertainment          -> Dynamic.Text("Entertainment")
+    Types.PoiCategory.SightsAndMuseums       -> Dynamic.Text("SightsAndMuseums")
+    Types.PoiCategory.Transportation         -> Dynamic.Text("Transportation")
+    Types.PoiCategory.Accommodations         -> Dynamic.Text("Accommodations")
+    Types.PoiCategory.LeisureAndOutdoor      -> Dynamic.Text("LeisureAndOutdoor")
+    Types.PoiCategory.Shopping               -> Dynamic.Text("Shopping")
+    Types.PoiCategory.BusinessAndServices    -> Dynamic.Text("BusinessAndServices")
+    Types.PoiCategory.FacilitiesAndBuildings -> Dynamic.Text("FacilitiesAndBuildings")
+    Types.PoiCategory.Unknown(raw)           -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_poi_density(value: Types.PoiDensity) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.PoiDensity.Off          -> Dynamic.Text("Off")
+    Types.PoiDensity.VerySparse   -> Dynamic.Text("VerySparse")
+    Types.PoiDensity.Sparse       -> Dynamic.Text("Sparse")
+    Types.PoiDensity.Default      -> Dynamic.Text("Default")
+    Types.PoiDensity.Dense        -> Dynamic.Text("Dense")
+    Types.PoiDensity.VeryDense    -> Dynamic.Text("VeryDense")
+    Types.PoiDensity.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_terrain(value: Types.Terrain) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Terrain.Hillshade    -> Dynamic.Text("Hillshade")
+    Types.Terrain.Terrain3d    -> Dynamic.Text("Terrain3D")
+    Types.Terrain.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_traffic(value: Types.Traffic) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.Traffic.All          -> Dynamic.Text("All")
+    Types.Traffic.Congestion   -> Dynamic.Text("Congestion")
+    Types.Traffic.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_travel_mode(value: Types.TravelMode) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.TravelMode.Transit      -> Dynamic.Text("Transit")
+    Types.TravelMode.Truck        -> Dynamic.Text("Truck")
+    Types.TravelMode.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_tile_additional_feature(value: Types.TileAdditionalFeature) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.TileAdditionalFeature.ContourLines -> Dynamic.Text("ContourLines")
+    Types.TileAdditionalFeature.Hillshade    -> Dynamic.Text("Hillshade")
+    Types.TileAdditionalFeature.Logistics    -> Dynamic.Text("Logistics")
+    Types.TileAdditionalFeature.Transit      -> Dynamic.Text("Transit")
+    Types.TileAdditionalFeature.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      reason: decode_validation_exception_reason(
+        Option.or_fail(without_null(wire_key(value, "reason")), InvalidWire),
+      ),
+      field_list: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "fieldList")), InvalidWire)),
+        |x| decode_validation_exception_field(x),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_reason(value: Dynamic.Dynamic) -> Types.ValidationExceptionReason
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "UnknownOperation"      -> Types.ValidationExceptionReason.UnknownOperation
+      "Missing"               -> Types.ValidationExceptionReason.Missing
+      "CannotParse"           -> Types.ValidationExceptionReason.CannotParse
+      "FieldValidationFailed" -> Types.ValidationExceptionReason.FieldValidationFailed
+      "Other"                 -> Types.ValidationExceptionReason.Other
+      "UnknownField"          -> Types.ValidationExceptionReason.UnknownField
+      raw                     -> Types.ValidationExceptionReason.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      name: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_glyphs(endpoint: String, input: Types.GetGlyphsRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.font_stack, |item| Dynamic.Text(item)), InvalidWire)),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.font_unicode_range, |item| Dynamic.Text(item)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/v2/glyphs/#{label0}/#{label1}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_sprites(endpoint: String, input: Types.GetSpritesRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.color_scheme, |item| encode_color_scheme(item)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.file_name, |item| Dynamic.Text(item)), InvalidWire)),
+    Http.Normal,
+  )
+  label2 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.style, |item| encode_map_style(item)), InvalidWire)),
+    Http.Normal,
+  )
+  label3 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.variant, |item| encode_variant(item)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v2/styles/#{label2}/#{label0}/#{label3}/sprites/#{label1}",
+    "",
+    [],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_static_map(endpoint: String, input: Types.GetStaticMapRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.file_name, |item| Dynamic.Text(item)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v2/static/#{label0}",
+    "",
+    [
+      (
+        "bounded-positions",
+        Option.or(
+          Option.map(
+            Option.map(input.bounded_positions, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "bounding-box",
+        Option.or(
+          Option.map(Option.map(input.bounding_box, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "center",
+        Option.or(
+          Option.map(Option.map(input.center, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "color-scheme",
+        Option.or(
+          Option.map(Option.map(input.color_scheme, |item| encode_color_scheme(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "compact-overlay",
+        Option.or(
+          Option.map(
+            Option.map(input.compact_overlay, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "crop-labels",
+        Option.or(
+          Option.map(Option.map(input.crop_labels, |item| Dynamic.Bool(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "geojson-overlay",
+        Option.or(
+          Option.map(
+            Option.map(input.geo_json_overlay, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "height",
+        Option.or(
+          Option.map(
+            Option.map(input.height, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "label-size",
+        Option.or(
+          Option.map(Option.map(input.label_size, |item| encode_label_size(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "lang",
+        Option.or(
+          Option.map(Option.map(input.language, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "padding",
+        Option.or(
+          Option.map(
+            Option.map(input.padding, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "pois",
+        Option.or(
+          Option.map(
+            Option.map(input.points_of_interests, |item| encode_map_feature_mode(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "political-view",
+        Option.or(
+          Option.map(
+            Option.map(input.political_view, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "radius",
+        Option.or(
+          Option.map(
+            Option.map(input.radius, |item| Dynamic.Number(Number.from_int64(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "scale-unit",
+        Option.or(
+          Option.map(
+            Option.map(input.scale_bar_unit, |item| encode_scale_bar_unit(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "style",
+        Option.or(
+          Option.map(Option.map(input.style, |item| encode_static_map_style(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "width",
+        Option.or(
+          Option.map(
+            Option.map(input.width, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "zoom",
+        Option.or(
+          Option.map(Option.map(input.zoom, |item| Scalar.encode_float(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_style_descriptor(endpoint: String, input: Types.GetStyleDescriptorRequest) {
+  label0 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.style, |item| encode_map_style(item)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v2/styles/#{label0}/descriptor",
+    "",
+    [
+      (
+        "buildings",
+        Option.or(
+          Option.map(Option.map(input.buildings, |item| encode_buildings(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "color-scheme",
+        Option.or(
+          Option.map(Option.map(input.color_scheme, |item| encode_color_scheme(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "contour-density",
+        Option.or(
+          Option.map(
+            Option.map(input.contour_density, |item| encode_contour_density(item)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "poi-categories",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.poi_categories,
+              |item| Dynamic.Items(List.map(item, |x| encode_poi_category(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "poi-density",
+        Option.or(
+          Option.map(Option.map(input.poi_density, |item| encode_poi_density(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "political-view",
+        Option.or(
+          Option.map(
+            Option.map(input.political_view, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "terrain",
+        Option.or(
+          Option.map(Option.map(input.terrain, |item| encode_terrain(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "traffic",
+        Option.or(
+          Option.map(Option.map(input.traffic, |item| encode_traffic(item)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "travel-modes",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.travel_modes,
+              |item| Dynamic.Items(List.map(item, |x| encode_travel_mode(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_tile(endpoint: String, input: Types.GetTileRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.tileset, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  label1 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.x, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  label2 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.y, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  label3 = Http.encode_label(
+    wire_text(Option.or_fail(Option.map(input.z, |item| Dynamic.Text(item.value)), InvalidWire)),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/v2/tiles/#{label0}/#{label3}/#{label1}/#{label2}",
+    "",
+    [
+      (
+        "additional-features",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.additional_features,
+              |item| Dynamic.Items(List.map(item, |x| encode_tile_additional_feature(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "key",
+        Option.or(
+          Option.map(Option.map(input.key, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type MapsServiceClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> MapsServiceClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  MapsServiceClientConfig(region:, credentials:)
+}
+
+pub handler MapsServiceClient(config: MapsServiceClientConfig): MapsService {
+  init(config: MapsServiceClientConfig) { Self(config: config) }
+
+  suspend fn get_glyphs(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetGlyphs", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_glyphs(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetGlyphs", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetGlyphs",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetGlyphs", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetGlyphs", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetGlyphsResponse(
+        blob: Option.map(
+          without_null(Some(Dynamic.Binary(response.body))),
+          |item| Dynamic.bytes(item),
+        ),
+        cache_control: Option.map(
+          without_null(
+            Option.map(header_value(response.headers, "Cache-Control", "single"), |v| v),
+          ),
+          |item| Dynamic.string(item),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        e_tag: Option.map(
+          without_null(Option.map(header_value(response.headers, "ETag", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetGlyphs",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      fail ClientError(
+        operation: "GetGlyphs",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn get_sprites(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSprites", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_sprites(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSprites", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSprites",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetSprites", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSprites", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetSpritesResponse(
+        blob: Option.map(
+          without_null(Some(Dynamic.Binary(response.body))),
+          |item| Dynamic.bytes(item),
+        ),
+        cache_control: Option.map(
+          without_null(
+            Option.map(header_value(response.headers, "Cache-Control", "single"), |v| v),
+          ),
+          |item| Dynamic.string(item),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        e_tag: Option.map(
+          without_null(Option.map(header_value(response.headers, "ETag", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetSprites",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      fail ClientError(
+        operation: "GetSprites",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn get_static_map(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetStaticMap", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_static_map(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetStaticMap", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetStaticMap",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetStaticMap", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetStaticMap", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetStaticMapResponse(
+        blob: Option.map(
+          without_null(Some(Dynamic.Binary(response.body))),
+          |item| Dynamic.bytes(item),
+        ),
+        cache_control: Option.map(
+          without_null(
+            Option.map(header_value(response.headers, "Cache-Control", "single"), |v| v),
+          ),
+          |item| Dynamic.string(item),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        e_tag: Option.map(
+          without_null(Option.map(header_value(response.headers, "ETag", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        pricing_bucket: Dynamic.string(
+          Option.or_fail(
+            without_null(
+              Option.map(
+                header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                |v| v,
+              ),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetStaticMap",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStaticMap",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStaticMap",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStaticMap",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStaticMap",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetStaticMap",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_style_descriptor(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetStyleDescriptor", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_style_descriptor(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetStyleDescriptor", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetStyleDescriptor",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetStyleDescriptor", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetStyleDescriptor", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetStyleDescriptorResponse(
+        blob: Option.map(
+          without_null(Some(Dynamic.Binary(response.body))),
+          |item| Dynamic.bytes(item),
+        ),
+        cache_control: Option.map(
+          without_null(
+            Option.map(header_value(response.headers, "Cache-Control", "single"), |v| v),
+          ),
+          |item| Dynamic.string(item),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        e_tag: Option.map(
+          without_null(Option.map(header_value(response.headers, "ETag", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetStyleDescriptor",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      fail ClientError(
+        operation: "GetStyleDescriptor",
+        kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+      )
+    }
+  }
+
+  suspend fn get_tile(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetTile", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_tile(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetTile", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetTile",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetTile", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetTile", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.GetTileResponse(
+        blob: Option.map(
+          without_null(Some(Dynamic.Binary(response.body))),
+          |item| Dynamic.bytes(item),
+        ),
+        cache_control: Option.map(
+          without_null(
+            Option.map(header_value(response.headers, "Cache-Control", "single"), |v| v),
+          ),
+          |item| Dynamic.string(item),
+        ),
+        content_type: Option.map(
+          without_null(Option.map(header_value(response.headers, "Content-Type", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        e_tag: Option.map(
+          without_null(Option.map(header_value(response.headers, "ETag", "single"), |v| v)),
+          |item| Dynamic.string(item),
+        ),
+        pricing_bucket: Dynamic.string(
+          Option.or_fail(
+            without_null(
+              Option.map(
+                header_value(response.headers, "x-amz-geo-pricing-bucket", "single"),
+                |v| v,
+              ),
+            ),
+            InvalidWire,
+          ),
+        ),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetTile",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetTile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetTile",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetTile",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

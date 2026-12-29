@@ -1,0 +1,2511 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect SupportAuthZ {
+  suspend fn create_support_permit(
+    input: Types.CreateSupportPermitInput,
+  ) -> Types.CreateSupportPermitOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ServiceQuotaExceededException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn delete_support_permit(
+    input: Types.DeleteSupportPermitInput,
+  ) -> Types.DeleteSupportPermitOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_action(input: Types.GetActionInput) -> Types.GetActionOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn get_support_permit(input: Types.GetSupportPermitInput) -> Types.GetSupportPermitOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_actions(input: Types.ListActionsInput) -> Types.ListActionsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_support_permit_requests(
+    input: Types.ListSupportPermitRequestsInput,
+  ) -> Types.ListSupportPermitRequestsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_support_permits(
+    input: Types.ListSupportPermitsInput,
+  ) -> Types.ListSupportPermitsOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn list_tags_for_resource(
+    input: Types.ListTagsForResourceInput,
+  ) -> Types.ListTagsForResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn reject_support_permit_request(
+    input: Types.RejectSupportPermitRequestInput,
+  ) -> Types.RejectSupportPermitRequestOutput
+    fails Types.AccessDeniedException | Types.ConflictException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn tag_resource(input: Types.TagResourceInput) -> Types.TagResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+  suspend fn untag_resource(input: Types.UntagResourceInput) -> Types.UntagResourceOutput
+    fails Types.AccessDeniedException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"endpoint\":{\"url\":\"https://supportauthz-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://supportauthz.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}],\"type\":\"tree\"}]}",
+    "supportauthz",
+    region,
+    parameters,
+  )
+}
+
+fn encode_permit(value: Types.Permit) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Some(("actions", encode_action_set(value.actions))),
+          Some(("resources", encode_resource_set(value.resources))),
+          Option.map(
+            value.conditions,
+            |item| ("conditions", Dynamic.Items(List.map(item, |x| encode_condition(x)))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_action_set(value: Types.ActionSet) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ActionSet.AllActions -> Dynamic.object([("allActions", Dynamic.object([]))])
+    Types.ActionSet.Actions(item) -> Dynamic.object(
+      [("actions", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))))],
+    )
+    Types.ActionSet.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_resource_set(value: Types.ResourceSet) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ResourceSet.AllResourcesInRegion -> Dynamic.object(
+      [("allResourcesInRegion", Dynamic.object([]))],
+    )
+    Types.ResourceSet.Resources(item) -> Dynamic.object(
+      [("resources", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))))],
+    )
+    Types.ResourceSet.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_condition(value: Types.Condition) -> Dynamic.Dynamic fails InvalidWire {
+  {
+    value match {
+      Types.Condition.AllowAfter(item) -> Dynamic.object(
+        [
+          (
+            "allowAfter",
+            Dynamic.Number(Number.parse(Scalar.format_timestamp(item, Scalar.EpochSeconds))),
+          ),
+        ],
+      )
+      Types.Condition.AllowBefore(item) -> Dynamic.object(
+        [
+          (
+            "allowBefore",
+            Dynamic.Number(Number.parse(Scalar.format_timestamp(item, Scalar.EpochSeconds))),
+          ),
+        ],
+      )
+      Types.Condition.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_signing_key_info(value: Types.SigningKeyInfo) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.SigningKeyInfo.KmsKey(item) -> Dynamic.object([("kmsKey", Dynamic.Text(item.value))])
+    Types.SigningKeyInfo.Unknown(tag, item) -> Dynamic.object([(tag, item)])
+  }
+}
+
+fn encode_support_permit_status(value: Types.SupportPermitStatus) -> Dynamic.Dynamic
+  fails InvalidWire {
+  value match {
+    Types.SupportPermitStatus.Active       -> Dynamic.Text("ACTIVE")
+    Types.SupportPermitStatus.Inactive     -> Dynamic.Text("INACTIVE")
+    Types.SupportPermitStatus.Deleting     -> Dynamic.Text("DELETING")
+    Types.SupportPermitStatus.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn decode_create_support_permit_output(value: Dynamic.Dynamic) -> Types.CreateSupportPermitOutput
+  fails InvalidWire {
+  {
+    Types.CreateSupportPermitOutput(
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description(value: Dynamic.string(item)),
+      ),
+      permit: decode_permit(Option.or_fail(without_null(wire_key(value, "permit")), InvalidWire)),
+      status: decode_support_permit_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      signing_key_info: decode_signing_key_info(
+        Option.or_fail(without_null(wire_key(value, "signingKeyInfo")), InvalidWire),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      support_case_display_id: Option.map(
+        without_null(wire_key(value, "supportCaseDisplayId")),
+        |item| Types.SupportCaseDisplayId(value: Dynamic.string(item)),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_permit(value: Dynamic.Dynamic) -> Types.Permit fails InvalidWire {
+  {
+    Types.Permit(
+      actions: decode_action_set(
+        Option.or_fail(without_null(wire_key(value, "actions")), InvalidWire),
+      ),
+      resources: decode_resource_set(
+        Option.or_fail(without_null(wire_key(value, "resources")), InvalidWire),
+      ),
+      conditions: Option.map(
+        without_null(wire_key(value, "conditions")),
+        |item| List.map(wire_items(item), |x| decode_condition(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_action_set(value: Dynamic.Dynamic) -> Types.ActionSet fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("allActions", Dynamic.Fields(empty)) where Map.is_empty(empty) -> Types.ActionSet.AllActions
+      ("allActions", _) -> fail InvalidWire
+      ("actions", item) -> Types.ActionSet.Actions(
+        List.map(wire_items(item), |x| Types.Action(value: Dynamic.string(x))),
+      )
+      (tag, item)       -> Types.ActionSet.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_set(value: Dynamic.Dynamic) -> Types.ResourceSet fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("allResourcesInRegion", Dynamic.Fields(empty)) where Map.is_empty(
+        empty,
+      ) -> Types.ResourceSet.AllResourcesInRegion
+      ("allResourcesInRegion", _) -> fail InvalidWire
+      ("resources", item) -> Types.ResourceSet.Resources(
+        List.map(wire_items(item), |x| Types.Resource(value: Dynamic.string(x))),
+      )
+      (tag, item) -> Types.ResourceSet.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_condition(value: Dynamic.Dynamic) -> Types.Condition fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("allowAfter", item) -> Types.Condition.AllowAfter(
+        Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      )
+      ("allowBefore", item) -> Types.Condition.AllowBefore(
+        Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      )
+      (tag, item) -> Types.Condition.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_support_permit_status(value: Dynamic.Dynamic) -> Types.SupportPermitStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ACTIVE"   -> Types.SupportPermitStatus.Active
+      "INACTIVE" -> Types.SupportPermitStatus.Inactive
+      "DELETING" -> Types.SupportPermitStatus.Deleting
+      raw        -> Types.SupportPermitStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_signing_key_info(value: Dynamic.Dynamic) -> Types.SigningKeyInfo fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("kmsKey", item) -> Types.SigningKeyInfo.KmsKey(Types.KmsKeyArn(value: Dynamic.string(item)))
+      (tag, item)      -> Types.SigningKeyInfo.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_access_denied_exception(value: Dynamic.Dynamic) -> Types.AccessDeniedException
+  fails InvalidWire {
+  {
+    Types.AccessDeniedException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_conflict_exception(value: Dynamic.Dynamic) -> Types.ConflictException fails InvalidWire {
+  {
+    Types.ConflictException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+      ),
+      resource_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_service_quota_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ServiceQuotaExceededException fails InvalidWire {
+  {
+    Types.ServiceQuotaExceededException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+      ),
+      resource_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+      ),
+      service_code: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "serviceCode")), InvalidWire),
+      ),
+      quota_code: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "quotaCode")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      field_list: Option.map(
+        without_null(wire_key(value, "fieldList")),
+        |item| List.map(wire_items(item), |x| decode_validation_exception_field(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception_field(value: Dynamic.Dynamic) -> Types.ValidationExceptionField
+  fails InvalidWire {
+  {
+    Types.ValidationExceptionField(
+      path: Dynamic.string(Option.or_fail(without_null(wire_key(value, "path")), InvalidWire)),
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_delete_support_permit_output(value: Dynamic.Dynamic) -> Types.DeleteSupportPermitOutput
+  fails InvalidWire {
+  {
+    Types.DeleteSupportPermitOutput(
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description(value: Dynamic.string(item)),
+      ),
+      permit: decode_permit(Option.or_fail(without_null(wire_key(value, "permit")), InvalidWire)),
+      status: decode_support_permit_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      signing_key_info: decode_signing_key_info(
+        Option.or_fail(without_null(wire_key(value, "signingKeyInfo")), InvalidWire),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      support_case_display_id: Option.map(
+        without_null(wire_key(value, "supportCaseDisplayId")),
+        |item| Types.SupportCaseDisplayId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceId")), InvalidWire),
+      ),
+      resource_type: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "resourceType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_action_output(value: Dynamic.Dynamic) -> Types.GetActionOutput fails InvalidWire {
+  {
+    Types.GetActionOutput(
+      action: Types.Action(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "action")), InvalidWire)),
+      ),
+      service: Types.Service(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "service")), InvalidWire),
+        ),
+      ),
+      description: Types.ActionDescription(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "description")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_support_permit_output(value: Dynamic.Dynamic) -> Types.GetSupportPermitOutput
+  fails InvalidWire {
+  {
+    Types.GetSupportPermitOutput(
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description(value: Dynamic.string(item)),
+      ),
+      permit: decode_permit(Option.or_fail(without_null(wire_key(value, "permit")), InvalidWire)),
+      status: decode_support_permit_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      signing_key_info: decode_signing_key_info(
+        Option.or_fail(without_null(wire_key(value, "signingKeyInfo")), InvalidWire),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      support_case_display_id: Option.map(
+        without_null(wire_key(value, "supportCaseDisplayId")),
+        |item| Types.SupportCaseDisplayId(value: Dynamic.string(item)),
+      ),
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_actions_output(value: Dynamic.Dynamic) -> Types.ListActionsOutput fails InvalidWire {
+  {
+    Types.ListActionsOutput(
+      action_summaries: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "actionSummaries")), InvalidWire)),
+        |x| decode_action_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_action_summary(value: Dynamic.Dynamic) -> Types.ActionSummary fails InvalidWire {
+  {
+    Types.ActionSummary(
+      action: Types.Action(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "action")), InvalidWire)),
+      ),
+      service: Types.Service(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "service")), InvalidWire),
+        ),
+      ),
+      description: Types.ActionDescription(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "description")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_support_permit_requests_output(
+  value: Dynamic.Dynamic,
+) -> Types.ListSupportPermitRequestsOutput fails InvalidWire {
+  {
+    Types.ListSupportPermitRequestsOutput(
+      support_permit_requests: List.map(
+        wire_items(
+          Option.or_fail(without_null(wire_key(value, "supportPermitRequests")), InvalidWire),
+        ),
+        |x| decode_support_permit_request(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_support_permit_request(value: Dynamic.Dynamic) -> Types.SupportPermitRequest
+  fails InvalidWire {
+  {
+    Types.SupportPermitRequest(
+      request_arn: Types.RequestArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "requestArn")), InvalidWire),
+        ),
+      ),
+      permit: decode_permit(Option.or_fail(without_null(wire_key(value, "permit")), InvalidWire)),
+      support_case_display_id: Types.SupportCaseDisplayId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "supportCaseDisplayId")), InvalidWire),
+        ),
+      ),
+      status: decode_support_permit_request_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      updated_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "updatedAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_support_permit_request_status(value: Dynamic.Dynamic) -> Types.SupportPermitRequestStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PENDING"   -> Types.SupportPermitRequestStatus.Pending
+      "ACCEPTED"  -> Types.SupportPermitRequestStatus.Accepted
+      "REJECTED"  -> Types.SupportPermitRequestStatus.Rejected
+      "CANCELLED" -> Types.SupportPermitRequestStatus.Cancelled
+      raw         -> Types.SupportPermitRequestStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_support_permits_output(value: Dynamic.Dynamic) -> Types.ListSupportPermitsOutput
+  fails InvalidWire {
+  {
+    Types.ListSupportPermitsOutput(
+      support_permits: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "supportPermits")), InvalidWire)),
+        |x| decode_support_permit_summary(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_support_permit_summary(value: Dynamic.Dynamic) -> Types.SupportPermitSummary
+  fails InvalidWire {
+  {
+    Types.SupportPermitSummary(
+      name: Types.Name(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      arn: Types.Arn(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "arn")), InvalidWire)),
+      ),
+      permit: decode_permit(Option.or_fail(without_null(wire_key(value, "permit")), InvalidWire)),
+      status: decode_support_permit_status(
+        Option.or_fail(without_null(wire_key(value, "status")), InvalidWire),
+      ),
+      signing_key_info: decode_signing_key_info(
+        Option.or_fail(without_null(wire_key(value, "signingKeyInfo")), InvalidWire),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "createdAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      support_case_display_id: Option.map(
+        without_null(wire_key(value, "supportCaseDisplayId")),
+        |item| Types.SupportCaseDisplayId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tags_for_resource_output(value: Dynamic.Dynamic) -> Types.ListTagsForResourceOutput
+  fails InvalidWire {
+  {
+    Types.ListTagsForResourceOutput(
+      tags: Option.map(
+        without_null(wire_key(value, "tags")),
+        |item| Map.map_values(wire_fields(item), |x| Types.TagValue(value: Dynamic.string(x))),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_reject_support_permit_request_output(
+  value: Dynamic.Dynamic,
+) -> Types.RejectSupportPermitRequestOutput fails InvalidWire {
+  {
+    Types.RejectSupportPermitRequestOutput(
+      request_arn: Types.RequestArn(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "requestArn")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_create_support_permit(endpoint: String, input: Types.CreateSupportPermitInput) {
+  url = wire_url(endpoint, "/support-permits", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.client_token, |item| ("clientToken", Dynamic.Text(item.value))),
+            Option.map(input.description, |item| ("description", Dynamic.Text(item.value))),
+            Option.map(input.name, |item| ("name", Dynamic.Text(item.value))),
+            Option.map(input.permit, |item| ("permit", encode_permit(item))),
+            Option.map(
+              input.signing_key_info,
+              |item| ("signingKeyInfo", encode_signing_key_info(item)),
+            ),
+            Option.map(
+              input.support_case_display_id,
+              |item| ("supportCaseDisplayId", Dynamic.Text(item.value)),
+            ),
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_delete_support_permit(endpoint: String, input: Types.DeleteSupportPermitInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.support_permit_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/support-permits/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_action(endpoint: String, input: Types.GetActionInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.action, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/actions/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_get_support_permit(endpoint: String, input: Types.GetSupportPermitInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(
+        Option.map(input.support_permit_identifier, |item| Dynamic.Text(item.value)),
+        InvalidWire,
+      ),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/support-permits/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_actions(endpoint: String, input: Types.ListActionsInput) {
+  url = wire_url(
+    endpoint,
+    "/actions",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "service",
+        Option.or(
+          Option.map(Option.map(input.service, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_support_permit_requests(
+  endpoint: String,
+  input: Types.ListSupportPermitRequestsInput,
+) {
+  url = wire_url(
+    endpoint,
+    "/support-permit-requests",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "supportCaseDisplayId",
+        Option.or(
+          Option.map(
+            Option.map(input.support_case_display_id, |item| Dynamic.Text(item.value)),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_support_permits(endpoint: String, input: Types.ListSupportPermitsInput) {
+  url = wire_url(
+    endpoint,
+    "/support-permits",
+    "",
+    [
+      (
+        "maxResults",
+        Option.or(
+          Option.map(
+            Option.map(input.max_results, |item| Dynamic.Number(Number.from_int(item.value))),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+      (
+        "nextToken",
+        Option.or(
+          Option.map(Option.map(input.next_token, |item| Dynamic.Text(item.value)), wire_values),
+          [],
+        ),
+      ),
+      (
+        "supportPermitStatuses",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.support_permit_statuses,
+              |item| Dynamic.Items(List.map(item, |x| encode_support_permit_status(x))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_list_tags_for_resource(endpoint: String, input: Types.ListTagsForResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_reject_support_permit_request(
+  endpoint: String,
+  input: Types.RejectSupportPermitRequestInput,
+) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.request_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/support-permit-requests/#{label0}/reject", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Put, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_tag_resource(endpoint: String, input: Types.TagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/tags/#{label0}", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(
+              input.tags,
+              |item| ("tags", Dynamic.Fields(Map.map_values(item, |x| Dynamic.Text(x.value)))),
+            ),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+fn request_untag_resource(endpoint: String, input: Types.UntagResourceInput) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.resource_arn, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(
+    endpoint,
+    "/tags/#{label0}",
+    "",
+    [
+      (
+        "tagKeys",
+        Option.or(
+          Option.map(
+            Option.map(
+              input.tag_keys,
+              |item| Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value))),
+            ),
+            wire_values,
+          ),
+          [],
+        ),
+      ),
+    ],
+    Map.empty(),
+  )
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Delete, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type SupportAuthZClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> SupportAuthZClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  SupportAuthZClientConfig(region:, credentials:)
+}
+
+pub handler SupportAuthZClient(config: SupportAuthZClientConfig): SupportAuthZ {
+  init(config: SupportAuthZClientConfig) { Self(config: config) }
+
+  suspend fn create_support_permit(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CreateSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_create_support_permit(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CreateSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CreateSupportPermit",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CreateSupportPermit", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CreateSupportPermit", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_create_support_permit_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CreateSupportPermit",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ServiceQuotaExceededException") -> {
+          modeled = decode_service_quota_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CreateSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CreateSupportPermit",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn delete_support_permit(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DeleteSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_delete_support_permit(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DeleteSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DeleteSupportPermit",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DeleteSupportPermit", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DeleteSupportPermit", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_delete_support_permit_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DeleteSupportPermit",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DeleteSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "DeleteSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DeleteSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DeleteSupportPermit",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_action(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetAction", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_action(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetAction", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetAction",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetAction", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetAction", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_action_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetAction",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetAction",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetAction",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_support_permit(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_support_permit(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetSupportPermit", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetSupportPermit",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetSupportPermit", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetSupportPermit", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_support_permit_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetSupportPermit",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "GetSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetSupportPermit",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetSupportPermit",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_actions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListActions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_actions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListActions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListActions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListActions", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListActions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_actions_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListActions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListActions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListActions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_support_permit_requests(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "ListSupportPermitRequests",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_list_support_permit_requests(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "ListSupportPermitRequests",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSupportPermitRequests",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListSupportPermitRequests", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "ListSupportPermitRequests",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_support_permit_requests_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListSupportPermitRequests",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermitRequests",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermitRequests",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermitRequests",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermitRequests",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSupportPermitRequests",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_support_permits(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListSupportPermits", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_support_permits(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListSupportPermits", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSupportPermits",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListSupportPermits", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListSupportPermits", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_support_permits_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListSupportPermits",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermits",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermits",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermits",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSupportPermits",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSupportPermits",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tags_for_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tags_for_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTagsForResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tags_for_resource_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTagsForResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTagsForResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn reject_support_permit_request(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      raw = request_reject_support_permit_request(endpoint.url, input) escape {
+        _ -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.Input,
+        )
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "PUT",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(
+        operation: "RejectSupportPermitRequest",
+        kind: SmithyEmelaRuntime.Transport,
+      )
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_reject_support_permit_request_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ConflictException") -> {
+          modeled = decode_conflict_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "RejectSupportPermitRequest",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "RejectSupportPermitRequest",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn tag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_tag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "TagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.TagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "TagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "TagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn untag_resource(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_untag_resource(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "DELETE",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "UntagResource", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = Types.UntagResourceOutput()
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("AccessDeniedException") -> {
+          modeled = decode_access_denied_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.InternalServerException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = {
+            doc = Option.or_fail(document, InvalidWire)
+            Types.ThrottlingException(
+              message: Dynamic.string(
+                Option.or_fail(without_null(wire_key(doc, "message")), InvalidWire),
+              ),
+              retry_after_seconds: Option.map(
+                without_null(
+                  Option.map(
+                    header_value(response.headers, "Retry-After", "single"),
+                    |v| Json.parse(Dynamic.string(v)),
+                  ),
+                ),
+                |item| Dynamic.int(item),
+              ),
+            )
+          } escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "UntagResource",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "UntagResource",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

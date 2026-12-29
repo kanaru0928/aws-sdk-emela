@@ -1,0 +1,512 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect BelfryGlobalDP {
+  suspend fn search_public_records(
+    input: Types.SearchPublicRecordsRequest,
+  ) -> Types.SearchPublicRecordsResponse
+    fails Types.InternalServerException | Types.ThrottlingException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"type\":\"String\",\"required\":false,\"builtIn\":\"AWS::Region\",\"documentation\":\"The AWS Region the client is configured for. us-east-1, eu-west-1 and ap-northeast-1 resolve to their own Regional endpoint; any other Region resolves to the standard Regional pattern, which Agent Discovery does not serve.\"},\"UseFIPS\":{\"type\":\"Boolean\",\"required\":true,\"default\":false,\"builtIn\":\"AWS::UseFIPS\",\"documentation\":\"When true, send the request to a FIPS-compliant endpoint. Agent Discovery has none, so this is an error.\"},\"UseDualStack\":{\"type\":\"Boolean\",\"required\":true,\"default\":false,\"builtIn\":\"AWS::UseDualStack\",\"documentation\":\"When true, send the request to a dual-stack endpoint. Agent Discovery's Regional endpoints already are, so they resolve unchanged.\"},\"Endpoint\":{\"type\":\"String\",\"required\":false,\"builtIn\":\"SDK::Endpoint\",\"documentation\":\"Override the endpoint used to send this request.\"}},\"rules\":[{\"documentation\":\"An explicit endpoint override wins.\",\"type\":\"tree\",\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"type\":\"error\",\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\"},{\"type\":\"error\",\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\"},{\"type\":\"endpoint\",\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"}}}]},{\"documentation\":\"Any Region: its own Regional endpoint where Agent Discovery serves, the standard pattern elsewhere.\",\"type\":\"tree\",\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]},{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"type\":\"error\",\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"FIPS is enabled but Agent Discovery does not have a FIPS endpoint\"},{\"documentation\":\"us-east-1 serves Agent Discovery.\",\"type\":\"endpoint\",\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"us-east-1\"]}],\"endpoint\":{\"url\":\"https://agent-discovery.us-east-1.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"agent-discovery\",\"signingRegion\":\"us-east-1\"}]}}},{\"documentation\":\"eu-west-1 serves Agent Discovery.\",\"type\":\"endpoint\",\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"eu-west-1\"]}],\"endpoint\":{\"url\":\"https://agent-discovery.eu-west-1.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"agent-discovery\",\"signingRegion\":\"eu-west-1\"}]}}},{\"documentation\":\"ap-northeast-1 serves Agent Discovery.\",\"type\":\"endpoint\",\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"ap-northeast-1\"]}],\"endpoint\":{\"url\":\"https://agent-discovery.ap-northeast-1.api.aws\",\"properties\":{\"authSchemes\":[{\"name\":\"sigv4\",\"signingName\":\"agent-discovery\",\"signingRegion\":\"ap-northeast-1\"}]}}},{\"documentation\":\"Any other Region with dual-stack gets the partition's dual-stack Regional pattern, which is not deployed.\",\"type\":\"endpoint\",\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"endpoint\":{\"url\":\"https://agent-discovery.{Region}.{PartitionResult\#dualStackDnsSuffix}\"}},{\"documentation\":\"Any other Region, in any partition, gets the standard Regional pattern, which is not deployed.\",\"type\":\"endpoint\",\"conditions\":[],\"endpoint\":{\"url\":\"https://agent-discovery.{Region}.{PartitionResult\#dnsSuffix}\"}}]},{\"type\":\"error\",\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\"}]}",
+    "agent-discovery",
+    region,
+    parameters,
+  )
+}
+
+fn decode_search_public_records_response(
+  value: Dynamic.Dynamic,
+) -> Types.SearchPublicRecordsResponse fails InvalidWire {
+  {
+    Types.SearchPublicRecordsResponse(
+      records: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "records")), InvalidWire)),
+        |x| decode_public_record(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "nextToken")),
+        |item| Types.NextToken(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_public_record(value: Dynamic.Dynamic) -> Types.PublicRecord fails InvalidWire {
+  {
+    Types.PublicRecord(
+      identifier: decode_identifier(
+        Option.or_fail(without_null(wire_key(value, "identifier")), InvalidWire),
+      ),
+      display_name: Types.DisplayName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "displayName")), InvalidWire),
+        ),
+      ),
+      description: Option.map(
+        without_null(wire_key(value, "description")),
+        |item| Types.Description(value: Dynamic.string(item)),
+      ),
+      record_type: decode_record_type(
+        Option.or_fail(without_null(wire_key(value, "recordType")), InvalidWire),
+      ),
+      domain: Option.map(
+        without_null(wire_key(value, "domain")),
+        |item| Types.DomainName(value: Dynamic.string(item)),
+      ),
+      descriptors: Option.map(
+        without_null(wire_key(value, "descriptors")),
+        |item| Map.map_values(wire_fields(item), |x| decode_descriptor_entry(x)),
+      ),
+      trust_manifests: Option.map(
+        without_null(wire_key(value, "trustManifests")),
+        |item| List.map(wire_items(item), |x| decode_trust_manifest(x)),
+      ),
+      record_version: Option.map(
+        without_null(wire_key(value, "recordVersion")),
+        |item| Types.RecordVersion(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "createdAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "updatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_identifier(value: Dynamic.Dynamic) -> Types.Identifier fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("domain", item) -> Types.Identifier.Domain(Types.DomainName(value: Dynamic.string(item)))
+      ("uri", item)    -> Types.Identifier.Uri(Types.IdentifierUri(value: Dynamic.string(item)))
+      (tag, item)      -> Types.Identifier.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_record_type(value: Dynamic.Dynamic) -> Types.RecordType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "AGENT"   -> Types.RecordType.Agent
+      "TOOL"    -> Types.RecordType.Tool
+      "SKILL"   -> Types.RecordType.Skill
+      "CUSTOM"  -> Types.RecordType.Custom
+      "GATEWAY" -> Types.RecordType.Gateway
+      "WEB_BOT" -> Types.RecordType.WebBot
+      raw       -> Types.RecordType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_descriptor_entry(value: Dynamic.Dynamic) -> Types.DescriptorEntry fails InvalidWire {
+  {
+    Types.DescriptorEntry(
+      data: Option.map(
+        without_null(wire_key(value, "data")),
+        |item| Types.DescriptorData(value: Dynamic.string(item)),
+      ),
+      version: Option.map(
+        without_null(wire_key(value, "version")),
+        |item| Types.DescriptorTypeVersion(value: Dynamic.string(item)),
+      ),
+      source: Option.map(
+        without_null(wire_key(value, "source")),
+        |item| decode_descriptor_source(item),
+      ),
+      additional_data: Option.map(
+        without_null(wire_key(value, "additionalData")),
+        |item| Map.map_values(wire_fields(item), |x| decode_descriptor_entry(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_descriptor_source(value: Dynamic.Dynamic) -> Types.DescriptorSource fails InvalidWire {
+  {
+    Types.DescriptorSource(
+      from_url: Option.map(
+        without_null(wire_key(value, "fromUrl")),
+        |item| decode_descriptor_source_url(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_descriptor_source_url(value: Dynamic.Dynamic) -> Types.DescriptorSourceUrl
+  fails InvalidWire {
+  {
+    Types.DescriptorSourceUrl(
+      url: Types.Url(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "url")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_trust_manifest(value: Dynamic.Dynamic) -> Types.TrustManifest fails InvalidWire {
+  {
+    Types.TrustManifest(
+      contributor: Types.TrustUri(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "contributor")), InvalidWire),
+        ),
+      ),
+      provenance: Option.map(
+        without_null(wire_key(value, "provenance")),
+        |item| List.map(wire_items(item), |x| decode_provenance_link(x)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_provenance_link(value: Dynamic.Dynamic) -> Types.ProvenanceLink fails InvalidWire {
+  {
+    Types.ProvenanceLink(
+      relation: decode_provenance_relation(
+        Option.or_fail(without_null(wire_key(value, "relation")), InvalidWire),
+      ),
+      source_id: Types.TrustUri(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "sourceId")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_provenance_relation(value: Dynamic.Dynamic) -> Types.ProvenanceRelation
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "publishedFrom"  -> Types.ProvenanceRelation.PublishedFrom
+      "discoveredFrom" -> Types.ProvenanceRelation.DiscoveredFrom
+      "federatedFrom"  -> Types.ProvenanceRelation.FederatedFrom
+      raw              -> Types.ProvenanceRelation.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "errorCode")),
+        |item| decode_ard_error_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_ard_error_code(value: Dynamic.Dynamic) -> Types.ArdErrorCode fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INVALID_ARGUMENT"    -> Types.ArdErrorCode.InvalidArgument
+      "UNAUTHENTICATED"     -> Types.ArdErrorCode.Unauthenticated
+      "NOT_FOUND"           -> Types.ArdErrorCode.NotFound
+      "RATE_LIMIT_EXCEEDED" -> Types.ArdErrorCode.RateLimitExceeded
+      "INTERNAL_ERROR"      -> Types.ArdErrorCode.InternalError
+      raw                   -> Types.ArdErrorCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_throttling_exception(value: Dynamic.Dynamic) -> Types.ThrottlingException
+  fails InvalidWire {
+  {
+    Types.ThrottlingException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "errorCode")),
+        |item| decode_ard_error_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+      error_code: Option.map(
+        without_null(wire_key(value, "errorCode")),
+        |item| decode_ard_error_code(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_search_public_records(endpoint: String, input: Types.SearchPublicRecordsRequest) {
+  url = wire_url(endpoint, "/records/search", "", [], Map.empty())
+  (body, media) = (
+    RestJson1.encode_document(
+      Dynamic.object(
+        List.filter_map(
+          [
+            Option.map(input.filters, |item| ("filters", item.value)),
+            Option.map(
+              input.max_results,
+              |item| ("maxResults", Dynamic.Number(Number.from_int(item.value))),
+            ),
+            Option.map(input.next_token, |item| ("nextToken", Dynamic.Text(item.value))),
+            Option.map(input.search_query, |item| ("query", Dynamic.Text(item.value))),
+          ],
+          |pair| pair,
+        ),
+      ),
+    ),
+    Some("application/json"),
+  )
+  Client.Request(method: Request.Post, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type BelfryGlobalDPClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> BelfryGlobalDPClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  BelfryGlobalDPClientConfig(region:, credentials:)
+}
+
+pub handler BelfryGlobalDPClient(config: BelfryGlobalDPClientConfig): BelfryGlobalDP {
+  init(config: BelfryGlobalDPClientConfig) { Self(config: config) }
+
+  suspend fn search_public_records(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "SearchPublicRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_search_public_records(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "SearchPublicRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "SearchPublicRecords",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "SearchPublicRecords", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "SearchPublicRecords", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_search_public_records_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "SearchPublicRecords",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchPublicRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ThrottlingException") -> {
+          modeled = decode_throttling_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchPublicRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "SearchPublicRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "SearchPublicRecords",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

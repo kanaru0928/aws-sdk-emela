@@ -1,0 +1,1066 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect DynamoDbStreams20120810 {
+  suspend fn describe_stream(input: Types.DescribeStreamInput) -> Types.DescribeStreamOutput
+    fails Types.InternalServerError | Types.ResourceNotFoundException | ClientError
+  suspend fn get_records(input: Types.GetRecordsInput) -> Types.GetRecordsOutput
+    fails Types.ExpiredIteratorException | Types.InternalServerError | Types.LimitExceededException | Types.ResourceNotFoundException | Types.TrimmedDataAccessException | ClientError
+  suspend fn get_shard_iterator(input: Types.GetShardIteratorInput) -> Types.GetShardIteratorOutput
+    fails Types.InternalServerError | Types.ResourceNotFoundException | Types.TrimmedDataAccessException | ClientError
+  suspend fn list_streams(input: Types.ListStreamsInput) -> Types.ListStreamsOutput
+    fails Types.InternalServerError | Types.ResourceNotFoundException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"},\"AccountId\":{\"builtIn\":\"AWS::Auth::AccountId\",\"required\":false,\"documentation\":\"The AWS AccountId used for the request.\",\"type\":\"string\"},\"AccountIdEndpointMode\":{\"builtIn\":\"AWS::Auth::AccountIdEndpointMode\",\"required\":false,\"documentation\":\"The AccountId Endpoint Mode.\",\"type\":\"string\"},\"StreamArn\":{\"required\":false,\"documentation\":\"The ARN of the stream for the request.\",\"type\":\"string\"},\"ShardIterator\":{\"required\":false,\"documentation\":\"The shard iterator for the GetRecords request.\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"{Endpoint}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-central-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-south-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"StreamArn\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"StreamArn\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"ShardIterator\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"ShardIterator\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountId\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isValidHostLabel\",\"argv\":[{\"ref\":\"AccountId\"},false]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://{AccountId}.streams-ddb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Credentials-sourced account ID parameter is invalid\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"AccountIdEndpointMode is required but no AccountID was provided or able to be loaded\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-central-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-south-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"StreamArn\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"StreamArn\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"ShardIterator\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"ShardIterator\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountId\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isValidHostLabel\",\"argv\":[{\"ref\":\"AccountId\"},false]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://{AccountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Credentials-sourced account ID parameter is invalid\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"AccountIdEndpointMode is required but no AccountID was provided or able to be loaded\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-central-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-south-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"StreamArn\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"StreamArn\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"ShardIterator\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"ShardIterator\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountId\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isValidHostLabel\",\"argv\":[{\"ref\":\"AccountId\"},false]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://{AccountId}.streams-ddb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Credentials-sourced account ID parameter is invalid\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"AccountIdEndpointMode is required but no AccountID was provided or able to be loaded\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-central-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-south-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"StreamArn\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"StreamArn\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"ShardIterator\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"ShardIterator\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountId\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isValidHostLabel\",\"argv\":[{\"ref\":\"AccountId\"},false]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://{AccountId}.streams-ddb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Credentials-sourced account ID parameter is invalid\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"AccountIdEndpointMode is required but no AccountID was provided or able to be loaded\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams-dynamodb.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-cn\"]}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"name\"]},\"aws-us-gov\"]}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-central-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"Region\"},\"me-south-1\"]}],\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"Invalid Configuration: AccountIdEndpointMode is required but account endpoints are not supported in this region\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"StreamArn\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"StreamArn\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"ShardIterator\"}]},{\"fn\":\"aws.parseArn\",\"argv\":[{\"ref\":\"ShardIterator\"}],\"assign\":\"ParsedArn\"},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"service\"]},\"dynamodb\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},false]},{\"fn\":\"stringEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"region\"]},\"{Region}\"]},{\"fn\":\"isValidHostLabel\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"ParsedArn\"},\"accountId\"]},false]}],\"endpoint\":{\"url\":\"https://{ParsedArn\#accountId}.streams-ddb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"not\",\"argv\":[{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"disabled\"]}]},{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountId\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"isValidHostLabel\",\"argv\":[{\"ref\":\"AccountId\"},false]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://{AccountId}.streams-ddb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Credentials-sourced account ID parameter is invalid\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"}]},{\"fn\":\"stringEquals\",\"argv\":[{\"ref\":\"AccountIdEndpointMode\"},\"required\"]}],\"error\":\"AccountIdEndpointMode is required but no AccountID was provided or able to be loaded\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://streams.dynamodb.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "dynamodb",
+    region,
+    parameters,
+  )
+}
+
+fn encode_describe_stream_input(value: Types.DescribeStreamInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.stream_arn, |item| ("StreamArn", Dynamic.Text(item.value))),
+          Option.map(value.limit, |item| ("Limit", Dynamic.Number(Number.from_int(item.value)))),
+          Option.map(
+            value.exclusive_start_shard_id,
+            |item| ("ExclusiveStartShardId", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.shard_filter, |item| ("ShardFilter", encode_shard_filter(item))),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_shard_filter(value: Types.ShardFilter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.type_value, |item| ("Type", encode_shard_filter_type(item))),
+        Option.map(value.shard_id, |item| ("ShardId", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_shard_filter_type(value: Types.ShardFilterType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ShardFilterType.ChildShards  -> Dynamic.Text("CHILD_SHARDS")
+    Types.ShardFilterType.Unknown(raw) -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_get_records_input(value: Types.GetRecordsInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.shard_iterator, |item| ("ShardIterator", Dynamic.Text(item.value))),
+        Option.map(value.limit, |item| ("Limit", Dynamic.Number(Number.from_int(item.value)))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_shard_iterator_input(value: Types.GetShardIteratorInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.stream_arn, |item| ("StreamArn", Dynamic.Text(item.value))),
+          Option.map(value.shard_id, |item| ("ShardId", Dynamic.Text(item.value))),
+          Option.map(
+            value.shard_iterator_type,
+            |item| ("ShardIteratorType", encode_shard_iterator_type(item)),
+          ),
+          Option.map(value.sequence_number, |item| ("SequenceNumber", Dynamic.Text(item.value))),
+          Option.map(
+            value.timestamp,
+            |item| (
+              "Timestamp",
+              Dynamic.Number(
+                Number.parse(Scalar.format_timestamp(item.value, Scalar.EpochSeconds)),
+              ),
+            ),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_shard_iterator_type(value: Types.ShardIteratorType) -> Dynamic.Dynamic fails InvalidWire {
+  value match {
+    Types.ShardIteratorType.TrimHorizon         -> Dynamic.Text("TRIM_HORIZON")
+    Types.ShardIteratorType.Latest              -> Dynamic.Text("LATEST")
+    Types.ShardIteratorType.AtSequenceNumber    -> Dynamic.Text("AT_SEQUENCE_NUMBER")
+    Types.ShardIteratorType.AfterSequenceNumber -> Dynamic.Text("AFTER_SEQUENCE_NUMBER")
+    Types.ShardIteratorType.AtTimestamp         -> Dynamic.Text("AT_TIMESTAMP")
+    Types.ShardIteratorType.Unknown(raw)        -> Dynamic.Text(raw)
+  }
+}
+
+fn encode_list_streams_input(value: Types.ListStreamsInput) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.table_name, |item| ("TableName", Dynamic.Text(item.value))),
+        Option.map(value.limit, |item| ("Limit", Dynamic.Number(Number.from_int(item.value)))),
+        Option.map(
+          value.exclusive_start_stream_arn,
+          |item| ("ExclusiveStartStreamArn", Dynamic.Text(item.value)),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_describe_stream_output(value: Dynamic.Dynamic) -> Types.DescribeStreamOutput
+  fails InvalidWire {
+  {
+    Types.DescribeStreamOutput(
+      stream_description: Option.map(
+        without_null(wire_key(value, "StreamDescription")),
+        |item| decode_stream_description(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_description(value: Dynamic.Dynamic) -> Types.StreamDescription fails InvalidWire {
+  {
+    Types.StreamDescription(
+      stream_arn: Option.map(
+        without_null(wire_key(value, "StreamArn")),
+        |item| Types.StreamArn(value: Dynamic.string(item)),
+      ),
+      stream_label: Option.map(
+        without_null(wire_key(value, "StreamLabel")),
+        |item| Dynamic.string(item),
+      ),
+      stream_status: Option.map(
+        without_null(wire_key(value, "StreamStatus")),
+        |item| decode_stream_status(item),
+      ),
+      stream_view_type: Option.map(
+        without_null(wire_key(value, "StreamViewType")),
+        |item| decode_stream_view_type(item),
+      ),
+      creation_request_date_time: Option.map(
+        without_null(wire_key(value, "CreationRequestDateTime")),
+        |item| Types.Date(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.TableName(value: Dynamic.string(item)),
+      ),
+      key_schema: Option.map(
+        without_null(wire_key(value, "KeySchema")),
+        |item| List.map(wire_items(item), |x| decode_key_schema_element(x)),
+      ),
+      shards: Option.map(
+        without_null(wire_key(value, "Shards")),
+        |item| List.map(wire_items(item), |x| decode_shard(x)),
+      ),
+      last_evaluated_shard_id: Option.map(
+        without_null(wire_key(value, "LastEvaluatedShardId")),
+        |item| Types.ShardId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_status(value: Dynamic.Dynamic) -> Types.StreamStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "ENABLING"  -> Types.StreamStatus.Enabling
+      "ENABLED"   -> Types.StreamStatus.Enabled
+      "DISABLING" -> Types.StreamStatus.Disabling
+      "DISABLED"  -> Types.StreamStatus.Disabled
+      raw         -> Types.StreamStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_view_type(value: Dynamic.Dynamic) -> Types.StreamViewType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "NEW_IMAGE"          -> Types.StreamViewType.NewImage
+      "OLD_IMAGE"          -> Types.StreamViewType.OldImage
+      "NEW_AND_OLD_IMAGES" -> Types.StreamViewType.NewAndOldImages
+      "KEYS_ONLY"          -> Types.StreamViewType.KeysOnly
+      raw                  -> Types.StreamViewType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_key_schema_element(value: Dynamic.Dynamic) -> Types.KeySchemaElement fails InvalidWire {
+  {
+    Types.KeySchemaElement(
+      attribute_name: Types.KeySchemaAttributeName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "AttributeName")), InvalidWire),
+        ),
+      ),
+      key_type: decode_key_type(
+        Option.or_fail(without_null(wire_key(value, "KeyType")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_key_type(value: Dynamic.Dynamic) -> Types.KeyType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HASH"  -> Types.KeyType.Hash
+      "RANGE" -> Types.KeyType.Range
+      raw     -> Types.KeyType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_shard(value: Dynamic.Dynamic) -> Types.Shard fails InvalidWire {
+  {
+    Types.Shard(
+      shard_id: Option.map(
+        without_null(wire_key(value, "ShardId")),
+        |item| Types.ShardId(value: Dynamic.string(item)),
+      ),
+      sequence_number_range: Option.map(
+        without_null(wire_key(value, "SequenceNumberRange")),
+        |item| decode_sequence_number_range(item),
+      ),
+      parent_shard_id: Option.map(
+        without_null(wire_key(value, "ParentShardId")),
+        |item| Types.ShardId(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sequence_number_range(value: Dynamic.Dynamic) -> Types.SequenceNumberRange
+  fails InvalidWire {
+  {
+    Types.SequenceNumberRange(
+      starting_sequence_number: Option.map(
+        without_null(wire_key(value, "StartingSequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+      ending_sequence_number: Option.map(
+        without_null(wire_key(value, "EndingSequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_error(value: Dynamic.Dynamic) -> Types.InternalServerError
+  fails InvalidWire {
+  {
+    Types.InternalServerError(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_records_output(value: Dynamic.Dynamic) -> Types.GetRecordsOutput fails InvalidWire {
+  {
+    Types.GetRecordsOutput(
+      records: Option.map(
+        without_null(wire_key(value, "Records")),
+        |item| List.map(wire_items(item), |x| decode_record(x)),
+      ),
+      next_shard_iterator: Option.map(
+        without_null(wire_key(value, "NextShardIterator")),
+        |item| Types.ShardIterator(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_record(value: Dynamic.Dynamic) -> Types.Record fails InvalidWire {
+  {
+    Types.Record(
+      event_id: Option.map(without_null(wire_key(value, "eventID")), |item| Dynamic.string(item)),
+      event_name: Option.map(
+        without_null(wire_key(value, "eventName")),
+        |item| decode_operation_type(item),
+      ),
+      event_version: Option.map(
+        without_null(wire_key(value, "eventVersion")),
+        |item| Dynamic.string(item),
+      ),
+      event_source: Option.map(
+        without_null(wire_key(value, "eventSource")),
+        |item| Dynamic.string(item),
+      ),
+      aws_region: Option.map(
+        without_null(wire_key(value, "awsRegion")),
+        |item| Dynamic.string(item),
+      ),
+      dynamodb: Option.map(
+        without_null(wire_key(value, "dynamodb")),
+        |item| decode_stream_record(item),
+      ),
+      user_identity: Option.map(
+        without_null(wire_key(value, "userIdentity")),
+        |item| decode_identity(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_operation_type(value: Dynamic.Dynamic) -> Types.OperationType fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "INSERT" -> Types.OperationType.Insert
+      "MODIFY" -> Types.OperationType.Modify
+      "REMOVE" -> Types.OperationType.Remove
+      raw      -> Types.OperationType.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream_record(value: Dynamic.Dynamic) -> Types.StreamRecord fails InvalidWire {
+  {
+    Types.StreamRecord(
+      approximate_creation_date_time: Option.map(
+        without_null(wire_key(value, "ApproximateCreationDateTime")),
+        |item| Types.Date(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      keys: Option.map(
+        without_null(wire_key(value, "Keys")),
+        |item| Map.map_values(wire_fields(item), |x| decode_attribute_value(x)),
+      ),
+      new_image: Option.map(
+        without_null(wire_key(value, "NewImage")),
+        |item| Map.map_values(wire_fields(item), |x| decode_attribute_value(x)),
+      ),
+      old_image: Option.map(
+        without_null(wire_key(value, "OldImage")),
+        |item| Map.map_values(wire_fields(item), |x| decode_attribute_value(x)),
+      ),
+      sequence_number: Option.map(
+        without_null(wire_key(value, "SequenceNumber")),
+        |item| Types.SequenceNumber(value: Dynamic.string(item)),
+      ),
+      size_bytes: Option.map(
+        without_null(wire_key(value, "SizeBytes")),
+        |item| Types.PositiveLongObject(value: Dynamic.int64(item)),
+      ),
+      stream_view_type: Option.map(
+        without_null(wire_key(value, "StreamViewType")),
+        |item| decode_stream_view_type(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_attribute_value(value: Dynamic.Dynamic) -> Types.AttributeValue fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("S", item) -> Types.AttributeValue.SType(
+        Types.StringAttributeValue(value: Dynamic.string(item)),
+      )
+      ("N", item) -> Types.AttributeValue.NType(
+        Types.NumberAttributeValue(value: Dynamic.string(item)),
+      )
+      ("B", item) -> Types.AttributeValue.BType(
+        Types.BinaryAttributeValue(
+          value: Option.or_fail(Bytes.from_base64(Dynamic.string(item)), InvalidWire),
+        ),
+      )
+      ("SS", item) -> Types.AttributeValue.Ss(
+        List.map(wire_items(item), |x| Types.StringAttributeValue(value: Dynamic.string(x))),
+      )
+      ("NS", item) -> Types.AttributeValue.Ns(
+        List.map(wire_items(item), |x| Types.NumberAttributeValue(value: Dynamic.string(x))),
+      )
+      ("BS", item) -> Types.AttributeValue.Bs(
+        List.map(
+          wire_items(item),
+          |x| Types.BinaryAttributeValue(
+            value: Option.or_fail(Bytes.from_base64(Dynamic.string(x)), InvalidWire),
+          ),
+        ),
+      )
+      ("M", item) -> Types.AttributeValue.MType(
+        Map.map_values(wire_fields(item), |x| decode_attribute_value(x)),
+      )
+      ("L", item) -> Types.AttributeValue.LType(
+        List.map(wire_items(item), |x| decode_attribute_value(x)),
+      )
+      ("NULL", item) -> Types.AttributeValue.Null(
+        Types.NullAttributeValue(value: Dynamic.bool(item)),
+      )
+      ("BOOL", item) -> Types.AttributeValue.Bool(
+        Types.BooleanAttributeValue(value: Dynamic.bool(item)),
+      )
+      (tag, item) -> Types.AttributeValue.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_identity(value: Dynamic.Dynamic) -> Types.Identity fails InvalidWire {
+  {
+    Types.Identity(
+      principal_id: Option.map(
+        without_null(wire_key(value, "PrincipalId")),
+        |item| Dynamic.string(item),
+      ),
+      type_value: Option.map(without_null(wire_key(value, "Type")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_expired_iterator_exception(value: Dynamic.Dynamic) -> Types.ExpiredIteratorException
+  fails InvalidWire {
+  {
+    Types.ExpiredIteratorException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_limit_exceeded_exception(value: Dynamic.Dynamic) -> Types.LimitExceededException
+  fails InvalidWire {
+  {
+    Types.LimitExceededException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_trimmed_data_access_exception(value: Dynamic.Dynamic) -> Types.TrimmedDataAccessException
+  fails InvalidWire {
+  {
+    Types.TrimmedDataAccessException(
+      message: Option.map(
+        without_null(wire_key(value, "message")),
+        |item| Types.ErrorMessage(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_shard_iterator_output(value: Dynamic.Dynamic) -> Types.GetShardIteratorOutput
+  fails InvalidWire {
+  {
+    Types.GetShardIteratorOutput(
+      shard_iterator: Option.map(
+        without_null(wire_key(value, "ShardIterator")),
+        |item| Types.ShardIterator(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_streams_output(value: Dynamic.Dynamic) -> Types.ListStreamsOutput fails InvalidWire {
+  {
+    Types.ListStreamsOutput(
+      streams: Option.map(
+        without_null(wire_key(value, "Streams")),
+        |item| List.map(wire_items(item), |x| decode_stream(x)),
+      ),
+      last_evaluated_stream_arn: Option.map(
+        without_null(wire_key(value, "LastEvaluatedStreamArn")),
+        |item| Types.StreamArn(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_stream(value: Dynamic.Dynamic) -> Types.Stream fails InvalidWire {
+  {
+    Types.Stream(
+      stream_arn: Option.map(
+        without_null(wire_key(value, "StreamArn")),
+        |item| Types.StreamArn(value: Dynamic.string(item)),
+      ),
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Types.TableName(value: Dynamic.string(item)),
+      ),
+      stream_label: Option.map(
+        without_null(wire_key(value, "StreamLabel")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_describe_stream(endpoint: String, input: Types.DescribeStreamInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "DynamoDBStreams_20120810", "DescribeStream", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_stream_input(input)),
+  )
+}
+
+fn request_get_records(endpoint: String, input: Types.GetRecordsInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "DynamoDBStreams_20120810", "GetRecords", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_records_input(input)),
+  )
+}
+
+fn request_get_shard_iterator(endpoint: String, input: Types.GetShardIteratorInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "DynamoDBStreams_20120810", "GetShardIterator", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_shard_iterator_input(input)),
+  )
+}
+
+fn request_list_streams(endpoint: String, input: Types.ListStreamsInput) {
+  headers = AwsJson.headers(AwsJson.Json10, "DynamoDBStreams_20120810", "ListStreams", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_streams_input(input)),
+  )
+}
+
+pub opaque type DynamoDbStreams20120810ClientConfig(
+  region: String,
+  credentials: AwsRuntime.Credentials,
+)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> DynamoDbStreams20120810ClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  DynamoDbStreams20120810ClientConfig(region:, credentials:)
+}
+
+pub handler DynamoDbStreams20120810Client(
+  config: DynamoDbStreams20120810ClientConfig,
+): DynamoDbStreams20120810 {
+  init(config: DynamoDbStreams20120810ClientConfig) { Self(config: config) }
+
+  suspend fn describe_stream(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(
+        self.config.region,
+        List.filter_map([Option.map(input.stream_arn, |x| ("StreamArn", x.value))], |p| p),
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeStream", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_stream(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeStream", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeStream",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DescribeStream", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeStream", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_stream_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeStream",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerError") -> {
+          modeled = decode_internal_server_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeStream",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_records(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(
+        self.config.region,
+        List.filter_map([Option.map(input.shard_iterator, |x| ("ShardIterator", x.value))], |p| p),
+      ) escape { _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Input) }
+      raw = request_get_records(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetRecords", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_records_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ExpiredIteratorException") -> {
+          modeled = decode_expired_iterator_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerError") -> {
+          modeled = decode_internal_server_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TrimmedDataAccessException") -> {
+          modeled = decode_trimmed_data_access_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetRecords",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetRecords",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_shard_iterator(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(
+        self.config.region,
+        List.filter_map([Option.map(input.stream_arn, |x| ("StreamArn", x.value))], |p| p),
+      ) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_shard_iterator(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetShardIterator", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_shard_iterator_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerError") -> {
+          modeled = decode_internal_server_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("TrimmedDataAccessException") -> {
+          modeled = decode_trimmed_data_access_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetShardIterator",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetShardIterator",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_streams(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_streams(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListStreams", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_streams_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerError") -> {
+          modeled = decode_internal_server_error(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListStreams",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListStreams",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}

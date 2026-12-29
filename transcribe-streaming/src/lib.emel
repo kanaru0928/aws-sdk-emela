@@ -1,0 +1,634 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect Transcribe {
+  suspend fn get_medical_scribe_stream(
+    input: Types.GetMedicalScribeStreamRequest,
+  ) -> Types.GetMedicalScribeStreamResponse
+    fails Types.BadRequestException | Types.InternalFailureException | Types.LimitExceededException | Types.ResourceNotFoundException | ClientError
+  suspend fn start_call_analytics_stream_transcription(
+    input: Types.StartCallAnalyticsStreamTranscriptionRequest,
+  ) -> Types.StartCallAnalyticsStreamTranscriptionResponse
+    fails Types.BadRequestException | Types.ConflictException | Types.InternalFailureException | Types.LimitExceededException | Types.ServiceUnavailableException | ClientError
+  suspend fn start_medical_scribe_stream(
+    input: Types.StartMedicalScribeStreamRequest,
+  ) -> Types.StartMedicalScribeStreamResponse
+    fails Types.BadRequestException | Types.ConflictException | Types.InternalFailureException | Types.LimitExceededException | Types.ServiceUnavailableException | ClientError
+  suspend fn start_medical_stream_transcription(
+    input: Types.StartMedicalStreamTranscriptionRequest,
+  ) -> Types.StartMedicalStreamTranscriptionResponse
+    fails Types.BadRequestException | Types.ConflictException | Types.InternalFailureException | Types.LimitExceededException | Types.ServiceUnavailableException | ClientError
+  suspend fn start_stream_transcription(
+    input: Types.StartStreamTranscriptionRequest,
+  ) -> Types.StartStreamTranscriptionResponse
+    fails Types.BadRequestException | Types.ConflictException | Types.InternalFailureException | Types.LimitExceededException | Types.ServiceUnavailableException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://transcribestreaming-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://transcribestreaming-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://transcribestreaming.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://transcribestreaming.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "transcribe",
+    region,
+    parameters,
+  )
+}
+
+fn decode_get_medical_scribe_stream_response(
+  value: Dynamic.Dynamic,
+) -> Types.GetMedicalScribeStreamResponse fails InvalidWire {
+  {
+    Types.GetMedicalScribeStreamResponse(
+      medical_scribe_stream_details: Option.map(
+        without_null(wire_key(value, "MedicalScribeStreamDetails")),
+        |item| decode_medical_scribe_stream_details(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_stream_details(value: Dynamic.Dynamic) -> Types.MedicalScribeStreamDetails
+  fails InvalidWire {
+  {
+    Types.MedicalScribeStreamDetails(
+      session_id: Option.map(
+        without_null(wire_key(value, "SessionId")),
+        |item| Types.SessionId(value: Dynamic.string(item)),
+      ),
+      stream_created_at: Option.map(
+        without_null(wire_key(value, "StreamCreatedAt")),
+        |item| Types.DateTime(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      stream_ended_at: Option.map(
+        without_null(wire_key(value, "StreamEndedAt")),
+        |item| Types.DateTime(value: Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds)),
+      ),
+      language_code: Option.map(
+        without_null(wire_key(value, "LanguageCode")),
+        |item| decode_medical_scribe_language_code(item),
+      ),
+      media_sample_rate_hertz: Option.map(
+        without_null(wire_key(value, "MediaSampleRateHertz")),
+        |item| Types.MedicalScribeMediaSampleRateHertz(value: Dynamic.int(item)),
+      ),
+      media_encoding: Option.map(
+        without_null(wire_key(value, "MediaEncoding")),
+        |item| decode_medical_scribe_media_encoding(item),
+      ),
+      vocabulary_name: Option.map(
+        without_null(wire_key(value, "VocabularyName")),
+        |item| Types.VocabularyName(value: Dynamic.string(item)),
+      ),
+      vocabulary_filter_name: Option.map(
+        without_null(wire_key(value, "VocabularyFilterName")),
+        |item| Types.VocabularyFilterName(value: Dynamic.string(item)),
+      ),
+      vocabulary_filter_method: Option.map(
+        without_null(wire_key(value, "VocabularyFilterMethod")),
+        |item| decode_medical_scribe_vocabulary_filter_method(item),
+      ),
+      resource_access_role_arn: Option.map(
+        without_null(wire_key(value, "ResourceAccessRoleArn")),
+        |item| Types.IamRoleArn(value: Dynamic.string(item)),
+      ),
+      channel_definitions: Option.map(
+        without_null(wire_key(value, "ChannelDefinitions")),
+        |item| List.map(wire_items(item), |x| decode_medical_scribe_channel_definition(x)),
+      ),
+      encryption_settings: Option.map(
+        without_null(wire_key(value, "EncryptionSettings")),
+        |item| decode_medical_scribe_encryption_settings(item),
+      ),
+      stream_status: Option.map(
+        without_null(wire_key(value, "StreamStatus")),
+        |item| decode_medical_scribe_stream_status(item),
+      ),
+      post_stream_analytics_settings: Option.map(
+        without_null(wire_key(value, "PostStreamAnalyticsSettings")),
+        |item| decode_medical_scribe_post_stream_analytics_settings(item),
+      ),
+      post_stream_analytics_result: Option.map(
+        without_null(wire_key(value, "PostStreamAnalyticsResult")),
+        |item| decode_medical_scribe_post_stream_analytics_result(item),
+      ),
+      medical_scribe_context_provided: Option.map(
+        without_null(wire_key(value, "MedicalScribeContextProvided")),
+        |item| Types.NullableBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_language_code(value: Dynamic.Dynamic) -> Types.MedicalScribeLanguageCode
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "en-US" -> Types.MedicalScribeLanguageCode.EnUs
+      raw     -> Types.MedicalScribeLanguageCode.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_media_encoding(value: Dynamic.Dynamic) -> Types.MedicalScribeMediaEncoding
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "pcm"      -> Types.MedicalScribeMediaEncoding.Pcm
+      "ogg-opus" -> Types.MedicalScribeMediaEncoding.OggOpus
+      "flac"     -> Types.MedicalScribeMediaEncoding.Flac
+      raw        -> Types.MedicalScribeMediaEncoding.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_vocabulary_filter_method(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribeVocabularyFilterMethod fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "remove" -> Types.MedicalScribeVocabularyFilterMethod.Remove
+      "mask"   -> Types.MedicalScribeVocabularyFilterMethod.Mask
+      "tag"    -> Types.MedicalScribeVocabularyFilterMethod.Tag
+      raw      -> Types.MedicalScribeVocabularyFilterMethod.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_channel_definition(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribeChannelDefinition fails InvalidWire {
+  {
+    Types.MedicalScribeChannelDefinition(
+      channel_id: Types.MedicalScribeChannelId(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ChannelId")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      participant_role: decode_medical_scribe_participant_role(
+        Option.or_fail(without_null(wire_key(value, "ParticipantRole")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_participant_role(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribeParticipantRole fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "PATIENT"   -> Types.MedicalScribeParticipantRole.Patient
+      "CLINICIAN" -> Types.MedicalScribeParticipantRole.Clinician
+      raw         -> Types.MedicalScribeParticipantRole.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_encryption_settings(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribeEncryptionSettings fails InvalidWire {
+  {
+    Types.MedicalScribeEncryptionSettings(
+      kms_encryption_context: Option.map(
+        without_null(wire_key(value, "KmsEncryptionContext")),
+        |item| Map.map_values(
+          wire_fields(item),
+          |x| Types.NonEmptyString(value: Dynamic.string(x)),
+        ),
+      ),
+      kms_key_id: Types.KmsKeyId(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "KmsKeyId")), InvalidWire),
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_stream_status(value: Dynamic.Dynamic) -> Types.MedicalScribeStreamStatus
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "IN_PROGRESS" -> Types.MedicalScribeStreamStatus.InProgress
+      "PAUSED"      -> Types.MedicalScribeStreamStatus.Paused
+      "FAILED"      -> Types.MedicalScribeStreamStatus.Failed
+      "COMPLETED"   -> Types.MedicalScribeStreamStatus.Completed
+      raw           -> Types.MedicalScribeStreamStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_post_stream_analytics_settings(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribePostStreamAnalyticsSettings fails InvalidWire {
+  {
+    Types.MedicalScribePostStreamAnalyticsSettings(
+      clinical_note_generation_settings: decode_clinical_note_generation_settings(
+        Option.or_fail(
+          without_null(wire_key(value, "ClinicalNoteGenerationSettings")),
+          InvalidWire,
+        ),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_clinical_note_generation_settings(
+  value: Dynamic.Dynamic,
+) -> Types.ClinicalNoteGenerationSettings fails InvalidWire {
+  {
+    Types.ClinicalNoteGenerationSettings(
+      output_bucket_name: Types.BucketName(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "OutputBucketName")), InvalidWire),
+        ),
+      ),
+      note_template: Option.map(
+        without_null(wire_key(value, "NoteTemplate")),
+        |item| decode_medical_scribe_note_template(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_note_template(value: Dynamic.Dynamic) -> Types.MedicalScribeNoteTemplate
+  fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "HISTORY_AND_PHYSICAL" -> Types.MedicalScribeNoteTemplate.HistoryAndPhysical
+      "GIRPP"                -> Types.MedicalScribeNoteTemplate.Girpp
+      "DAP"                  -> Types.MedicalScribeNoteTemplate.Dap
+      "SIRP"                 -> Types.MedicalScribeNoteTemplate.Sirp
+      "BIRP"                 -> Types.MedicalScribeNoteTemplate.Birp
+      "BEHAVIORAL_SOAP"      -> Types.MedicalScribeNoteTemplate.BehavioralSoap
+      "PHYSICAL_SOAP"        -> Types.MedicalScribeNoteTemplate.PhysicalSoap
+      raw                    -> Types.MedicalScribeNoteTemplate.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_medical_scribe_post_stream_analytics_result(
+  value: Dynamic.Dynamic,
+) -> Types.MedicalScribePostStreamAnalyticsResult fails InvalidWire {
+  {
+    Types.MedicalScribePostStreamAnalyticsResult(
+      clinical_note_generation_result: Option.map(
+        without_null(wire_key(value, "ClinicalNoteGenerationResult")),
+        |item| decode_clinical_note_generation_result(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_clinical_note_generation_result(
+  value: Dynamic.Dynamic,
+) -> Types.ClinicalNoteGenerationResult fails InvalidWire {
+  {
+    Types.ClinicalNoteGenerationResult(
+      clinical_note_output_location: Option.map(
+        without_null(wire_key(value, "ClinicalNoteOutputLocation")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      transcript_output_location: Option.map(
+        without_null(wire_key(value, "TranscriptOutputLocation")),
+        |item| Types.Uri(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| decode_clinical_note_generation_status(item),
+      ),
+      failure_reason: Option.map(
+        without_null(wire_key(value, "FailureReason")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_clinical_note_generation_status(
+  value: Dynamic.Dynamic,
+) -> Types.ClinicalNoteGenerationStatus fails InvalidWire {
+  {
+    Dynamic.string(value) match {
+      "IN_PROGRESS" -> Types.ClinicalNoteGenerationStatus.InProgress
+      "FAILED"      -> Types.ClinicalNoteGenerationStatus.Failed
+      "COMPLETED"   -> Types.ClinicalNoteGenerationStatus.Completed
+      raw           -> Types.ClinicalNoteGenerationStatus.Unknown(raw)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_bad_request_exception(value: Dynamic.Dynamic) -> Types.BadRequestException
+  fails InvalidWire {
+  {
+    Types.BadRequestException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_failure_exception(value: Dynamic.Dynamic) -> Types.InternalFailureException
+  fails InvalidWire {
+  {
+    Types.InternalFailureException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_limit_exceeded_exception(value: Dynamic.Dynamic) -> Types.LimitExceededException
+  fails InvalidWire {
+  {
+    Types.LimitExceededException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_get_medical_scribe_stream(endpoint: String, input: Types.GetMedicalScribeStreamRequest) {
+  label0 = Http.encode_label(
+    wire_text(
+      Option.or_fail(Option.map(input.session_id, |item| Dynamic.Text(item.value)), InvalidWire),
+    ),
+    Http.Normal,
+  )
+  url = wire_url(endpoint, "/medical-scribe-stream/#{label0}", "", [], Map.empty())
+  (body, media) = (Bytes.empty(), None)
+  Client.Request(method: Request.Get, url:, headers: wire_headers([], media), body:)
+}
+
+pub opaque type TranscribeClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> TranscribeClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  TranscribeClientConfig(region:, credentials:)
+}
+
+pub handler TranscribeClient(config: TranscribeClientConfig): Transcribe {
+  init(config: TranscribeClientConfig) { Self(config: config) }
+
+  suspend fn get_medical_scribe_stream(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetMedicalScribeStream", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_medical_scribe_stream(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetMedicalScribeStream", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetMedicalScribeStream",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "GET",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetMedicalScribeStream", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetMedicalScribeStream", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_medical_scribe_stream_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetMedicalScribeStream",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("BadRequestException") -> {
+          modeled = decode_bad_request_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetMedicalScribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalFailureException") -> {
+          modeled = decode_internal_failure_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetMedicalScribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("LimitExceededException") -> {
+          modeled = decode_limit_exceeded_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetMedicalScribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetMedicalScribeStream",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetMedicalScribeStream",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn start_call_analytics_stream_transcription(_input, resume) {
+    fail ClientError(
+      operation: "StartCallAnalyticsStreamTranscription",
+      kind: SmithyEmelaRuntime.Input,
+    )
+  }
+
+  suspend fn start_medical_scribe_stream(_input, resume) {
+    fail ClientError(operation: "StartMedicalScribeStream", kind: SmithyEmelaRuntime.Input)
+  }
+
+  suspend fn start_medical_stream_transcription(_input, resume) {
+    fail ClientError(operation: "StartMedicalStreamTranscription", kind: SmithyEmelaRuntime.Input)
+  }
+
+  suspend fn start_stream_transcription(_input, resume) {
+    fail ClientError(operation: "StartStreamTranscription", kind: SmithyEmelaRuntime.Input)
+  }
+}

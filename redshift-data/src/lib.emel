@@ -1,0 +1,2618 @@
+import SmithyEmelaRuntime.Protocol.RestJson1
+import SmithyEmelaRuntime.Protocol.AwsJson
+import AwsRuntime
+import Std.Clock
+import SmithyEmelaRuntime.Auth
+import Client
+import SmithyEmelaRuntime.Http
+import SmithyEmelaRuntime.Scalar
+import Std.Bytes
+import Std.Dynamic
+import Std.Dynamic.Number
+import Std.Http.Request
+import Std.Map
+import Std.Json
+import SmithyEmelaRuntime.{ClientError}
+import Types
+
+pub effect RedshiftData {
+  suspend fn batch_execute_statement(
+    input: Types.BatchExecuteStatementInput,
+  ) -> Types.BatchExecuteStatementOutput
+    fails Types.ActiveSessionsExceededException | Types.ActiveStatementsExceededException | Types.BatchExecuteStatementException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn cancel_statement(input: Types.CancelStatementRequest) -> Types.CancelStatementResponse
+    fails Types.DatabaseConnectionException | Types.InternalServerException | Types.QueryTimeoutException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn describe_statement(
+    input: Types.DescribeStatementRequest,
+  ) -> Types.DescribeStatementResponse
+    fails Types.ActiveWaitingRequestsExceededException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn describe_table(input: Types.DescribeTableRequest) -> Types.DescribeTableResponse
+    fails Types.DatabaseConnectionException | Types.InternalServerException | Types.QueryTimeoutException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn execute_statement(input: Types.ExecuteStatementInput) -> Types.ExecuteStatementOutput
+    fails Types.ActiveSessionsExceededException | Types.ActiveStatementsExceededException | Types.ExecuteStatementException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn get_statement_result(
+    input: Types.GetStatementResultRequest,
+  ) -> Types.GetStatementResultResponse
+    fails Types.ActiveWaitingRequestsExceededException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn get_statement_result_v2(
+    input: Types.GetStatementResultV2request,
+  ) -> Types.GetStatementResultV2response
+    fails Types.ActiveWaitingRequestsExceededException | Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn list_databases(input: Types.ListDatabasesRequest) -> Types.ListDatabasesResponse
+    fails Types.DatabaseConnectionException | Types.InternalServerException | Types.QueryTimeoutException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn list_schemas(input: Types.ListSchemasRequest) -> Types.ListSchemasResponse
+    fails Types.DatabaseConnectionException | Types.InternalServerException | Types.QueryTimeoutException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn list_sessions(input: Types.ListSessionsRequest) -> Types.ListSessionsResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn list_statements(input: Types.ListStatementsRequest) -> Types.ListStatementsResponse
+    fails Types.InternalServerException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+  suspend fn list_tables(input: Types.ListTablesRequest) -> Types.ListTablesResponse
+    fails Types.DatabaseConnectionException | Types.InternalServerException | Types.QueryTimeoutException | Types.ResourceNotFoundException | Types.ValidationException | ClientError
+}
+
+error InvalidWire
+
+fn checked_integer(value: Int, low: Int, high: Int) -> Int fails InvalidWire {
+  if value < low || value > high { fail InvalidWire }
+  value
+}
+
+fn wire_text(value: Dynamic.Dynamic) -> String fails InvalidWire {
+  value match {
+    Dynamic.Text(s)   -> s
+    Dynamic.Number(n) -> Number.to_string(n)
+    Dynamic.Bool(b)   -> if b { "true" } else { "false" }
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_values(value: Dynamic.Dynamic) -> List[String] fails InvalidWire {
+  value match {
+    Dynamic.Items(items) -> List.map(items, wire_text)
+    _                    -> [wire_text(value)]
+  }
+}
+
+fn wire_fields(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Fields(fields) -> fields
+    _                      -> fail InvalidWire
+  }
+}
+
+fn wire_key(value: Dynamic.Dynamic, key: String) {
+  Map.get(wire_fields(value), key)
+}
+
+fn wire_variant(value: Dynamic.Dynamic) {
+  fields = Map.remove(wire_fields(value), "__type")
+  Map.to_list(fields) match {
+    [pair] -> pair
+    _      -> fail InvalidWire
+  }
+}
+
+fn wire_headers(headers: List[(String, String)], media: Option[String]) {
+  all = media match {
+    Some(m) where !List.any(headers, |(k, _)| String.to_ascii_lowercase(k) == "content-type") -> [
+      ("Content-Type", m),
+      ..headers,
+    ]
+    _ -> headers
+  }
+  List.each(all, |(k, v)| Http.validate_header(k, v))
+  all
+}
+
+fn wire_header(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(_) -> Http.join_values(wire_values(value))
+    _                -> wire_text(value)
+  }
+}
+
+fn wire_prefix(headers: List[(String, String)], prefix: String) {
+  List.filter_map(headers, |(key, text)| {
+    if String.starts_with(String.to_ascii_lowercase(key), String.to_ascii_lowercase(prefix)) {
+      Http.validate_header(key, text)
+      Some((String.concat(List.drop(String.chars(key), String.length(prefix))), Dynamic.Text(text)))
+    } else {
+      None
+    }
+  })
+}
+
+fn wire_url(
+  endpoint: String,
+  path: String,
+  fixed: String,
+  explicit: List[(String, List[String])],
+  extra: Map.Map[String, List[String]],
+) {
+  base = Http.join_endpoint(endpoint, path)
+  query = Http.encode_query(fixed, explicit, extra)
+  if query == "" { base } else { "#{base}?#{query}" }
+}
+
+fn without_null(value: Option[Dynamic.Dynamic]) {
+  value match {
+    Some(Dynamic.Null) -> None
+    _                  -> value
+  }
+}
+
+fn epoch_text(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Number(n) -> Number.to_string(n)
+    _                 -> fail InvalidWire
+  }
+}
+
+fn wire_items(value: Dynamic.Dynamic) {
+  value match {
+    Dynamic.Items(items) -> items
+    _                    -> fail InvalidWire
+  }
+}
+
+fn header_value(headers: List[(String, String)], name: String, kind: String) {
+  values = Http.header_values(headers, name)
+  values match {
+    []       -> None
+    _ where kind == "dates" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_dates), Dynamic.Text)),
+    )
+    _ where kind == "list" -> Some(
+      Dynamic.Items(List.map(List.flat_map(values, Http.split_values), Dynamic.Text)),
+    )
+    [single] -> Some(Dynamic.Text(single))
+    _        -> fail InvalidWire
+  }
+}
+
+fn resolve_endpoint(region: String, parameters: List[(String, String)]) {
+  AwsRuntime.resolve_rules(
+    "{\"version\":\"1.0\",\"parameters\":{\"Region\":{\"builtIn\":\"AWS::Region\",\"required\":false,\"documentation\":\"The AWS region used to dispatch the request.\",\"type\":\"string\"},\"UseDualStack\":{\"builtIn\":\"AWS::UseDualStack\",\"required\":true,\"default\":false,\"documentation\":\"When true, use the dual-stack endpoint. If the configured endpoint does not support dual-stack, dispatching the request MAY return an error.\",\"type\":\"boolean\"},\"UseFIPS\":{\"builtIn\":\"AWS::UseFIPS\",\"required\":true,\"default\":false,\"documentation\":\"When true, send this request to the FIPS-compliant regional endpoint. If the configured endpoint does not have a FIPS compliant endpoint, dispatching the request will return an error.\",\"type\":\"boolean\"},\"Endpoint\":{\"builtIn\":\"SDK::Endpoint\",\"required\":false,\"documentation\":\"Override the endpoint used to send this request\",\"type\":\"string\"}},\"rules\":[{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Endpoint\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"error\":\"Invalid Configuration: FIPS and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"error\":\"Invalid Configuration: Dualstack and custom endpoint are not supported\",\"type\":\"error\"},{\"conditions\":[],\"endpoint\":{\"url\":{\"ref\":\"Endpoint\"},\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"isSet\",\"argv\":[{\"ref\":\"Region\"}]}],\"rules\":[{\"conditions\":[{\"fn\":\"aws.partition\",\"argv\":[{\"ref\":\"Region\"}],\"assign\":\"PartitionResult\"}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]},{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]}]},{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://redshift-data-fips.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS and DualStack are enabled, but this partition does not support one or both\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseFIPS\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsFIPS\"]},true]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://redshift-data-fips.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"FIPS is enabled but this partition does not support FIPS\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[{\"ref\":\"UseDualStack\"},true]}],\"rules\":[{\"conditions\":[{\"fn\":\"booleanEquals\",\"argv\":[true,{\"fn\":\"getAttr\",\"argv\":[{\"ref\":\"PartitionResult\"},\"supportsDualStack\"]}]}],\"rules\":[{\"conditions\":[],\"endpoint\":{\"url\":\"https://redshift-data.{Region}.{PartitionResult\#dualStackDnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"DualStack is enabled but this partition does not support DualStack\",\"type\":\"error\"}],\"type\":\"tree\"},{\"conditions\":[],\"endpoint\":{\"url\":\"https://redshift-data.{Region}.{PartitionResult\#dnsSuffix}\",\"properties\":{},\"headers\":{}},\"type\":\"endpoint\"}],\"type\":\"tree\"}],\"type\":\"tree\"},{\"conditions\":[],\"error\":\"Invalid Configuration: Missing Region\",\"type\":\"error\"}]}",
+    "redshift-data",
+    region,
+    parameters,
+  )
+}
+
+fn encode_batch_execute_statement_input(value: Types.BatchExecuteStatementInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(
+            value.sqls,
+            |item| ("Sqls", Dynamic.Items(List.map(item, |x| Dynamic.Text(x.value)))),
+          ),
+          Option.map(
+            value.cluster_identifier,
+            |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+          Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+          Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+          Option.map(value.with_event, |item| ("WithEvent", Dynamic.Bool(item))),
+          Option.map(value.statement_name, |item| ("StatementName", Dynamic.Text(item.value))),
+          Option.map(
+            value.parameters,
+            |item| ("Parameters", Dynamic.Items(List.map(item, |x| encode_sql_parameter(x)))),
+          ),
+          Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          Option.map(value.result_format, |item| ("ResultFormat", Dynamic.Text(item.value))),
+          Option.map(
+            value.session_keep_alive_seconds,
+            |item| ("SessionKeepAliveSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.session_id, |item| ("SessionId", Dynamic.Text(item.value))),
+          Option.map(value.execution_mode, |item| ("ExecutionMode", Dynamic.Text(item.value))),
+          Option.map(
+            value.wait_time_seconds,
+            |item| ("WaitTimeSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_sql_parameter(value: Types.SqlParameter) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Some(("name", Dynamic.Text(value.name.value))),
+        Some(("value", Dynamic.Text(value.value.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_cancel_statement_request(value: Types.CancelStatementRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map([Option.map(value.id, |item| ("Id", Dynamic.Text(item.value)))], |pair| pair),
+  )
+}
+
+fn encode_describe_statement_request(value: Types.DescribeStatementRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.id, |item| ("Id", Dynamic.Text(item.value))),
+        Option.map(
+          value.wait_time_seconds,
+          |item| ("WaitTimeSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_describe_table_request(value: Types.DescribeTableRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+        Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+        Option.map(value.connected_database, |item| ("ConnectedDatabase", Dynamic.Text(item))),
+        Option.map(value.schema, |item| ("Schema", Dynamic.Text(item))),
+        Option.map(value.table, |item| ("Table", Dynamic.Text(item))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_execute_statement_input(value: Types.ExecuteStatementInput) -> Dynamic.Dynamic
+  fails InvalidWire {
+  {
+    Dynamic.object(
+      List.filter_map(
+        [
+          Option.map(value.sql, |item| ("Sql", Dynamic.Text(item.value))),
+          Option.map(
+            value.cluster_identifier,
+            |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+          ),
+          Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+          Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+          Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+          Option.map(value.with_event, |item| ("WithEvent", Dynamic.Bool(item))),
+          Option.map(value.statement_name, |item| ("StatementName", Dynamic.Text(item.value))),
+          Option.map(
+            value.parameters,
+            |item| ("Parameters", Dynamic.Items(List.map(item, |x| encode_sql_parameter(x)))),
+          ),
+          Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+          Option.map(value.client_token, |item| ("ClientToken", Dynamic.Text(item.value))),
+          Option.map(value.result_format, |item| ("ResultFormat", Dynamic.Text(item.value))),
+          Option.map(
+            value.session_keep_alive_seconds,
+            |item| ("SessionKeepAliveSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+          Option.map(value.session_id, |item| ("SessionId", Dynamic.Text(item.value))),
+          Option.map(
+            value.wait_time_seconds,
+            |item| ("WaitTimeSeconds", Dynamic.Number(Number.from_int(item.value))),
+          ),
+        ],
+        |pair| pair,
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn encode_get_statement_result_request(value: Types.GetStatementResultRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.id, |item| ("Id", Dynamic.Text(item.value))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.wait_time_seconds,
+          |item| ("WaitTimeSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_get_statement_result_v2request(
+  value: Types.GetStatementResultV2request,
+) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.id, |item| ("Id", Dynamic.Text(item.value))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.wait_time_seconds,
+          |item| ("WaitTimeSeconds", Dynamic.Number(Number.from_int(item.value))),
+        ),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_databases_request(value: Types.ListDatabasesRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+        Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+        Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_schemas_request(value: Types.ListSchemasRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+        Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+        Option.map(value.connected_database, |item| ("ConnectedDatabase", Dynamic.Text(item))),
+        Option.map(value.schema_pattern, |item| ("SchemaPattern", Dynamic.Text(item))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_sessions_request(value: Types.ListSessionsRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.session_id, |item| ("SessionId", Dynamic.Text(item.value))),
+        Option.map(value.status, |item| ("Status", Dynamic.Text(item.value))),
+        Option.map(value.role_level, |item| ("RoleLevel", Dynamic.Bool(item))),
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_statements_request(value: Types.ListStatementsRequest) -> Dynamic.Dynamic
+  fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.statement_name, |item| ("StatementName", Dynamic.Text(item.value))),
+        Option.map(value.status, |item| ("Status", Dynamic.Text(item.value))),
+        Option.map(value.role_level, |item| ("RoleLevel", Dynamic.Bool(item))),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn encode_list_tables_request(value: Types.ListTablesRequest) -> Dynamic.Dynamic fails InvalidWire {
+  Dynamic.object(
+    List.filter_map(
+      [
+        Option.map(
+          value.cluster_identifier,
+          |item| ("ClusterIdentifier", Dynamic.Text(item.value)),
+        ),
+        Option.map(value.secret_arn, |item| ("SecretArn", Dynamic.Text(item.value))),
+        Option.map(value.db_user, |item| ("DbUser", Dynamic.Text(item))),
+        Option.map(value.database, |item| ("Database", Dynamic.Text(item))),
+        Option.map(value.connected_database, |item| ("ConnectedDatabase", Dynamic.Text(item))),
+        Option.map(value.schema_pattern, |item| ("SchemaPattern", Dynamic.Text(item))),
+        Option.map(value.table_pattern, |item| ("TablePattern", Dynamic.Text(item))),
+        Option.map(value.next_token, |item| ("NextToken", Dynamic.Text(item))),
+        Option.map(
+          value.max_results,
+          |item| ("MaxResults", Dynamic.Number(Number.from_int(item.value))),
+        ),
+        Option.map(value.workgroup_name, |item| ("WorkgroupName", Dynamic.Text(item.value))),
+      ],
+      |pair| pair,
+    ),
+  )
+}
+
+fn decode_batch_execute_statement_output(
+  value: Dynamic.Dynamic,
+) -> Types.BatchExecuteStatementOutput fails InvalidWire {
+  {
+    Types.BatchExecuteStatementOutput(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      cluster_identifier: Option.map(
+        without_null(wire_key(value, "ClusterIdentifier")),
+        |item| Types.ClusterIdentifierString(value: Dynamic.string(item)),
+      ),
+      db_user: Option.map(without_null(wire_key(value, "DbUser")), |item| Dynamic.string(item)),
+      db_groups: Option.map(
+        without_null(wire_key(value, "DbGroups")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      database: Option.map(without_null(wire_key(value, "Database")), |item| Dynamic.string(item)),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      workgroup_name: Option.map(
+        without_null(wire_key(value, "WorkgroupName")),
+        |item| Types.WorkgroupNameString(value: Dynamic.string(item)),
+      ),
+      session_id: Option.map(
+        without_null(wire_key(value, "SessionId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.StatementStatusString(value: Dynamic.string(item)),
+      ),
+      redshift_pid: Option.map(
+        without_null(wire_key(value, "RedshiftPid")),
+        |item| Types.BoxedLong(value: Dynamic.int64(item)),
+      ),
+      has_result_set: Option.map(
+        without_null(wire_key(value, "HasResultSet")),
+        |item| Types.BoxedBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_active_sessions_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ActiveSessionsExceededException fails InvalidWire {
+  {
+    Types.ActiveSessionsExceededException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_active_statements_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ActiveStatementsExceededException fails InvalidWire {
+  {
+    Types.ActiveStatementsExceededException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_batch_execute_statement_exception(
+  value: Dynamic.Dynamic,
+) -> Types.BatchExecuteStatementException fails InvalidWire {
+  {
+    Types.BatchExecuteStatementException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+      statement_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "StatementId")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_internal_server_exception(value: Dynamic.Dynamic) -> Types.InternalServerException
+  fails InvalidWire {
+  {
+    Types.InternalServerException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_resource_not_found_exception(value: Dynamic.Dynamic) -> Types.ResourceNotFoundException
+  fails InvalidWire {
+  {
+    Types.ResourceNotFoundException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+      resource_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "ResourceId")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_validation_exception(value: Dynamic.Dynamic) -> Types.ValidationException
+  fails InvalidWire {
+  {
+    Types.ValidationException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_cancel_statement_response(value: Dynamic.Dynamic) -> Types.CancelStatementResponse
+  fails InvalidWire {
+  {
+    Types.CancelStatementResponse(
+      status: Option.map(without_null(wire_key(value, "Status")), |item| Dynamic.bool(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_database_connection_exception(value: Dynamic.Dynamic) -> Types.DatabaseConnectionException
+  fails InvalidWire {
+  {
+    Types.DatabaseConnectionException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_timeout_exception(value: Dynamic.Dynamic) -> Types.QueryTimeoutException
+  fails InvalidWire {
+  {
+    Types.QueryTimeoutException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_statement_response(value: Dynamic.Dynamic) -> Types.DescribeStatementResponse
+  fails InvalidWire {
+  {
+    Types.DescribeStatementResponse(
+      id: Types.Uuid(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      db_user: Option.map(without_null(wire_key(value, "DbUser")), |item| Dynamic.string(item)),
+      database: Option.map(without_null(wire_key(value, "Database")), |item| Dynamic.string(item)),
+      cluster_identifier: Option.map(
+        without_null(wire_key(value, "ClusterIdentifier")),
+        |item| Dynamic.string(item),
+      ),
+      duration: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Duration")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      error_value: Option.map(without_null(wire_key(value, "Error")), |item| Dynamic.string(item)),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.StatusString(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "UpdatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      redshift_pid: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "RedshiftPid")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      has_result_set: Option.map(
+        without_null(wire_key(value, "HasResultSet")),
+        |item| Dynamic.bool(item),
+      ),
+      query_string: Option.map(
+        without_null(wire_key(value, "QueryString")),
+        |item| Types.StatementString(value: Dynamic.string(item)),
+      ),
+      result_rows: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ResultRows")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      result_size: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ResultSize")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      redshift_query_id: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "RedshiftQueryId")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      redshift_query_uuid: Option.map(
+        without_null(wire_key(value, "RedshiftQueryUuid")),
+        |item| Dynamic.string(item),
+      ),
+      query_parameters: Option.map(
+        without_null(wire_key(value, "QueryParameters")),
+        |item| List.map(wire_items(item), |x| decode_sql_parameter(x)),
+      ),
+      sub_statements: Option.map(
+        without_null(wire_key(value, "SubStatements")),
+        |item| List.map(wire_items(item), |x| decode_sub_statement_data(x)),
+      ),
+      workgroup_name: Option.map(
+        without_null(wire_key(value, "WorkgroupName")),
+        |item| Types.WorkgroupNameString(value: Dynamic.string(item)),
+      ),
+      result_format: Option.map(
+        without_null(wire_key(value, "ResultFormat")),
+        |item| Types.ResultFormatString(value: Dynamic.string(item)),
+      ),
+      session_id: Option.map(
+        without_null(wire_key(value, "SessionId")),
+        |item| Dynamic.string(item),
+      ),
+      execution_mode: Option.map(
+        without_null(wire_key(value, "ExecutionMode")),
+        |item| Types.ExecutionMode(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sql_parameter(value: Dynamic.Dynamic) -> Types.SqlParameter fails InvalidWire {
+  {
+    Types.SqlParameter(
+      name: Types.ParameterName(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "name")), InvalidWire)),
+      ),
+      value: Types.ParameterValue(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "value")), InvalidWire)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_sub_statement_data(value: Dynamic.Dynamic) -> Types.SubStatementData fails InvalidWire {
+  {
+    Types.SubStatementData(
+      id: Types.Uuid(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      duration: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "Duration")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      error_value: Option.map(without_null(wire_key(value, "Error")), |item| Dynamic.string(item)),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.StatementStatusString(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "UpdatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      query_string: Option.map(
+        without_null(wire_key(value, "QueryString")),
+        |item| Types.StatementString(value: Dynamic.string(item)),
+      ),
+      result_rows: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ResultRows")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      result_size: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "ResultSize")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      redshift_query_id: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "RedshiftQueryId")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      redshift_query_uuid: Option.map(
+        without_null(wire_key(value, "RedshiftQueryUuid")),
+        |item| Dynamic.string(item),
+      ),
+      has_result_set: Option.map(
+        without_null(wire_key(value, "HasResultSet")),
+        |item| Dynamic.bool(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_active_waiting_requests_exceeded_exception(
+  value: Dynamic.Dynamic,
+) -> Types.ActiveWaitingRequestsExceededException fails InvalidWire {
+  {
+    Types.ActiveWaitingRequestsExceededException(
+      message: Option.map(without_null(wire_key(value, "Message")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_describe_table_response(value: Dynamic.Dynamic) -> Types.DescribeTableResponse
+  fails InvalidWire {
+  {
+    Types.DescribeTableResponse(
+      table_name: Option.map(
+        without_null(wire_key(value, "TableName")),
+        |item| Dynamic.string(item),
+      ),
+      column_list: Option.map(
+        without_null(wire_key(value, "ColumnList")),
+        |item| List.map(wire_items(item), |x| decode_column_metadata(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_column_metadata(value: Dynamic.Dynamic) -> Types.ColumnMetadata fails InvalidWire {
+  {
+    Types.ColumnMetadata(
+      is_case_sensitive: Dynamic.bool(
+        Option.or_fail(
+          Some(Option.or(without_null(wire_key(value, "isCaseSensitive")), Json.parse("false"))),
+          InvalidWire,
+        ),
+      ),
+      is_currency: Dynamic.bool(
+        Option.or_fail(
+          Some(Option.or(without_null(wire_key(value, "isCurrency")), Json.parse("false"))),
+          InvalidWire,
+        ),
+      ),
+      is_signed: Dynamic.bool(
+        Option.or_fail(
+          Some(Option.or(without_null(wire_key(value, "isSigned")), Json.parse("false"))),
+          InvalidWire,
+        ),
+      ),
+      label: Option.map(without_null(wire_key(value, "label")), |item| Dynamic.string(item)),
+      name: Option.map(without_null(wire_key(value, "name")), |item| Dynamic.string(item)),
+      nullable: Types.Integer(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "nullable")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      precision: Types.Integer(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "precision")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      scale: Types.Integer(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "scale")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      schema_name: Option.map(
+        without_null(wire_key(value, "schemaName")),
+        |item| Dynamic.string(item),
+      ),
+      table_name: Option.map(
+        without_null(wire_key(value, "tableName")),
+        |item| Dynamic.string(item),
+      ),
+      type_name: Option.map(without_null(wire_key(value, "typeName")), |item| Dynamic.string(item)),
+      length: Types.Integer(
+        value: Dynamic.int(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "length")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      column_default: Option.map(
+        without_null(wire_key(value, "columnDefault")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execute_statement_output(value: Dynamic.Dynamic) -> Types.ExecuteStatementOutput
+  fails InvalidWire {
+  {
+    Types.ExecuteStatementOutput(
+      id: Option.map(
+        without_null(wire_key(value, "Id")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      cluster_identifier: Option.map(
+        without_null(wire_key(value, "ClusterIdentifier")),
+        |item| Types.ClusterIdentifierString(value: Dynamic.string(item)),
+      ),
+      db_user: Option.map(without_null(wire_key(value, "DbUser")), |item| Dynamic.string(item)),
+      db_groups: Option.map(
+        without_null(wire_key(value, "DbGroups")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      database: Option.map(without_null(wire_key(value, "Database")), |item| Dynamic.string(item)),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      workgroup_name: Option.map(
+        without_null(wire_key(value, "WorkgroupName")),
+        |item| Types.WorkgroupNameString(value: Dynamic.string(item)),
+      ),
+      session_id: Option.map(
+        without_null(wire_key(value, "SessionId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.StatementStatusString(value: Dynamic.string(item)),
+      ),
+      redshift_pid: Option.map(
+        without_null(wire_key(value, "RedshiftPid")),
+        |item| Types.BoxedLong(value: Dynamic.int64(item)),
+      ),
+      has_result_set: Option.map(
+        without_null(wire_key(value, "HasResultSet")),
+        |item| Types.BoxedBoolean(value: Dynamic.bool(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_execute_statement_exception(value: Dynamic.Dynamic) -> Types.ExecuteStatementException
+  fails InvalidWire {
+  {
+    Types.ExecuteStatementException(
+      message: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "Message")), InvalidWire),
+      ),
+      statement_id: Dynamic.string(
+        Option.or_fail(without_null(wire_key(value, "StatementId")), InvalidWire),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_statement_result_response(value: Dynamic.Dynamic) -> Types.GetStatementResultResponse
+  fails InvalidWire {
+  {
+    Types.GetStatementResultResponse(
+      records: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Records")), InvalidWire)),
+        |x| List.map(wire_items(x), |x| decode_field(x)),
+      ),
+      column_metadata: Option.map(
+        without_null(wire_key(value, "ColumnMetadata")),
+        |item| List.map(wire_items(item), |x| decode_column_metadata(x)),
+      ),
+      total_num_rows: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "TotalNumRows")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_field(value: Dynamic.Dynamic) -> Types.Field fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("isNull", item)    -> Types.Field.IsNull(Types.BoxedBoolean(value: Dynamic.bool(item)))
+      ("booleanValue", item) -> Types.Field.BooleanValue(
+        Types.BoxedBoolean(value: Dynamic.bool(item)),
+      )
+      ("longValue", item) -> Types.Field.LongValue(Types.BoxedLong(value: Dynamic.int64(item)))
+      ("doubleValue", item) -> Types.Field.DoubleValue(
+        Types.BoxedDouble(value: Scalar.decode_float(item)),
+      )
+      ("stringValue", item) -> Types.Field.StringValue(Dynamic.string(item))
+      ("blobValue", item) -> Types.Field.BlobValue(
+        Types.Blob(value: Option.or_fail(Bytes.from_base64(Dynamic.string(item)), InvalidWire)),
+      )
+      (tag, item)         -> Types.Field.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_get_statement_result_v2response(
+  value: Dynamic.Dynamic,
+) -> Types.GetStatementResultV2response fails InvalidWire {
+  {
+    Types.GetStatementResultV2response(
+      records: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Records")), InvalidWire)),
+        |x| decode_query_records(x),
+      ),
+      column_metadata: Option.map(
+        without_null(wire_key(value, "ColumnMetadata")),
+        |item| List.map(wire_items(item), |x| decode_column_metadata(x)),
+      ),
+      total_num_rows: Types.Long(
+        value: Dynamic.int64(
+          Option.or_fail(
+            Some(Option.or(without_null(wire_key(value, "TotalNumRows")), Json.parse("0"))),
+            InvalidWire,
+          ),
+        ),
+      ),
+      result_format: Option.map(
+        without_null(wire_key(value, "ResultFormat")),
+        |item| Types.ResultFormatString(value: Dynamic.string(item)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_query_records(value: Dynamic.Dynamic) -> Types.QueryRecords fails InvalidWire {
+  {
+    wire_variant(value) match {
+      ("CSVRecords", item) -> Types.QueryRecords.CsvRecords(Dynamic.string(item))
+      (tag, item)          -> Types.QueryRecords.Unknown(tag, item)
+    }
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_databases_response(value: Dynamic.Dynamic) -> Types.ListDatabasesResponse
+  fails InvalidWire {
+  {
+    Types.ListDatabasesResponse(
+      databases: Option.map(
+        without_null(wire_key(value, "Databases")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_schemas_response(value: Dynamic.Dynamic) -> Types.ListSchemasResponse
+  fails InvalidWire {
+  {
+    Types.ListSchemasResponse(
+      schemas: Option.map(
+        without_null(wire_key(value, "Schemas")),
+        |item| List.map(wire_items(item), |x| Dynamic.string(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_sessions_response(value: Dynamic.Dynamic) -> Types.ListSessionsResponse
+  fails InvalidWire {
+  {
+    Types.ListSessionsResponse(
+      sessions: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Sessions")), InvalidWire)),
+        |x| decode_session_data(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_session_data(value: Dynamic.Dynamic) -> Types.SessionData fails InvalidWire {
+  {
+    Types.SessionData(
+      session_id: Types.Uuid(
+        value: Dynamic.string(
+          Option.or_fail(without_null(wire_key(value, "SessionId")), InvalidWire),
+        ),
+      ),
+      status: Types.SessionStatusString(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Status")), InvalidWire)),
+      ),
+      created_at: Scalar.parse_timestamp(
+        epoch_text(Option.or_fail(without_null(wire_key(value, "CreatedAt")), InvalidWire)),
+        Scalar.EpochSeconds,
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "UpdatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      database: Option.map(without_null(wire_key(value, "Database")), |item| Dynamic.string(item)),
+      db_user: Option.map(without_null(wire_key(value, "DbUser")), |item| Dynamic.string(item)),
+      cluster_identifier: Option.map(
+        without_null(wire_key(value, "ClusterIdentifier")),
+        |item| Dynamic.string(item),
+      ),
+      workgroup_name: Option.map(
+        without_null(wire_key(value, "WorkgroupName")),
+        |item| Types.WorkgroupNameString(value: Dynamic.string(item)),
+      ),
+      session_alive_seconds: Option.map(
+        without_null(wire_key(value, "SessionAliveSeconds")),
+        |item| Types.SessionAliveSeconds(value: Dynamic.int(item)),
+      ),
+      session_ttl: Option.map(
+        without_null(wire_key(value, "SessionTtl")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      current_statement_id: Option.map(
+        without_null(wire_key(value, "CurrentStatementId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_statements_response(value: Dynamic.Dynamic) -> Types.ListStatementsResponse
+  fails InvalidWire {
+  {
+    Types.ListStatementsResponse(
+      statements: List.map(
+        wire_items(Option.or_fail(without_null(wire_key(value, "Statements")), InvalidWire)),
+        |x| decode_statement_data(x),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_statement_data(value: Dynamic.Dynamic) -> Types.StatementData fails InvalidWire {
+  {
+    Types.StatementData(
+      id: Types.Uuid(
+        value: Dynamic.string(Option.or_fail(without_null(wire_key(value, "Id")), InvalidWire)),
+      ),
+      query_string: Option.map(
+        without_null(wire_key(value, "QueryString")),
+        |item| Types.StatementString(value: Dynamic.string(item)),
+      ),
+      query_strings: Option.map(
+        without_null(wire_key(value, "QueryStrings")),
+        |item| List.map(wire_items(item), |x| Types.StatementString(value: Dynamic.string(x))),
+      ),
+      secret_arn: Option.map(
+        without_null(wire_key(value, "SecretArn")),
+        |item| Types.SecretArn(value: Dynamic.string(item)),
+      ),
+      status: Option.map(
+        without_null(wire_key(value, "Status")),
+        |item| Types.StatusString(value: Dynamic.string(item)),
+      ),
+      statement_name: Option.map(
+        without_null(wire_key(value, "StatementName")),
+        |item| Types.StatementNameString(value: Dynamic.string(item)),
+      ),
+      created_at: Option.map(
+        without_null(wire_key(value, "CreatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      updated_at: Option.map(
+        without_null(wire_key(value, "UpdatedAt")),
+        |item| Scalar.parse_timestamp(epoch_text(item), Scalar.EpochSeconds),
+      ),
+      query_parameters: Option.map(
+        without_null(wire_key(value, "QueryParameters")),
+        |item| List.map(wire_items(item), |x| decode_sql_parameter(x)),
+      ),
+      is_batch_statement: Option.map(
+        without_null(wire_key(value, "IsBatchStatement")),
+        |item| Dynamic.bool(item),
+      ),
+      result_format: Option.map(
+        without_null(wire_key(value, "ResultFormat")),
+        |item| Types.ResultFormatString(value: Dynamic.string(item)),
+      ),
+      session_id: Option.map(
+        without_null(wire_key(value, "SessionId")),
+        |item| Types.Uuid(value: Dynamic.string(item)),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_list_tables_response(value: Dynamic.Dynamic) -> Types.ListTablesResponse
+  fails InvalidWire {
+  {
+    Types.ListTablesResponse(
+      tables: Option.map(
+        without_null(wire_key(value, "Tables")),
+        |item| List.map(wire_items(item), |x| decode_table_member(x)),
+      ),
+      next_token: Option.map(
+        without_null(wire_key(value, "NextToken")),
+        |item| Dynamic.string(item),
+      ),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn decode_table_member(value: Dynamic.Dynamic) -> Types.TableMember fails InvalidWire {
+  {
+    Types.TableMember(
+      name: Option.map(without_null(wire_key(value, "name")), |item| Dynamic.string(item)),
+      type_value: Option.map(without_null(wire_key(value, "type")), |item| Dynamic.string(item)),
+      schema: Option.map(without_null(wire_key(value, "schema")), |item| Dynamic.string(item)),
+    )
+  } escape { _ -> fail InvalidWire }
+}
+
+fn request_batch_execute_statement(endpoint: String, input: Types.BatchExecuteStatementInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "BatchExecuteStatement", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_batch_execute_statement_input(input)),
+  )
+}
+
+fn request_cancel_statement(endpoint: String, input: Types.CancelStatementRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "CancelStatement", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_cancel_statement_request(input)),
+  )
+}
+
+fn request_describe_statement(endpoint: String, input: Types.DescribeStatementRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "DescribeStatement", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_statement_request(input)),
+  )
+}
+
+fn request_describe_table(endpoint: String, input: Types.DescribeTableRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "DescribeTable", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_describe_table_request(input)),
+  )
+}
+
+fn request_execute_statement(endpoint: String, input: Types.ExecuteStatementInput) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ExecuteStatement", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_execute_statement_input(input)),
+  )
+}
+
+fn request_get_statement_result(endpoint: String, input: Types.GetStatementResultRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "GetStatementResult", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_statement_result_request(input)),
+  )
+}
+
+fn request_get_statement_result_v2(endpoint: String, input: Types.GetStatementResultV2request) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "GetStatementResultV2", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_get_statement_result_v2request(input)),
+  )
+}
+
+fn request_list_databases(endpoint: String, input: Types.ListDatabasesRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ListDatabases", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_databases_request(input)),
+  )
+}
+
+fn request_list_schemas(endpoint: String, input: Types.ListSchemasRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ListSchemas", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_schemas_request(input)),
+  )
+}
+
+fn request_list_sessions(endpoint: String, input: Types.ListSessionsRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ListSessions", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_sessions_request(input)),
+  )
+}
+
+fn request_list_statements(endpoint: String, input: Types.ListStatementsRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ListStatements", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_statements_request(input)),
+  )
+}
+
+fn request_list_tables(endpoint: String, input: Types.ListTablesRequest) {
+  headers = AwsJson.headers(AwsJson.Json11, "RedshiftData", "ListTables", False)
+  Client.Request(
+    method: Request.Post,
+    url: Http.join_endpoint(endpoint, "/"),
+    headers:,
+    body: RestJson1.encode_document(encode_list_tables_request(input)),
+  )
+}
+
+pub opaque type RedshiftDataClientConfig(region: String, credentials: AwsRuntime.Credentials)
+
+pub fn make_config(
+  region: String,
+  provider: Auth.Provider[AwsRuntime.Credentials],
+) -> RedshiftDataClientConfig
+  fails Auth.ConfigError
+  uses { ProcessHost, Async } {
+  credentials = Auth.resolve(provider)
+  RedshiftDataClientConfig(region:, credentials:)
+}
+
+pub handler RedshiftDataClient(config: RedshiftDataClientConfig): RedshiftData {
+  init(config: RedshiftDataClientConfig) { Self(config: config) }
+
+  suspend fn batch_execute_statement(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "BatchExecuteStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_batch_execute_statement(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "BatchExecuteStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "BatchExecuteStatement",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "BatchExecuteStatement", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "BatchExecuteStatement", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_batch_execute_statement_output(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "BatchExecuteStatement",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ActiveSessionsExceededException") -> {
+          modeled = decode_active_sessions_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ActiveStatementsExceededException") -> {
+          modeled = decode_active_statements_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("BatchExecuteStatementException") -> {
+          modeled = decode_batch_execute_statement_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "BatchExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "BatchExecuteStatement",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn cancel_statement(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "CancelStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_cancel_statement(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "CancelStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "CancelStatement",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "CancelStatement", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "CancelStatement", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_cancel_statement_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "CancelStatement",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DatabaseConnectionException") -> {
+          modeled = decode_database_connection_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CancelStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryTimeoutException") -> {
+          modeled = decode_query_timeout_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "CancelStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "CancelStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "CancelStatement",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_statement(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_statement(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeStatement",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "DescribeStatement", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeStatement", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_statement_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeStatement",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ActiveWaitingRequestsExceededException") -> {
+          modeled = decode_active_waiting_requests_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeStatement",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn describe_table(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "DescribeTable", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_describe_table(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "DescribeTable", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "DescribeTable",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "DescribeTable", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "DescribeTable", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_describe_table_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "DescribeTable",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DatabaseConnectionException") -> {
+          modeled = decode_database_connection_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryTimeoutException") -> {
+          modeled = decode_query_timeout_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "DescribeTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "DescribeTable",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "DescribeTable",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn execute_statement(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ExecuteStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_execute_statement(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ExecuteStatement", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ExecuteStatement",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "ExecuteStatement", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ExecuteStatement", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_execute_statement_output(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ExecuteStatement",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ActiveSessionsExceededException") -> {
+          modeled = decode_active_sessions_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ActiveStatementsExceededException") -> {
+          modeled = decode_active_statements_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ExecuteStatementException") -> {
+          modeled = decode_execute_statement_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ExecuteStatement",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ExecuteStatement",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_statement_result(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetStatementResult", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_statement_result(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetStatementResult", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetStatementResult",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetStatementResult", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetStatementResult", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_statement_result_response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetStatementResult",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ActiveWaitingRequestsExceededException") -> {
+          modeled = decode_active_waiting_requests_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResult",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetStatementResult",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn get_statement_result_v2(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "GetStatementResultV2", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_get_statement_result_v2(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "GetStatementResultV2", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "GetStatementResultV2",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape {
+        _ -> fail ClientError(operation: "GetStatementResultV2", kind: SmithyEmelaRuntime.Auth)
+      }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "GetStatementResultV2", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_get_statement_result_v2response(
+        RestJson1.parse_document(response.body),
+      ) escape {
+        _ -> fail ClientError(
+          operation: "GetStatementResultV2",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("ActiveWaitingRequestsExceededException") -> {
+          modeled = decode_active_waiting_requests_exceeded_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResultV2",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResultV2",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResultV2",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "GetStatementResultV2",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "GetStatementResultV2",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_databases(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListDatabases", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_databases(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListDatabases", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListDatabases",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListDatabases", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListDatabases", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_databases_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListDatabases",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DatabaseConnectionException") -> {
+          modeled = decode_database_connection_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListDatabases",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDatabases",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryTimeoutException") -> {
+          modeled = decode_query_timeout_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDatabases",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListDatabases",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListDatabases",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListDatabases",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_schemas(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListSchemas", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_schemas(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListSchemas", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSchemas",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListSchemas", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListSchemas", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_schemas_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListSchemas",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DatabaseConnectionException") -> {
+          modeled = decode_database_connection_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListSchemas",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSchemas",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryTimeoutException") -> {
+          modeled = decode_query_timeout_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSchemas",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListSchemas",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSchemas",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSchemas",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_sessions(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListSessions", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_sessions(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListSessions", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListSessions",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListSessions", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListSessions", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_sessions_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListSessions",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSessions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListSessions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListSessions",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListSessions",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_statements(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListStatements", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_statements(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListStatements", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListStatements",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListStatements", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListStatements", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_statements_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListStatements",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStatements",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListStatements",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListStatements",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListStatements",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+
+  suspend fn list_tables(input, resume) {
+    request = {
+      endpoint = resolve_endpoint(self.config.region, []) escape {
+        _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Input)
+      }
+      raw = request_list_tables(endpoint.url, input) escape {
+        _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Input)
+      }
+      headers = List.append(endpoint.headers, raw.headers)
+      clock <- Clock.Clock
+      now = clock.now()
+      AwsRuntime.expires_at(self.config.credentials) match {
+        Some(end) where now >= end -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.Auth,
+        )
+        _ -> ()
+      }
+      headers = AwsRuntime.sign(
+        self.config.credentials,
+        endpoint,
+        now,
+        "POST",
+        raw.url,
+        headers,
+        raw.body,
+      ) escape { _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Auth) }
+      Client.Request(headers:, ..raw)
+    }
+    client <- Client.Http
+    response = client.send(request) escape {
+      _ -> fail ClientError(operation: "ListTables", kind: SmithyEmelaRuntime.Transport)
+    }
+    if response.status >= 200 && response.status < 300 {
+      output = decode_list_tables_response(RestJson1.parse_document(response.body)) escape {
+        _ -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.Decode(status: response.status),
+        )
+      }
+      resume(output)
+    } else {
+      header = List.head(Client.header_values(response, "x-amzn-errortype"))
+      document = Some(RestJson1.parse_document(response.body)) escape { _ -> None }
+      code = RestJson1.error_code(header, document)
+      code match {
+        Some("DatabaseConnectionException") -> {
+          modeled = decode_database_connection_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("InternalServerException") -> {
+          modeled = decode_internal_server_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("QueryTimeoutException") -> {
+          modeled = decode_query_timeout_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ResourceNotFoundException") -> {
+          modeled = decode_resource_not_found_exception(
+            Option.or_fail(document, InvalidWire),
+          ) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        Some("ValidationException") -> {
+          modeled = decode_validation_exception(Option.or_fail(document, InvalidWire)) escape {
+            _ -> fail ClientError(
+              operation: "ListTables",
+              kind: SmithyEmelaRuntime.Decode(status: response.status),
+            )
+          }
+          fail modeled
+        }
+        _ -> fail ClientError(
+          operation: "ListTables",
+          kind: SmithyEmelaRuntime.UnknownServiceError(status: response.status, code: code),
+        )
+      }
+    }
+  }
+}
