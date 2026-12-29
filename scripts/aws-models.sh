@@ -8,7 +8,7 @@ if [[ -n ${AWS_MODELS:-} ]]; then
 fi
 
 repo=repos/aws/api-models-aws
-models=2db75858fb106a3570a7f936172e785c7b2f12c1
+models=$(cat "$(dirname "$0")/aws-models.rev")
 mkdir "$dest/aws-models" "$dest/api-models"
 gh api "$repo/tarball/$models" | tar -xz -C "$dest/api-models" --strip-components 1
 for file in "$dest"/api-models/models/*/service/*/*.json; do
@@ -22,6 +22,7 @@ done
 previous=b62fee37db08daa9e8155b8217b59c755bf40ea0
 for entry in lookoutequipment/2020-12-15 proton/2020-07-20; do
   service=${entry%/*}
+  [[ ! -e "$dest/aws-models/$service.json" ]] || continue
   version=${entry#*/}
   gh api -H 'Accept: application/vnd.github.raw+json' \
     "$repo/contents/models/$service/service/$version/$service-$version.json?ref=$previous" \
