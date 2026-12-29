@@ -1,7 +1,7 @@
 # aws-sdk-emela
 
-[固定版の AWS モデル](https://github.com/aws/api-models-aws/tree/2db75858fb106a3570a7f936172e785c7b2f12c1/models) から生成した Emela 用 SDK です。
-459 サービスを個別の Pome として収録し、20,985 操作の型と `effect` を提供します。
+[固定版の AWS モデル](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models) から生成した Emela 用 SDK です。
+460 サービスを個別の Pome として収録し、21,002 操作の型と `effect` を提供します。
 このうち EventStream を使う操作の HTTP handler は送信前に失敗します。
 
 [サービス一覧](scripts/services.txt) には、各行にディレクトリ名、インポートするモジュール名、操作数を記載しています。
@@ -121,7 +121,7 @@ SMITHY_EMELA=/path/to/smithy-emela ./scripts/generate.sh
 ```
 
 [生成スクリプト](scripts/generate.sh) は固定版の AWS モデルと Smithy 1.75.1 のトレイトを取得します。
-[モデル取得スクリプト](scripts/aws-models.sh) は [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/2db75858fb106a3570a7f936172e785c7b2f12c1/models) のサービスに、[削除前の同リポジトリ](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models) から `lookoutequipment` と `proton` を加えます。
+[モデル取得スクリプト](scripts/aws-models.sh) は [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models) のサービスに、[削除前の同リポジトリ](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models) から `lookoutequipment` と `proton` を加えます。
 取得済みの同一入力を使う場合は `AWS_MODELS` にサービスごとの `<サービス名>.json` を直接配置したディレクトリ、`SMITHY_TRAITS` に [指定のトレイト](https://github.com/kanaru0928/smithy-emela/blob/v0.1.0/scripts/verify-aws.sh) を集めたディレクトリを指定します。
 
 `sbt sdk/generate` がサービスごとに Smithy Build の設定を組み立て、`emela` プラグインで各 Pome を直接生成します。
