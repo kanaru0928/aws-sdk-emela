@@ -1,50 +1,50 @@
-# AWS モデルの Smoke Tests
+# Smoke tests from the AWS models
 
-リポジトリのルートから実行します。
-Python 3 の標準ライブラリと、[統合テストの実行環境](../../README.md) が必要です。
+Run these tests from the repository root.
+They require the Python 3 standard library and the [integration test environment](../../README.md#integration-tests-with-aws-emulator).
 
 ```sh
 ./scripts/integration.sh smoke
 ```
 
-[固定した AWS モデル](../../README.md#再生成) から `smithy.test#smokeTests` がある全サービスのケースを読み込みます。
-テストケースの入力と各 SDK の `src/types.emel`、`src/lib.emel` の宣言からサービス別の Emela アプリを生成します。
-各アプリは同じサービス内のケースを順に実行します。
-サービス間の並列数は `JOBS` で変更でき、既定は 4 です。
+The tests load the cases of every service that has `smithy.test#smokeTests` from the [pinned AWS models](../../README.md#regeneration).
+An Emela app is generated for each service from the test case inputs and the declarations in `src/types.emel` and `src/lib.emel` of each SDK.
+Each app runs the cases for its service sequentially.
+Set `JOBS` to change how many services run in parallel. The default is 4.
 
-実行用のアプリとビルドログは `target/smoke/services/<サービス名>/`、判定結果は `target/smoke/results.json` に出力します。
-生成アプリは専用の通信処理を通して起動し、実行時に AWS Emulator 向けの初期化を確認します。
-開発用の下位コマンド `scripts/smoke/run.sh` には、モデルの JSON を含む `AWS_MODELS` と、起動済みのテスト専用環境を指す `EMULATOR_DIR` が必要です。
+The apps and build logs are written to `target/smoke/services/<service>/`, and the results to `target/smoke/results.json`.
+The generated apps are launched through a dedicated communication layer, which checks at runtime that it has been initialized for AWS Emulator.
+The development subcommand `scripts/smoke/run.sh` requires `AWS_MODELS`, which contains the model JSON files, and `EMULATOR_DIR`, which points to a running environment dedicated to testing.
 
-## 判定
+## Evaluation
 
-[Smithy の定義](https://github.com/smithy-lang/smithy/blob/1.75.1/smithy-smoke-test-traits/src/main/resources/META-INF/smithy/smithy.test.smithy) の `expect` を読み、成功を期待する 228 件と失敗を期待する 255 件を判定します。
+The tests read `expect` as defined in the [Smithy specification](https://github.com/smithy-lang/smithy/blob/1.75.1/smithy-smoke-test-traits/src/main/resources/META-INF/smithy/smithy.test.smithy) and evaluate 228 cases that expect success and 255 cases that expect failure.
 
-- `passed` は成功の期待に対する HTTP 2xx と SDK の正常終了、または失敗の期待に対する HTTP 4xx とサービスエラーの組み合わせです。
-  `errorId` があればエラー名も照合します。
-  生成時の命名変換を考慮して大文字小文字とアンダースコアの違いを無視します。
-- `failed` は期待と異なる応答、デコード失敗などです。
-  公式定義は `errorId` を省略した失敗に任意のエラーを許しますが、ここではエミュレーターの HTTP 501 などを誤って合格としないよう、HTTP 5xx は常に不一致にします。
-- `unsupported` は SDK で指定できない条件です。
-  `vendorParams.useDualstack` の 10 件と `vendorParams.uri` の 2 件は通常の接続先設定で応答を記録し、合格数から除外します。
-  リージョンの指定がない場合は `us-east-1` を使用します。
-- `error` はビルドや実行、通信の障害、HTTP 応答を 1 件確認できない場合などです。
+- `passed` means an HTTP 2xx response and normal completion of the SDK when success is expected, or an HTTP 4xx response and a service error when failure is expected.
+  If `errorId` is present, the error name is also compared.
+  Differences in letter case and underscores are ignored to account for name conversion during generation.
+- `failed` covers responses that differ from the expectation, decoding failures, and similar cases.
+  The official definition allows any error for a failure without `errorId`, but here HTTP 5xx is always a mismatch so that responses such as HTTP 501 from the emulator are not wrongly counted as passed.
+- `unsupported` means a condition that cannot be specified in the SDK.
+  For the 10 cases with `vendorParams.useDualstack` and the 2 cases with `vendorParams.uri`, the response is recorded using the normal endpoint configuration and excluded from the passed count.
+  If no Region is specified, `us-east-1` is used.
+- `error` covers build, execution, and communication failures, and cases where exactly one HTTP response cannot be confirmed.
 
-不一致にはエミュレーター側の未対応やリソースの事前準備の違いも含まれます。
-実 AWS に対する互換性を保証するものではありません。
+Mismatches also include features the emulator does not support and differences in resources prepared in advance.
+The results do not guarantee compatibility with real AWS.
 
-## 回帰の比較
+## Regression comparison
 
-既定では全件が合格した場合のみ終了コードが 0 になります。
-既知の差を確認した後で、前回の結果を別のパスに保存すると、回帰だけを検知できます。
+By default, the exit code is 0 only when all cases pass.
+After reviewing the known differences, save the previous results to another path to detect only regressions.
 
 ```sh
 cp target/smoke/results.json target/smoke/baseline.json
 SMOKE_BASELINE=target/smoke/baseline.json ./scripts/integration.sh smoke
 ```
 
-集計とレポートには常に当回の全結果を記録します。
-前回と同じ不一致または未対応だけを許容し、新たな不一致や未対応、失敗内容の変化、ケースの欠落、ビルドや通信の障害は非ゼロで終了します。
+The summary and report always record all results of the current run.
+Only mismatches and unsupported cases identical to the previous run are tolerated. New mismatches or unsupported cases, changes in failure details, missing cases, and build or communication failures result in a nonzero exit code.
 
-判定ロジックと比較処理だけを確認する場合は `python3 -B scripts/smoke/test_smoke.py` を実行します。
-エミュレーターは不要です。
+To check only the evaluation and comparison logic, run `python3 -B scripts/smoke/test_smoke.py`.
+The emulator is not required.
