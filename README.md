@@ -1,7 +1,7 @@
 # aws-sdk-emela
 
 An unofficial AWS SDK for [Emela](https://docs.emela.dev).
-It is generated with [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.0) from the [Smithy models published by AWS](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models).
+It is generated with [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.1) from the [Smithy models published by AWS](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models).
 
 It provides 460 services as individual Pomes, with types and effects for 21,002 operations.
 Add only the Pomes for the services you need to your dependencies.
@@ -12,49 +12,23 @@ Some features, such as operations that use EventStream, are not supported. See [
 ## Quick start
 
 This guide builds an app that lists your DynamoDB table names.
-You need Emela, Node.js, and an authenticated [GitHub CLI](https://cli.github.com/).
+You need Emela and Node.js.
 
-### 1. Get the SDK
-
-This repository has no published tags yet, so clone it and reference it by local path.
-`runtime.sh` extracts [aws-emela-runtime](https://github.com/kanaru0928/aws-emela-runtime), which the SDK depends on, into `target/aws-emela-runtime`.
-
-```sh
-git clone https://github.com/kanaru0928/aws-sdk-emela.git
-./aws-sdk-emela/scripts/runtime.sh
-```
-
-### 2. Create an app
-
-Create the app next to the cloned directory.
+### 1. Create an app and add the SDK
 
 ```sh
 emela new hello-aws
 cd hello-aws
+emela pome add --allow-external github.com/kanaru0928/aws-sdk-emela/dynamodb
+emela pome add --allow-external github.com/kanaru0928/aws-emela-runtime
+emela pome add --allow-external github.com/kanaru0928/http-client-emela
 ```
 
-Append the following to `Pome.toml`.
+Each service is a separate Pome. To use another service, replace `dynamodb` with its directory name in this repository.
+[aws-emela-runtime](https://github.com/kanaru0928/aws-emela-runtime) provides credentials, and [http-client-emela](https://github.com/kanaru0928/http-client-emela) provides HTTP communication.
+`--allow-external` allows the external functions used for signing and HTTP communication.
 
-```toml
-[dependencies]
-"github.com/kanaru0928/aws-sdk-emela/dynamodb" = "v0.1.0"
-"github.com/kanaru0928/aws-emela-runtime" = "v0.1.0"
-"github.com/kanaru0928/http-client-emela" = "v0.1.0"
-
-[replace]
-"github.com/kanaru0928/aws-sdk-emela/dynamodb" = { path = "../aws-sdk-emela/dynamodb" }
-"github.com/kanaru0928/aws-emela-runtime" = { path = "../aws-sdk-emela/target/aws-emela-runtime" }
-"github.com/kanaru0928/aws-emela-runtime/sigv4" = { path = "../aws-sdk-emela/target/aws-emela-runtime/sigv4" }
-
-[external]
-allow = ["github.com/kanaru0928/aws-emela-runtime/sigv4", "github.com/kanaru0928/http-client-emela"]
-```
-
-Add dependencies for the services you use, and write each `[replace]` path relative to your app's directory.
-`[replace]` entries in dependencies are not inherited, so your app must also replace both the runtime and `sigv4`.
-`[external]` allows the external functions used for signing and HTTP communication.
-
-### 3. Send a request
+### 2. Send a request
 
 Replace the contents of `src/main.emel` with the following.
 
@@ -86,12 +60,11 @@ Set up your [credentials](#credentials) and run the app.
 `emela run` sends a real request to AWS.
 
 ```sh
-emela pome install
 emela run
 ```
 
 This repository also includes an [example](examples/identity/src/main.emel) that calls STS in the Tokyo Region and prints the caller's account ID.
-After running `runtime.sh`, run the same commands in `examples/identity`.
+To run it, clone this repository and run `emela pome install` and `emela run` in `examples/identity`.
 
 ## Usage
 
@@ -145,7 +118,7 @@ Create a new config when they expire.
 ### Handle errors
 
 Each operation fails with either a service-specific error defined in the AWS model or `ClientError`, which is common to the whole SDK.
-To handle `ClientError`, add `"github.com/kanaru0928/smithy-emela-runtime" = "v0.1.0"` to `[dependencies]` and import `SmithyEmelaRuntime.{ClientError}`.
+To handle `ClientError`, run `emela pome add github.com/kanaru0928/smithy-emela-runtime` and import `SmithyEmelaRuntime.{ClientError}`.
 The following example handles a missing table separately from other failures.
 
 ```emela
@@ -169,15 +142,15 @@ The second value of `ClientError` is the kind of failure.
 | `Decode` | The response could not be decoded |
 | `UnknownServiceError` | The service returned an error that is not defined in the model |
 
-### Runtime version
+### Versioning
 
-The SDK uses [a pinned commit of aws-emela-runtime](https://github.com/kanaru0928/aws-emela-runtime/tree/fbce9ced49d9afee1fd0037133d9f98939022ca5) and the `sigv4` Pome bundled with it.
-The dependency versions are set to `v0.1.0` to match both manifests, but the published tags for that version lack the required APIs.
-To extract the same commit from a local Git repository, run `AWS_EMELA_RUNTIME=/path/to/aws-emela-runtime ./scripts/runtime.sh` the first time.
+Each service has its own version, published as a Git tag such as `s3/v0.1.0`.
+A model update releases only the services whose generated code has changed, and raises their minor version.
+Such an update can break existing code, for example when a field is added to an input type.
 
 ## Limitations
 
-- According to the [smithy-emela statistics](https://github.com/kanaru0928/smithy-emela/blob/v0.1.0/docs/aws-generation.md), the initial generation contained 20,896 SigV4 operations, 40 HTTP Bearer operations, and 49 anonymous operations.
+- According to the [smithy-emela statistics](https://github.com/kanaru0928/smithy-emela/blob/v0.1.1/docs/aws-generation.md), the initial generation contained 20,896 SigV4 operations, 40 HTTP Bearer operations, and 49 anonymous operations.
   Not all operations have been tested for compatibility with the actual services.
 - Operations that use EventStream return `Input` of `ClientError` and send nothing.
   Regular streaming blobs are held in memory in full as `Bytes`.
@@ -196,7 +169,7 @@ You do not need it if you only use the generated SDK.
 ./scripts/check.sh
 ```
 
-This script prepares the runtime, then checks that the service list matches the number of Pomes, that service and module names are unique, and that each service has the expected number of operations.
+This script checks that the service list matches the number of Pomes, that service and module names are unique, and that each service has the expected number of operations.
 It runs `emela pome install` and `emela check` for every Pome, and `emela test` for services that have tests.
 Finally, it type-checks and builds the STS example.
 Logs for each service are kept in `target/check/`.
@@ -243,10 +216,15 @@ If the model for an existing service is missing, the workflow logs the service n
 To run the workflow, enable "Allow GitHub Actions to create and approve pull requests" under Settings → Actions → General in the repository.
 The workflow does not approve or merge PRs.
 
+### Releases
+
+When a change to a service's `Pome.toml` lands on `main`, the [tag workflow](.github/workflows/tag.yml) creates a `<service>/v<version>` tag for each version that does not have one yet.
+Published versions cannot be changed, so raise `version` whenever you change a service by hand.
+
 ### Regeneration
 
 Regeneration requires JDK 25, sbt 2.1.4, Bash, tar, an authenticated GitHub CLI, and Emela 0.29.2.
-Set `SMITHY_EMELA` to a checkout of [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.0) that has the `sdk/generate` task.
+Set `SMITHY_EMELA` to a checkout of [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.1) that has the `sdk/generate` task.
 If `SMITHY_EMELA` is omitted, `.context/tmp/smithy-emela` in this repository is used.
 
 ```sh
@@ -256,9 +234,11 @@ SMITHY_EMELA=/path/to/smithy-emela ./scripts/generate.sh
 
 The [generation script](scripts/generate.sh) downloads the pinned AWS models and the Smithy 1.75.1 traits.
 The [model download script](scripts/aws-models.sh) takes the services in [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models) and adds `lookoutequipment` and `proton` from [the same repository before their removal](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models).
-To use identical inputs you have already downloaded, set `AWS_MODELS` to a directory that directly contains a `<service>.json` file for each service, and `SMITHY_TRAITS` to a directory containing the [specified traits](https://github.com/kanaru0928/smithy-emela/blob/v0.1.0/scripts/verify-aws.sh).
+To use identical inputs you have already downloaded, set `AWS_MODELS` to a directory that directly contains a `<service>.json` file for each service, and `SMITHY_TRAITS` to a directory containing the [specified traits](https://github.com/kanaru0928/smithy-emela/blob/v0.1.1/scripts/verify-aws.sh).
 
 `sbt sdk/generate` assembles a Smithy Build configuration for each service and generates each Pome directly with the `emela` plugin.
 After generation and `emela fmt` succeed in a temporary directory, only `Pome.toml`, `src/lib.emel`, and `src/types.emel` of each service and the [service list](scripts/services.txt) are updated.
 Tests, examples, and `Pome.lock` are not overwritten by regeneration.
+If the generated `Pome.toml` or `src/` of a service differs from the current commit, the minor version of that service is raised.
+New services start at `0.1.0`.
 When a service supports multiple protocols, the generator selects one in ascending order of ID, so CloudWatch changed from RPC v2 CBOR in the old sample to AWS JSON 1.0.

@@ -41,9 +41,23 @@ export AWS_MODELS="$work/aws-models" SMITHY_TRAITS="$work/traits" SDK_OUTPUT="$w
   cd "$SDK_OUTPUT"
   awk '{ print $1 "/src" }' scripts/services.txt | xargs -n 1 -P "${JOBS:-4}" emela fmt
 )
+version() { sed -n 's/^version = "\(.*\)"$/\1/p'; }
+write_manifest() {
+  sed "s/^version = .*/version = \"$2\"/" "$SDK_OUTPUT/$1/Pome.toml" > "$1/Pome.toml"
+}
 while read -r service _; do
+  previous=$(git show "HEAD:$service/Pome.toml" 2>/dev/null | version || true)
   mkdir -p "$service/src"
-  cp "$SDK_OUTPUT/$service/Pome.toml" "$service/"
   cp "$SDK_OUTPUT/$service/src/"{lib,types}.emel "$service/src/"
+  if [[ -z $previous ]]; then
+    cp "$SDK_OUTPUT/$service/Pome.toml" "$service/"
+    continue
+  fi
+  write_manifest "$service" "$previous"
+  # Published versions are immutable, so bump the minor version of changed services.
+  if ! git diff --quiet HEAD -- "$service/Pome.toml" "$service/src"; then
+    IFS=. read -r major minor _ <<< "$previous"
+    write_manifest "$service" "$major.$((minor + 1)).0"
+  fi
 done < "$SDK_OUTPUT/scripts/services.txt"
 cp "$SDK_OUTPUT/scripts/services.txt" scripts/

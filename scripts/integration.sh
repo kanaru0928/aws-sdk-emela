@@ -9,7 +9,7 @@ esac
 engine=${CONTAINER_ENGINE:-podman}
 image=${EMULATOR_IMAGE:-localhost/aws-sdk-emela-test:lts}
 "$engine" info >/dev/null
-./scripts/runtime.sh
+mkdir -p target
 umask 077
 work=$(mktemp -d "$PWD/target/integration.XXXXXXXX")
 container=
