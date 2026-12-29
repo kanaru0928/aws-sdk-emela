@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: '17 0 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/update-models.yml]
 
 permissions:
   contents: write
@@ -20,83 +23,81 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check upstream model revision
-        id: models
+      - uses: kanaru0928/smithy-emela@v0.1.0
+
+      - name: Check model and generator revisions
+        id: inputs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           revision=$(gh api 'repos/aws/api-models-aws/commits?sha=main&path=models&per_page=1' --jq '.[0].sha')
           [[ $revision =~ ^[0-9a-f]{40}$ ]]
-          if [[ $revision != "$(cat scripts/aws-models.rev)" ]]; then
+          [[ $SMITHY_EMELA_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $revision != "$(cat scripts/aws-models.rev)" || $SMITHY_EMELA_VERSION != "$(cat scripts/smithy-emela.rev)" ]]; then
             echo "revision=$revision" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v7
-        if: steps.models.outputs.revision
-        with:
-          repository: kanaru0928/smithy-emela
-          ref: f07dd250023062fb32d499333827bced42864111
-          path: .context/tmp/smithy-emela
-          persist-credentials: false
-
       - uses: actions/setup-java@v6
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
         with:
           distribution: temurin
           java-version: '25'
 
       - uses: sbt/setup-sbt@v1
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
 
       - uses: actions/setup-node@v7
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
         with:
           node-version: '26.13.1'
 
       - uses: emela-lang/setup-emela@v1
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
         with:
           version: '0.29.2'
 
       - name: Regenerate and verify SDK
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
         env:
           GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ steps.models.outputs.revision }}
+          REVISION: ${{ steps.inputs.outputs.revision }}
         run: |
           previous=$(cat scripts/aws-models.rev)
+          generator=$(cat scripts/smithy-emela.rev)
           echo "$REVISION" > scripts/aws-models.rev
+          echo "$SMITHY_EMELA_VERSION" > scripts/smithy-emela.rev
           ./scripts/generate.sh
           ./scripts/runtime.sh
           unset GH_TOKEN
           ./scripts/check.sh
           read -r services operations < <(awk '{ total += $3 } END { print NR, total }' scripts/services.txt)
           operations=$(python3 -c 'import sys; print(f"{int(sys.argv[1]):,}")' "$operations")
+          sed -i "s|smithy-emela/tree/$generator|smithy-emela/tree/$SMITHY_EMELA_VERSION|g; s|smithy-emela/blob/$generator|smithy-emela/blob/$SMITHY_EMELA_VERSION|g" README.md
           sed -i -E "s/$previous/$REVISION/g; s/^[0-9]+ サービスを個別の Pome として収録し、[0-9,]+ 操作/$services サービスを個別の Pome として収録し、$operations 操作/" README.md
 
       - name: Publish verified SDK
-        if: steps.models.outputs.revision
+        if: steps.inputs.outputs.revision
         env:
           GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ steps.models.outputs.revision }}
+          REVISION: ${{ steps.inputs.outputs.revision }}
         run: |
           branch=automation/aws-models
           gh auth setup-git
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- README.md scripts/aws-models.rev scripts/services.txt */Pome.toml */Pome.lock */src/{lib,types}.emel
+          git add -- README.md scripts/aws-models.rev scripts/smithy-emela.rev scripts/services.txt */Pome.toml */Pome.lock */src/{lib,types}.emel
           git diff --cached --check
           remote=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
           if [[ -n $remote ]]; then
             git fetch --depth=1 origin "$remote"
           fi
           if [[ -z $remote ]] || ! git diff --cached --quiet "$remote"; then
-            git commit -m "build: AWS モデルを $REVISION に更新する"
+            git commit -m "build: AWS モデル $REVISION と smithy-emela $SMITHY_EMELA_VERSION で SDK を再生成する"
             git push --force-with-lease="refs/heads/$branch:$remote" origin "HEAD:refs/heads/$branch"
           fi
           url=$(gh pr list --base main --head "$branch" --json url,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .url')
           if [[ -z $url ]]; then
-            url=$(gh pr create --base main --head "$branch" --title 'build: AWS モデルに合わせて SDK を更新する' \
-              --body 'scripts/aws-models.rev の AWS モデルから SDK を再生成し、scripts/check.sh で全サービスと STS サンプルを検証しました。')
+            url=$(gh pr create --base main --head "$branch" --title 'build: AWS モデルと生成器に合わせて SDK を更新する' \
+              --body 'scripts/aws-models.rev と scripts/smithy-emela.rev に記録したモデルと生成器で SDK を再生成し、scripts/check.sh で全サービスと STS サンプルを検証しました。')
           fi
           echo "$url" >> "$GITHUB_STEP_SUMMARY"
