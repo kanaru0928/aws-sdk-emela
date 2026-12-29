@@ -1,0 +1,74 @@
+import Lib
+import Types
+import AwsRuntime
+import SmithyEmelaRuntime.Auth
+import SmithyEmelaRuntime.{ClientError}
+import Std.Clock.{TestClock}
+import Std.State
+import Std.Instant
+import Std.Bytes
+import Client.{TestServer, TestHttp, Response}
+
+fn run_case(status: Int, body: Bytes.Bytes, expired: Bool) {
+  now = Instant.parse("2026-01-01T00:00:00.000Z")
+  creds = AwsRuntime.credentials(
+    "EXAMPLE",
+    "secret",
+    Some("session"),
+    if expired { Some(now) } else { None },
+  )
+  cfg = Lib.make_config("us-east-1", Auth.fixed(creds))
+  reply = Response(status:, headers: [], body:)
+  server = TestServer(respond: |_, _| reply, sent: [])
+  ((result, after), _) = State.run(
+    now,
+    || with TestClock {
+      State.run(
+        server,
+        || with TestHttp, Lib.AWSGirApiServiceClient(config: cfg) {
+          client <- Lib.AWSGirApiService
+          {
+            _ = client.get_function(
+              Types.GetFunctionRequest(
+                function_name: Some(Types.NamespacedFunctionName(value: "demo")),
+                qualifier: None,
+              ),
+            )
+            "ok"
+          } escape {
+            Types.ResourceNotFoundException(..)                        -> "known"
+            ClientError(_, SmithyEmelaRuntime.UnknownServiceError(..)) -> "unknown"
+            ClientError(_, SmithyEmelaRuntime.Decode(_))               -> "decode"
+            ClientError(_, SmithyEmelaRuntime.Auth)                    -> "auth"
+            _                                                          -> "other"
+          }
+        },
+      )
+    },
+  )
+  if expired {
+    assert after.sent.length() == 0
+  } else {
+    after.sent match {
+      [req] -> {
+        assert req.url == "https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/demo"
+        assert req.headers.any(
+          |(k, v)| k == "authorization" && v.contains("/20260101/us-east-1/lambda/aws4_request"),
+        )
+        assert req.headers.any(|(k, v)| k == "x-amz-security-token" && v == "session")
+      }
+      _ -> assert False
+    }
+  }
+  result
+}
+
+@test
+fn signed_lambda() {
+  assert run_case(200, Bytes.encode_utf8("{}"), False) == "ok"
+  assert run_case(400, Bytes.empty(), False) == "unknown"
+  assert run_case(200, Bytes.hex("ff"), False) == "decode"
+  assert run_case(200, Bytes.encode_utf8("{}"), True) == "auth"
+  assert run_case(400, Bytes.encode_utf8("{\"__type\":\"ResourceNotFoundException\"}"), False)
+    == "known"
+}

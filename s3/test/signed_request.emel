@@ -1,0 +1,98 @@
+import Lib
+import Types
+import AwsRuntime
+import SmithyEmelaRuntime.Auth
+import SmithyEmelaRuntime.{ClientError}
+import Std.Clock.{TestClock}
+import Std.State
+import Std.Instant
+import Std.Bytes
+import Client.{TestServer, TestHttp, Response}
+
+fn run_case(status: Int, body: Bytes.Bytes, expired: Bool) {
+  now = Instant.parse("2026-01-01T00:00:00.000Z")
+  creds = AwsRuntime.credentials(
+    "EXAMPLE",
+    "secret",
+    Some("session"),
+    if expired { Some(now) } else { None },
+  )
+  cfg = Lib.make_config("us-east-1", Auth.fixed(creds))
+  reply = Response(status:, headers: [], body:)
+  server = TestServer(respond: |_, _| reply, sent: [])
+  ((result, after), _) = State.run(
+    now,
+    || with TestClock {
+      State.run(
+        server,
+        || with TestHttp, Lib.AmazonS3Client(config: cfg) {
+          client <- Lib.AmazonS3
+          {
+            _ = client.list_objects_v2(
+              Types.ListObjectsV2request(
+                bucket: Some(Types.BucketName(value: "demo-bucket")),
+                delimiter: None,
+                encoding_type: None,
+                max_keys: None,
+                prefix: Some(Types.Prefix(value: "a/b")),
+                continuation_token: None,
+                fetch_owner: None,
+                start_after: None,
+                request_payer: None,
+                expected_bucket_owner: None,
+                optional_object_attributes: Some(
+                  [Types.OptionalObjectAttributes.OptionalObjectAttributesRestoreStatus],
+                ),
+              ),
+            )
+            "ok"
+          } escape {
+            Types.NoSuchBucket                                         -> "known"
+            ClientError(_, SmithyEmelaRuntime.UnknownServiceError(..)) -> "unknown"
+            ClientError(_, SmithyEmelaRuntime.Decode(_))               -> "decode"
+            ClientError(_, SmithyEmelaRuntime.Auth)                    -> "auth"
+            _                                                          -> "other"
+          }
+        },
+      )
+    },
+  )
+  if expired {
+    assert after.sent.length() == 0
+  } else {
+    after.sent match {
+      [req] -> {
+        assert req.url == "https://demo-bucket.s3.us-east-1.amazonaws.com/?list-type=2&prefix=a%2Fb"
+        assert req.headers.any(
+          |(k, v)| k == "x-amz-optional-object-attributes" && v == "RestoreStatus",
+        )
+        assert req.headers.any(
+          |(k, v)| k == "authorization" && v.contains("/20260101/us-east-1/s3/aws4_request"),
+        )
+        assert req.headers.any(|(k, v)| k == "x-amz-security-token" && v == "session")
+      }
+      _ -> assert False
+    }
+  }
+  result
+}
+
+@test
+fn signed_s3() {
+  assert run_case(
+    200,
+    Bytes.encode_utf8("<ListBucketResult><Name>demo-bucket</Name></ListBucketResult>"),
+    False,
+  )
+    == "ok"
+  assert run_case(400, Bytes.empty(), False) == "unknown"
+  assert run_case(200, Bytes.hex("ff"), False) == "decode"
+  assert run_case(
+    200,
+    Bytes.encode_utf8("<ListBucketResult><Name>demo-bucket</Name></ListBucketResult>"),
+    True,
+  )
+    == "auth"
+  assert run_case(400, Bytes.encode_utf8("<Error><Code>NoSuchBucket</Code></Error>"), False)
+    == "known"
+}

@@ -1,0 +1,84 @@
+import Lib
+import Types
+import AwsRuntime
+import SmithyEmelaRuntime.Auth
+import SmithyEmelaRuntime.{ClientError}
+import Std.Clock.{TestClock}
+import Std.State
+import Std.Instant
+import Std.Bytes
+import Client.{TestServer, TestHttp, Response}
+import Std.Map
+
+fn run_case(status: Int, body: Bytes.Bytes, expired: Bool) {
+  now = Instant.parse("2026-01-01T00:00:00.000Z")
+  creds = AwsRuntime.credentials(
+    "EXAMPLE",
+    "secret",
+    Some("session"),
+    if expired { Some(now) } else { None },
+  )
+  cfg = Lib.make_config("us-east-1", Auth.fixed(creds))
+  reply = Response(status:, headers: [], body:)
+  server = TestServer(respond: |_, _| reply, sent: [])
+  ((result, after), _) = State.run(
+    now,
+    || with TestClock {
+      State.run(
+        server,
+        || with TestHttp, Lib.DynamoDb20120810Client(config: cfg) {
+          client <- Lib.DynamoDb20120810
+          {
+            _ = client.get_item(
+              Types.GetItemInput(
+                table_name: Some(Types.TableArn(value: "demo")),
+                key: Some(
+                  Map.from_list(
+                    [("pk", Types.AttributeValue.SType(Types.StringAttributeValue(value: "abc")))],
+                  ),
+                ),
+                attributes_to_get: None,
+                consistent_read: None,
+                return_consumed_capacity: None,
+                projection_expression: None,
+                expression_attribute_names: None,
+              ),
+            )
+            "ok"
+          } escape {
+            Types.InvalidEndpointException(_)                          -> "known"
+            ClientError(_, SmithyEmelaRuntime.UnknownServiceError(..)) -> "unknown"
+            ClientError(_, SmithyEmelaRuntime.Decode(_))               -> "decode"
+            ClientError(_, SmithyEmelaRuntime.Auth)                    -> "auth"
+            _                                                          -> "other"
+          }
+        },
+      )
+    },
+  )
+  if expired {
+    assert after.sent.length() == 0
+  } else {
+    after.sent match {
+      [req] -> {
+        assert req.url == "https://dynamodb.us-east-1.amazonaws.com/"
+        assert req.headers.any(
+          |(k, v)| k == "authorization" && v.contains("/20260101/us-east-1/dynamodb/aws4_request"),
+        )
+        assert req.headers.any(|(k, v)| k == "x-amz-security-token" && v == "session")
+      }
+      _ -> assert False
+    }
+  }
+  result
+}
+
+@test
+fn signed_dynamodb() {
+  assert run_case(200, Bytes.encode_utf8("{}"), False) == "ok"
+  assert run_case(400, Bytes.empty(), False) == "unknown"
+  assert run_case(200, Bytes.hex("ff"), False) == "decode"
+  assert run_case(200, Bytes.encode_utf8("{}"), True) == "auth"
+  assert run_case(400, Bytes.encode_utf8("{\"__type\":\"InvalidEndpointException\"}"), False)
+    == "known"
+}
