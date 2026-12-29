@@ -12,6 +12,15 @@ work=$(mktemp -d "$PWD/target/codegen.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 ./scripts/aws-models.sh "$work"
+missing=0
+while read -r service _; do
+  if [[ ! -f "$work/aws-models/$service.json" ]]; then
+    echo "Missing AWS service model: $service" >&2
+    missing=1
+  fi
+done < scripts/services.txt
+if (( missing )); then exit 1; fi
+
 if [[ -n ${SMITHY_TRAITS:-} ]]; then
   traits=$(cd "$SMITHY_TRAITS" && pwd)
   ln -s "$traits" "$work/traits"

@@ -24,8 +24,8 @@ def discover():
                 cases.append((shape.split('#')[1], test))
         if cases:
             services[name] = (module, cases)
-    if len(services) != 157 or sum(len(cases) for _, cases in services.values()) != 483:
-        raise ValueError('Expected 483 smoke tests in 157 services')
+    if not services:
+        raise ValueError('No smoke tests found in AWS models')
     return services
 
 

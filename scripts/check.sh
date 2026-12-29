@@ -3,9 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ./scripts/runtime.sh
 mkdir -p target/check
-awk 'NF != 3 || seen[$1]++ || modules[$2]++ || $3 < 1 { exit 1 }
-     { total += $3 }
-     END { if (NR != 459 || total != 20985) exit 1 }' scripts/services.txt
+manifests=(*/Pome.toml)
+summary=$(awk -v services="${#manifests[@]}" '
+  NF != 3 || seen[$1]++ || modules[$2]++ || $3 !~ /^[1-9][0-9]*$/ { exit 1 }
+  { total += $3 }
+  END {
+    if (!NR || NR != services) exit 1
+    print NR " services, " total " operations"
+  }
+' scripts/services.txt) || { echo "Invalid service list or Pome count mismatch" >&2; exit 1; }
 
 check_service() {
   local service=$1 expected=$2
@@ -32,4 +38,4 @@ awk '{ print $1, $3 }' scripts/services.txt | xargs -n 2 -P "${JOBS:-4}" bash -c
   fi
 ' _
 (cd examples/identity && emela pome install && emela check && emela build)
-echo "459 services, 20985 operations and identity example checked"
+echo "$summary and identity example checked"
