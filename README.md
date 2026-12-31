@@ -1,9 +1,9 @@
 # aws-sdk-emela
 
 An unofficial AWS SDK for [Emela](https://docs.emela.dev).
-It is generated with [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.1) from the [Smithy models published by AWS](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models).
+It is generated with [smithy-emela](https://github.com/kanaru0928/smithy-emela/tree/v0.1.1) from the [Smithy models published by AWS](https://github.com/aws/api-models-aws/tree/88ab1a994561feb7bb5b19a15c159646b392e552/models).
 
-It provides 460 services as individual Pomes, with types and effects for 21,002 operations.
+It provides 460 services as individual Pomes, with types and effects for 21,003 operations.
 Add only the Pomes for the services you need to your dependencies.
 
 The SDK is tested with the JS target of Emela 0.29.2 and Node.js 26.13.1.
@@ -233,7 +233,7 @@ SMITHY_EMELA=/path/to/smithy-emela ./scripts/generate.sh
 ```
 
 The [generation script](scripts/generate.sh) downloads the pinned AWS models and the Smithy 1.75.1 traits.
-The [model download script](scripts/aws-models.sh) takes the services in [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/8dd97016602c01c886e2753ed5f295812168ec99/models) and adds `lookoutequipment` and `proton` from [the same repository before their removal](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models).
+The [model download script](scripts/aws-models.sh) takes the services in [aws/api-models-aws](https://github.com/aws/api-models-aws/tree/88ab1a994561feb7bb5b19a15c159646b392e552/models) and adds `lookoutequipment` and `proton` from [the same repository before their removal](https://github.com/aws/api-models-aws/tree/b62fee37db08daa9e8155b8217b59c755bf40ea0/models).
 To use identical inputs you have already downloaded, set `AWS_MODELS` to a directory that directly contains a `<service>.json` file for each service, and `SMITHY_TRAITS` to a directory containing the [specified traits](https://github.com/kanaru0928/smithy-emela/blob/v0.1.1/scripts/verify-aws.sh).
 
 `sbt sdk/generate` assembles a Smithy Build configuration for each service and generates each Pome directly with the `emela` plugin.
